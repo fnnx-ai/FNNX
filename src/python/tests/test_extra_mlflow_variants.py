@@ -141,7 +141,9 @@ def _save_tensor_model(tmp: str):
     )
 
     model_dir = os.path.join(tmp, "tensor_model")
-    mlflow.sklearn.save_model(model, model_dir, signature=signature)  # type: ignore[attr-defined]
+    mlflow.sklearn.save_model(  # type: ignore[attr-defined]
+        model, model_dir, signature=signature, serialization_format="cloudpickle"
+    )
     return model_dir, model, X
 
 
@@ -203,7 +205,9 @@ def _save_no_signature_model(tmp: str):
     model.fit(x, y)
 
     model_dir = os.path.join(tmp, "no_sig_model")
-    mlflow.sklearn.save_model(model, model_dir)  # type: ignore[attr-defined]
+    mlflow.sklearn.save_model(  # type: ignore[attr-defined]
+        model, model_dir, serialization_format="cloudpickle"
+    )
     return model_dir, model, x
 
 

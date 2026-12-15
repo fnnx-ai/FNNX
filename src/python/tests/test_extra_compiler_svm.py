@@ -332,10 +332,10 @@ def test_a_converted_classifier_keeps_its_probabilities_through_the_zipmap_pass(
     onnxruntime is the oracle for the pairing itself: which label names which column is the
     one thing a run of the graph with `ZipMap` already removed cannot show.
     """
-    svm = pytest.importorskip("sklearn.svm")
+    linear_model = pytest.importorskip("sklearn.linear_model")
     data = _fitted_data(seed=8)
     labels = np.digitize(data[:, 0], [-0.5, 0.5]).astype(np.int64)
-    model = _converted(svm.SVC(kernel="rbf", random_state=0), data, labels)
+    model = _converted(linear_model.LogisticRegression(max_iter=500), data, labels)
 
     assert "ZipMap" in [node.op_type for node in model.graph.node]
     result = compile_onnx(model, tmp_path)

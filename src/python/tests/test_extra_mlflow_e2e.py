@@ -50,7 +50,9 @@ def _save_sklearn_model(tmp: str):
     model, x, _ = _train_tiny_sklearn()
     model_dir = os.path.join(tmp, "mlflow_model")
     sig = infer_signature(x, model.predict(x))
-    mlflow.sklearn.save_model(model, model_dir, signature=sig)  # type: ignore[attr-defined]
+    mlflow.sklearn.save_model(  # type: ignore[attr-defined]
+        model, model_dir, signature=sig, serialization_format="cloudpickle"
+    )
     return model_dir, model, x
 
 

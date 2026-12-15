@@ -669,7 +669,7 @@ class TestReaderEquivalence(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             model_dir = os.path.join(tmp, "m")
             mlflow.sklearn.save_model(  # type: ignore[attr-defined]
-                model, model_dir, signature=sig
+                model, model_dir, signature=sig, serialization_format="cloudpickle"
             )
             info_mlflow = _load_model_info_mlflow(model_dir)
             info_yaml = _load_model_info_yaml(model_dir)
