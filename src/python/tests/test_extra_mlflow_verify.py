@@ -141,7 +141,7 @@ def _save_sklearn_model(tmp: str, *, include_input_example: bool = True) -> str:
     model, x, _ = _train_tiny_sklearn()
     model_dir = os.path.join(tmp, "mlflow_model")
     sig = infer_signature(x, model.predict(x))
-    kwargs = {"signature": sig}
+    kwargs = {"signature": sig, "serialization_format": "cloudpickle"}
     if include_input_example:
         kwargs["input_example"] = x
     mlflow.sklearn.save_model(model, model_dir, **kwargs)  # type: ignore[attr-defined]

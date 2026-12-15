@@ -84,7 +84,9 @@ def demo_sklearn() -> None:
     model = RandomForestClassifier(n_estimators=10, random_state=0).fit(x, y)
     sig = infer_signature(x, model.predict(x))
     _reset(model_dir)
-    mlflow.sklearn.save_model(model, model_dir, signature=sig)  # type: ignore[attr-defined]
+    mlflow.sklearn.save_model(  # type: ignore[attr-defined]
+        model, model_dir, signature=sig, serialization_format="cloudpickle"
+    )
 
     package_mlflow_model(model_dir, out, name="sklearn-rf")
     inspect(out)
@@ -121,7 +123,9 @@ def demo_sklearn_array() -> None:
     model = RandomForestClassifier(n_estimators=10, random_state=0).fit(x, y)
     sig = infer_signature(x, model.predict(x))  # ndarray in -> TensorSpec
     _reset(model_dir)
-    mlflow.sklearn.save_model(model, model_dir, signature=sig)  # type: ignore[attr-defined]
+    mlflow.sklearn.save_model(  # type: ignore[attr-defined]
+        model, model_dir, signature=sig, serialization_format="cloudpickle"
+    )
 
     package_mlflow_model(model_dir, out, name="sklearn-rf-array")
     inspect(out)
