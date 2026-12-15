@@ -122,7 +122,6 @@ class TestEnvironmentManagerDefaults(unittest.TestCase):
             "python_version": "",
             "build_dependencies": [],
             "dependencies": [{"package": "example==1"}],
-            "conda_channels": [],
         }
         with (
             patch.object(CondaLikeEnvManager, "_get_exe", return_value="conda"),
@@ -133,7 +132,22 @@ class TestEnvironmentManagerDefaults(unittest.TestCase):
         get_default_version.assert_not_called()
         self.assertEqual(manager.accelerator, "")
         self.assertEqual(manager.python_version, "")
-        self.assertEqual(manager.channels, [])
+
+    def test_conda_manager_uses_conda_forge_unless_channels_are_given(self) -> None:
+        cases: list[tuple[dict[str, Any], list[str]]] = [
+            ({}, ["conda-forge"]),
+            ({"conda_channels": None}, ["conda-forge"]),
+            ({"conda_channels": []}, ["conda-forge"]),
+            ({"conda_channels": ["bioconda"]}, ["bioconda"]),
+        ]
+        for channels, expected in cases:
+            with (
+                self.subTest(channels=channels),
+                patch.object(CondaLikeEnvManager, "_get_exe", return_value="conda"),
+            ):
+                manager = CondaLikeEnvManager({"python_version": "3.12", **channels})
+
+                self.assertEqual(manager.channels, expected)
 
     def test_uv_manager_defaults_python_only_when_field_is_absent(self) -> None:
         environment = {

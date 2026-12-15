@@ -22,8 +22,8 @@ class CondaLikeEnvManager(BaseEnvManager):
         self._exe = self._get_exe()
         self.env_spec = env_spec
         self.accelerator = ("cpu" if accelerator is None else accelerator).lower()
-        channels = env_spec.get("conda_channels", ["conda-forge"])
-        self.channels: list[str] = [] if channels is None else list(channels)
+        # conda cannot create an environment without a channel, and the builder writes null.
+        self.channels: list[str] = list(env_spec.get("conda_channels") or ["conda-forge"])
 
         self.python_version = (
             env_spec["python_version"]
