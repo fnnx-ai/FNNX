@@ -1,19 +1,24 @@
 """What the producer writes into the archive: an uncompressed ustar tar, with no header
 member of its own, and the environment it declares."""
 
+import hashlib
 import json
 import os
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 from pydantic import ValidationError
 
 from fnnx import __version__ as fnnx_version
 from fnnx.envs._common import select_pip_deps
-from fnnx.extras.builder import File, PyfuncBuilder, PyFuncSpec
+from fnnx.extras.builder import File, OnnxBuilder, PyfuncBuilder, PyFuncSpec
+from fnnx.extras.pydantic_models.manifest import JSON, NDJSON, Var
 from fnnx.spec import schema
 from fnnx.validators.jsonschema import validate_jsonschema
 
@@ -196,6 +201,95 @@ class TestRuntimeDependencies(unittest.TestCase):
                 }
             },
         )
+
+
+class TestPyfuncArchive(unittest.TestCase):
+    # The digest of the archive the builder wrote before it shared code with OnnxBuilder.
+    ARCHIVE_SHA256 = "d5c5180ee87e081fa07665a7f005a159b20f8a20292820a3a032331ac62c2561"
+
+    def _build(self, root: Path) -> bytes:
+        source = root / "pyfunc_source.py"
+        source.write_text("class Model:\n    pass\n")
+        extra = root / "extra.txt"
+        extra.write_text("extra")
+        os.chmod(extra, 0o644)
+        os.utime(extra, (1_700_000_000, 1_700_000_000))
+
+        builder = PyfuncBuilder(
+            PyFuncSpec(str(source), "Model"),
+            model_name="m",
+            model_version="1",
+            model_description="d",
+            python_version="3.11",
+        )
+        builder.set_producer_info("producer", "1.0", ["tag"])
+        builder.define_dtype("ext::record", {"type": "object"})
+        builder.add_input(
+            NDJSON(
+                name="x",
+                content_type="NDJSON",
+                dtype="Array[float32]",
+                shape=["batch", 3],
+            )
+        )
+        builder.add_input(JSON(name="r", content_type="JSON", dtype="ext::record"))
+        builder.add_output(
+            NDJSON(
+                name="y", content_type="NDJSON", dtype="Array[int64]", shape=["batch"]
+            )
+        )
+        builder.add_dynamic_attribute(Var(name="attr", description="a"))
+        builder.add_env_var(Var(name="ENV", description="e"))
+        builder.set_extra_values({"k": 1})
+        builder.add_file(str(extra), "extra.txt")
+        builder.add_build_dependency("pip==24.0")
+        builder.add_runtime_dependency("numpy==2.0.0")
+        builder.add_fnnx_runtime_dependency(core=True)
+        archive = root / "model.fnnx"
+        builder.save(str(archive))
+        return archive.read_bytes()
+
+    def test_string_only_archive_is_byte_identical(self) -> None:
+        with (
+            patch("fnnx.__version__", "0.0.0"),
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            digest = hashlib.sha256(self._build(Path(directory))).hexdigest()
+
+        self.assertEqual(digest, self.ARCHIVE_SHA256)
+
+
+class TestOnnxBuilderWithoutOnnx(unittest.TestCase):
+    def test_missing_onnx_package_names_what_to_install(self) -> None:
+        with patch.dict(sys.modules, {"onnx": None}):
+            with self.assertRaisesRegex(ImportError, "pip install onnx"):
+                OnnxBuilder("model.onnx")
+
+    def test_importing_the_builder_loads_only_fnnx_modules_beyond_its_old_imports(
+        self,
+    ) -> None:
+        # The builder's imports before the ONNX builder existed: luml derives a model's
+        # dependencies from sys.modules, so the builder must not add a package to them.
+        previous_imports = (
+            "import tarfile, io, json, dataclasses, inspect, sys, pydantic, "
+            "fnnx.variants.pyfunc, fnnx.extras.pydantic_models.manifest, "
+            "fnnx.extras.pydantic_models.variants.pyfunc, "
+            "fnnx.extras.pydantic_models.envs"
+        )
+        script = (
+            f"{previous_imports}\n"
+            "before = set(sys.modules)\n"
+            "import fnnx.extras.builder\n"
+            "print(json.dumps(sorted(set(sys.modules) - before)))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, check=True
+        )
+        added_modules = json.loads(result.stdout)
+
+        self.assertIn("fnnx.extras.builder", added_modules)
+        self.assertEqual({name.split(".")[0] for name in added_modules}, {"fnnx"})
+        self.assertNotIn("onnx", added_modules)
 
 
 if __name__ == "__main__":

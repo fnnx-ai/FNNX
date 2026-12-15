@@ -98,7 +98,8 @@ jobs:
   # the extra's supported range, because that release defines the schema set and node
   # corpus the conformance ledger and pass-list ratchet are keyed to. `scikit-learn` and
   # `skl2onnx` are what the ONNX-ML tests convert their models with, where the node corpus
-  # is too thin to cover an op; those tests skip cleanly without them.
+  # is too thin to cover an op; those tests skip cleanly without them. The ONNX builder
+  # tests also need `onnx`, so they run here rather than in the full legs.
   compiler-test:
     if: |
       github.event_name == 'pull_request' ||
@@ -125,7 +126,7 @@ jobs:
       - name: Run compiler tests
         working-directory: src/python
         run: |
-          pytest tests/test_extra_compiler_*.py -n auto
+          pytest tests/test_extra_compiler_*.py tests/test_extra_onnx_builder.py -n auto
 
   deploy:
     runs-on: ubuntu-latest
