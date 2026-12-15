@@ -226,6 +226,7 @@ class TestMissingDeclaredOutputs(unittest.TestCase):
 
     def test_stdio_sync_and_async_computation_reject_missing_output(self) -> None:
         handler = object.__new__(StdIOHandler)
+        handler.handler_config = StdIOHandlerConfig()
         handler.input_specs = {}
         handler.output_specs = {
             "y": {"name": "y", "content_type": "JSON", "dtype": "ext::record"}
@@ -243,6 +244,7 @@ class TestMissingDeclaredOutputs(unittest.TestCase):
 
     def test_stdio_preserves_dynamic_attribute_strings(self) -> None:
         handler = object.__new__(StdIOHandler)
+        handler.handler_config = StdIOHandlerConfig()
         handler.input_specs = {}
         handler.output_specs = {}
         client = _StaticClient({})

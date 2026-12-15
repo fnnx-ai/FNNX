@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import atexit
 import json
-import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from os.path import abspath
-from os.path import join as pjoin
 from shutil import rmtree
 from typing import Any
 
@@ -37,7 +35,12 @@ try:
 except Exception:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
-WORKER_PATH = pjoin(abspath(os.path.dirname(__file__)), "worker.py")
+# Runs the worker of the environment's own fnnx, like `python -m`, but keeps the current
+# directory off sys.path.
+_WORKER_BOOTSTRAP = (
+    "import sys; sys.path = [path for path in sys.path if path]; import runpy; "
+    "runpy.run_module('fnnx.handlers.stdio.worker', run_name='__main__')"
+)
 _ENVIRONMENT_KIND = "python3::conda_pip"
 
 
@@ -118,7 +121,8 @@ class StdIOHandler(BaseHandler):
 
         cmd = mngr.python_cmd(
             [
-                WORKER_PATH,
+                "-c",
+                _WORKER_BOOTSTRAP,
                 "--model",
                 self.model_path,
                 "--device-map",
@@ -199,7 +203,7 @@ class StdIOHandler(BaseHandler):
         res = self._client.request(
             "compute",
             {"inputs": wire_inputs, "dynamic_attributes": dynamic_attributes},
-            # timeout=self._request_timeout,
+            timeout=self.handler_config.request_timeout_s,
         )
         return self._outputs_from_wire(res)
 
@@ -211,7 +215,7 @@ class StdIOHandler(BaseHandler):
             res = self._client.request(
                 "compute_async",
                 {"inputs": wire_inputs, "dynamic_attributes": dynamic_attributes},
-                # timeout=self._request_timeout,
+                timeout=self.handler_config.request_timeout_s,
             )
             return self._outputs_from_wire(res)
 
