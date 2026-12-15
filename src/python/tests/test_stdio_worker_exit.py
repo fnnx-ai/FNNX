@@ -448,6 +448,21 @@ class TestStdIOClientWorkerExit(unittest.TestCase):
 
         self.assertNotEqual(client.proc.wait(timeout=_HANG_GUARD_S), 0)
 
+    def test_close_does_not_deadlock_in_a_thread_that_holds_the_lock(self) -> None:
+        client = self._client(_NEVER_READ)
+
+        def close_as_the_garbage_collector_would() -> None:
+            with client._inflight_lock:
+                client.close()
+
+        closing = threading.Thread(
+            target=close_as_the_garbage_collector_would, daemon=True
+        )
+        closing.start()
+        closing.join(timeout=5)
+
+        self.assertFalse(closing.is_alive())
+
     def test_close_ends_a_worker_that_ignores_termination(self) -> None:
         client = self._client("import sys; sys.stdin.read()")
 

@@ -26,7 +26,8 @@ class StdIOClient:
         )
 
         self._pid = os.getpid()
-        self._inflight_lock = threading.Lock()
+        # Reentrant: garbage collection can run close() in a thread that holds it.
+        self._inflight_lock = threading.RLock()
         self._inflight: dict[int, queue.Queue] = {}
         # SimpleQueue: close() can run from __del__, where Queue could deadlock.
         self._outbox: queue.SimpleQueue[tuple[int, str] | None] = queue.SimpleQueue()
