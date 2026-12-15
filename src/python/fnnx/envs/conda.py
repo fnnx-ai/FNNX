@@ -2,8 +2,10 @@ import hashlib
 import json
 import os
 import shlex
+from fnnx.envs._common import collect_index_options
 from fnnx.envs._common import run_cmd
 from fnnx.envs._common import select_pip_deps
+from fnnx.envs._common import split_index_options
 from fnnx.console import console
 from fnnx.utils import get_python_version
 from fnnx.envs._common import which
@@ -106,12 +108,17 @@ class CondaLikeEnvManager(BaseEnvManager):
         return exe
 
     def _calculate_env_id(self) -> str:
-        spec = {
+        spec: dict[str, Any] = {
             "python_version": self.python_version,
             "build_dependencies": self.build_deps,
             "dependencies": self.selected_pip_deps,
             "conda_channels": self.channels,
         }
+        # Environments built when pip ignored these options must not be reused. The key
+        # is absent without them, so that all other environments keep their id.
+        index_options = collect_index_options(self.selected_pip_deps)
+        if index_options:
+            spec["index_options"] = index_options
 
         spec_json = json.dumps(spec, sort_keys=True).encode()
         return hashlib.sha256(spec_json).hexdigest()
@@ -146,20 +153,22 @@ class CondaLikeEnvManager(BaseEnvManager):
         has_hash = False
         for dep in deps:
             pkg = dep["package"]  # e.g. 'pkg ; sys_platform == win32'
-            extra = (
-                dep.get("extra_pip_args") or ""
-            )  # e.g. '--extra-index-url https://... --hash=sha256:...'
-            line = f"{pkg} {extra}".strip()
-            req_lines.append(line)
-            if "--hash=" in line:
+            raw_extra = dep.get("extra_pip_args") or ""
+            _, extra = split_index_options(raw_extra)
+            req_lines.append(f"{pkg} {extra}".strip())
+            # A continued line can glue a hash to an index URL; pip must still refuse.
+            if "--hash=" in f"{pkg} {raw_extra}":
                 has_hash = True
+
+        # pip ignores an index option that follows a requirement on the same line.
+        option_lines = [shlex.join(option) for option in collect_index_options(deps)]
 
         req_file = None
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", suffix=".txt", delete=False
             ) as tf:
-                tf.write("\n".join(req_lines) + "\n")
+                tf.write("\n".join(option_lines + req_lines) + "\n")
                 req_file = tf.name
 
             pip_cmd = [
