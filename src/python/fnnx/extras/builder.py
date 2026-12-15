@@ -14,7 +14,7 @@ from fnnx import __version__ as fnnx_version
 
 from fnnx.extras.pydantic_models.manifest import Manifest, NDJSON, JSON, Var
 from fnnx.extras.pydantic_models.variants.pyfunc import PyFuncVariant
-from fnnx.extras.pydantic_models.envs import Python3_CondaPip, PipDependency
+from fnnx.extras.pydantic_models.envs import PipCondition, PipDependency, Python3_CondaPip
 
 
 def asdict(obj):
@@ -70,7 +70,7 @@ class PyfuncBuilder:
         self._extra_values: dict | None = None
 
         self._build_dependencies: list[str] = []
-        self._rt_dependencies: list[str] = []
+        self._rt_dependencies: list[PipDependency] = []
 
         self._python_version = python_version
 
@@ -258,9 +258,23 @@ class PyfuncBuilder:
     def add_build_dependency(self, dep: str) -> None:
         self._build_dependencies.append(dep)
 
-    def add_runtime_dependency(self, dep: str) -> None:
-        # TODO add conditions for runtime dependencies
-        self._rt_dependencies.append(dep)
+    def add_runtime_dependency(
+        self,
+        dep: str,
+        *,
+        extra_pip_args: str | None = None,
+        accelerator: list[str] | None = None,
+        os: list[str] | None = None,
+        platform: list[str] | None = None,
+    ) -> None:
+        condition = None
+        if any(values is not None for values in (accelerator, os, platform)):
+            condition = PipCondition(accelerator=accelerator, os=os, platform=platform)
+        self._rt_dependencies.append(
+            PipDependency(
+                package=dep, extra_pip_args=extra_pip_args, condition=condition
+            )
+        )
 
     def add_fnnx_runtime_dependency(self, core: bool = False) -> None:
         import fnnx
@@ -276,7 +290,7 @@ class PyfuncBuilder:
                 Python3_CondaPip(
                     python_version=python_version,
                     build_dependencies=self._build_dependencies,
-                    dependencies=[PipDependency(package=p) for p in self._rt_dependencies],
+                    dependencies=self._rt_dependencies,
                 )
             )
         }
