@@ -25,6 +25,8 @@ A PipDependency object describes one pip requirement.
 | `extra_pip_args` | string \| null | no | Additional command-line arguments to pass to pip for this requirement |
 | `condition` | PipCondition \| null | no | Restricts the requirement to matching target environments |
 
+Index options in `extra_pip_args` (`--index-url`, `--extra-index-url`, `--find-links`, `--no-index` and `--trusted-host`) apply to the whole install and not only to that requirement. A provider applies only those of the dependencies it installs.
+
 A PipCondition object restricts a dependency to a subset of target environments. All three of its fields are optional arrays of strings.
 
 | Field | Type | Required | Meaning |
