@@ -1,3 +1,4 @@
+from fnnx.device import DeviceConfig, DeviceMap
 from fnnx.variants._base import BaseVariant, OpInstance
 from fnnx.variants._common.validators import validating_op_instance
 from abc import ABC, abstractmethod
@@ -8,6 +9,7 @@ from os import walk
 from threading import Lock
 import importlib.util
 import uuid
+import warnings
 from typing import Any
 
 _pyfunc_lock = Lock()
@@ -36,15 +38,22 @@ class Context:
         model_path: str,
         ops: dict[str, OpInstance],
         executor,
-        accelerator,
+        accelerator: str | DeviceMap,
         values: dict | None = None,
         device_config: dict | str | None = None,
     ):
         self._values = values or {}
         self._ops = ops
         self.executor = executor
-        self.accelerator = accelerator
-        self.device_config = device_config
+        self._accelerator = accelerator
+        accelerator_name = (
+            accelerator.accelerator
+            if isinstance(accelerator, DeviceMap)
+            else accelerator
+        )
+        self.device_config = DeviceConfig(
+            accelerator=accelerator_name, device_config=device_config
+        )
 
         # make an index of files and their absolute paths
         self.files: dict[str, str] = {}
@@ -52,8 +61,20 @@ class Context:
         self._scan(model_path)
 
     @property
-    def device(self):
-        return self.accelerator
+    def accelerator(self) -> str | DeviceMap:
+        warnings.warn(
+            "Context.accelerator is deprecated and will be removed in a future release; "
+            "use Context.device_config.accelerator instead",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self._accelerator
+
+    @property
+    def device(self) -> str | DeviceMap:
+        # Deprecated too, but silent: mlflow models converted by fnnx 0.1.0 and older read
+        # it from code inside the artifact, which their users cannot change.
+        return self._accelerator
 
     def _scan(self, model_path):
         scan_path = pjoin(model_path, "variant_artifacts", "extra_files")
@@ -112,6 +133,7 @@ class PyFuncVariant(BaseVariant):
             self.executor,
             self.device_map,
             values=self.variant_config.get("extra_values", None),
+            device_config=self.device_map.variant_device_config,
         )
         self.pyfunc_file_path = pjoin(
             self.model_path, "variant_artifacts", "__pyfunc__.py"

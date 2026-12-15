@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import warnings
 from typing import cast
 from unittest import mock
 
@@ -26,11 +27,16 @@ from fnnx.extras.builder import PyfuncBuilder, PyFuncSpec, PYTHON_VERSION
 
 class _FakeContext:
     def __init__(
-        self, values: dict, dirs: dict | None = None, device: object | None = None
+        self,
+        values: dict,
+        dirs: dict | None = None,
+        device: object | None = None,
+        device_config: object | None = None,
     ):
         self._values = values
         self._dirs = dirs or {}
         self.device = device
+        self.device_config = device_config
 
     def get_value(self, key):
         return self._values.get(key)
@@ -335,7 +341,21 @@ class TestWarmup(unittest.TestCase):
 class TestWarmupDevice(unittest.TestCase):
     """The FNNX device_map should drive mlflow's load-time prediction device."""
 
+    _CFG = {
+        "model_dir": "mlflow_model",
+        "input_mode": "passthrough",
+        "param_names": [],
+    }
+
     def _warmup_with_device(self, device_attr) -> dict:
+        ctx = _FakeContext(
+            {"fnnx_mlflow": self._CFG},
+            dirs={"mlflow_model": "/abs/x"},
+            device=device_attr,  # fnnx <= 0.1.0 leaves device_config unset
+        )
+        return self._warmup(ctx)
+
+    def _warmup(self, ctx) -> dict:
         from fnnx.extras._mlflow_wrapper import _MLFLOW_DEVICE_ENV
 
         seen: dict = {}
@@ -350,23 +370,52 @@ class TestWarmupDevice(unittest.TestCase):
         fake_mlflow = mock.MagicMock()
         fake_mlflow.pyfunc = fake_pyfunc
 
-        cfg = {
-            "model_dir": "mlflow_model",
-            "input_mode": "passthrough",
-            "param_names": [],
-        }
-        ctx = _FakeContext(
-            {"fnnx_mlflow": cfg},
-            dirs={"mlflow_model": "/abs/x"},
-            device=device_attr,  # the wrapper reads Context.device
-        )
-
-        with mock.patch.dict(
-            sys.modules, {"mlflow": fake_mlflow, "mlflow.pyfunc": fake_pyfunc}
+        with (
+            mock.patch.dict(
+                sys.modules, {"mlflow": fake_mlflow, "mlflow.pyfunc": fake_pyfunc}
+            ),
+            warnings.catch_warnings(record=True) as caught,
         ):
+            warnings.simplefilter("always")
             wrapper = MLflowModel(cast(Context, ctx))
             wrapper.warmup()
+        self.assertEqual(
+            [w for w in caught if issubclass(w.category, DeprecationWarning)], []
+        )
         return seen
+
+    def test_context_device_config_drives_the_device(self):
+        from fnnx.device import DeviceMap
+
+        with tempfile.TemporaryDirectory() as model_path:
+            os.makedirs(
+                os.path.join(model_path, "variant_artifacts", "extra_files", "m")
+            )
+            ctx = Context(
+                model_path,
+                {},
+                None,
+                DeviceMap(
+                    accelerator="cuda",
+                    node_device_map={},
+                    variant_device_config={"device_id": 1},
+                ),
+                values={"fnnx_mlflow": {**self._CFG, "model_dir": "m"}},
+                device_config={"device_id": 1},
+            )
+            seen = self._warmup(ctx)
+        self.assertEqual(seen["env"], "cuda")
+
+    def test_device_config_wins_over_device(self):
+        from fnnx.device import DeviceConfig
+
+        ctx = _FakeContext(
+            {"fnnx_mlflow": self._CFG},
+            dirs={"mlflow_model": "/abs/x"},
+            device="cpu",
+            device_config=DeviceConfig(accelerator="cuda", device_config=None),
+        )
+        self.assertEqual(self._warmup(ctx)["env"], "cuda")
 
     def test_cuda_devicemap_sets_env_during_load_and_restores(self):
         from fnnx.device import DeviceMap
