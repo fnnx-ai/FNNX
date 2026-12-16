@@ -413,7 +413,7 @@ def test_the_emitted_string_table_holds_the_labels_byte_for_byte(tmp_path):
     library = ctypes.CDLL(str(compiled.library_path))
     table = (ctypes.c_char_p * len(_LABELS)).in_dll(library, labels["symbol"])
 
-    assert [entry.decode("utf-8") for entry in table] == _LABELS
+    assert list(table) == [label.encode("utf-8") for label in _LABELS]
 
 
 @requires_c_compiler

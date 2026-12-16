@@ -13,10 +13,10 @@ import pytest
 from fnnx.extras.compilers.c.errors import CompileError
 
 onnx = pytest.importorskip("onnx")
-registry_module = pytest.importorskip("fnnx.extras.compilers.c.onnx.registry")
-
-KernelRegistry = registry_module.KernelRegistry
-latest_semantic_revision = registry_module.latest_semantic_revision
+from fnnx.extras.compilers.c.onnx.registry import (  # noqa: E402
+    KernelRegistry,
+    latest_semantic_revision,
+)
 
 ML_DOMAIN = "ai.onnx.ml"
 
@@ -44,7 +44,7 @@ class SelectTest(unittest.TestCase):
 
         selected = self.registry.select("", "Add", LATEST_ADD_REVISION)
 
-        self.assertIsNotNone(selected)
+        assert selected is not None
         self.assertEqual(selected.since_version, LATEST_ADD_REVISION)
         self.assertEqual(selected.generator, "new")
 
@@ -54,7 +54,7 @@ class SelectTest(unittest.TestCase):
 
         selected = self.registry.select("", "Add", LATEST_ADD_REVISION - 1)
 
-        self.assertIsNotNone(selected)
+        assert selected is not None
         self.assertEqual(selected.since_version, PREVIOUS_ADD_REVISION)
 
     def test_semantic_revision_guard_rejects_stale_kernel(self):
@@ -88,7 +88,7 @@ class SelectTest(unittest.TestCase):
 
         selected = self.registry.select(ML_DOMAIN, "Scaler", since)
 
-        self.assertIsNotNone(selected)
+        assert selected is not None
         self.assertEqual(selected.generator, "scaler")
         self.assertIsNone(self.registry.select("", "Scaler", since))
 

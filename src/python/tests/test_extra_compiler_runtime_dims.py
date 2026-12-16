@@ -514,7 +514,9 @@ def test_a_compiled_graph_matches_the_reference_evaluator_at_every_size(
     values = _values((batch, 3), seed=SEED + batch)
 
     computed = compiled.run(x=values)["y"]
-    expected = ReferenceEvaluator(model).run(None, {"x": values})[0]
+    outputs = ReferenceEvaluator(model).run(None, {"x": values})
+    assert isinstance(outputs, list)
+    expected = outputs[0]
 
     assert computed.shape == expected.shape
     np.testing.assert_allclose(computed, expected, rtol=1e-5, atol=1e-6)
@@ -530,9 +532,11 @@ def test_repeated_calls_at_different_sizes_carry_no_state(tmp_path):
     sizes = (MAX_BATCH, 1, 3, MAX_BATCH, 2)
     for batch in sizes:
         values = _values((batch, 3), seed=SEED + batch)
+        outputs = evaluator.run(None, {"x": values})
+        assert isinstance(outputs, list)
         np.testing.assert_allclose(
             compiled.run(x=values)["y"],
-            evaluator.run(None, {"x": values})[0],
+            outputs[0],
             rtol=1e-5,
             atol=1e-6,
         )
@@ -556,9 +560,11 @@ def test_an_axis_that_is_a_multiple_of_the_dimension_is_tracked(tmp_path):
     compiled = result.load()
     for batch in (1, 3, MAX_BATCH):
         values = _values((batch, 3), seed=SEED + batch)
+        outputs = ReferenceEvaluator(model).run(None, {"x": values})
+        assert isinstance(outputs, list)
         np.testing.assert_array_equal(
             compiled.run(x=values)["y"],
-            ReferenceEvaluator(model).run(None, {"x": values})[0],
+            outputs[0],
         )
 
 
@@ -578,9 +584,11 @@ def test_two_runtime_dimensions_are_tracked_independently(tmp_path):
             "x": _values((rows, 4), seed=SEED + rows),
             "z": _values((4, columns), seed=SEED + columns),
         }
+        outputs = evaluator.run(None, feeds)
+        assert isinstance(outputs, list)
         np.testing.assert_allclose(
             compiled.run(feeds)["y"],
-            evaluator.run(None, feeds)[0],
+            outputs[0],
             rtol=1e-5,
             atol=1e-6,
         )
