@@ -14,9 +14,5 @@
   "test_image_decoder_decode_pnm_rgb": "external-codec",
   "test_image_decoder_decode_tiff_rgb": "external-codec",
   "test_image_decoder_decode_webp_rgb": "external-codec",
-  "test_maxunpool_export_with_output_shape": "data-dependent-shape",
-  "test_training_dropout": "random-op",
-  "test_training_dropout_default": "random-op",
-  "test_training_dropout_default_mask": "random-op",
-  "test_training_dropout_mask": "random-op"
+  "test_maxunpool_export_with_output_shape": "data-dependent-shape"
 }
