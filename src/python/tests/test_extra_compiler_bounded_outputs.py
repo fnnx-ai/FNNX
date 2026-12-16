@@ -12,6 +12,8 @@ np = pytest.importorskip("numpy")
 from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
 from onnx import ModelProto, NodeProto, TensorProto, ValueInfoProto, helper  # noqa: E402
 
+from onnx.reference import ReferenceEvaluator  # noqa: E402
+
 _tensor = helper.make_tensor_value_info
 
 
@@ -134,3 +136,78 @@ def test_impossible_count_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(CompileError, match="extent"):
         compile_onnx(model, tmp_path)
+
+
+def _nms(center: int, n: int, count: int | None = None) -> ModelProto:
+    inputs = [
+        _tensor("boxes", TensorProto.FLOAT, [2, n, 4]),
+        _tensor("scores", TensorProto.FLOAT, [2, 3, n]),
+        _tensor("limit", TensorProto.INT64, [1]),
+        _tensor("iou", TensorProto.FLOAT, [1]),
+        _tensor("threshold", TensorProto.FLOAT, [1]),
+    ]
+    return _model(
+        [
+            helper.make_node(
+                "NonMaxSuppression",
+                [operand.name for operand in inputs],
+                ["indices"],
+                center_point_box=center,
+            )
+        ],
+        inputs,
+        [_tensor("indices", TensorProto.INT64, [count, 3])],
+    )
+
+
+@pytest.mark.parametrize(("center", "n"), [(0, 12), (1, 8), (0, 0)])
+def test_nms_varied_limits_and_thresholds(tmp_path: Path, center: int, n: int) -> None:
+    model = _nms(center, n)
+    artifact = compile_onnx(model, tmp_path)
+    assert artifact.report["entrypoint"]["outputs"][0]["shape"] == [6 * n, 3]
+    compiled = artifact.load()
+    reference = ReferenceEvaluator(model)
+    rng = np.random.default_rng(7630)
+    for limit, iou, threshold in (
+        (0, 0.1, 0.0),
+        (3, 0.5, 0.2),
+        (36, 1, -0.5),
+        (10, 0.2, 1),
+    ):
+        feeds = {
+            "boxes": rng.random((2, n, 4), dtype=np.float32),
+            "scores": rng.integers(0, 4, size=(2, 3, n)).astype(np.float32) / 4,
+            "limit": np.array([limit], dtype=np.int64),
+            "iou": np.array([iou], dtype=np.float32),
+            "threshold": np.array([threshold], dtype=np.float32),
+        }
+        expected = reference.run(None, feeds)
+        assert isinstance(expected, list)
+        np.testing.assert_array_equal(compiled.run(feeds)["indices"], expected[0])
+
+
+def test_nms_checked_output_and_threshold(tmp_path: Path) -> None:
+    compiled = compile_onnx(_nms(0, 3, 6), tmp_path).load()
+    feeds = {
+        "boxes": np.zeros((2, 3, 4), dtype=np.float32),
+        "scores": np.ones((2, 3, 3), dtype=np.float32),
+        "limit": np.array([1], dtype=np.int64),
+        "iou": np.array([0.3], dtype=np.float32),
+        "threshold": np.array([0.2], dtype=np.float32),
+    }
+    assert compiled.run(feeds)["indices"].shape == (6, 3)
+    for limit, iou in [(2, 0.3), (0, 0.3), (1, 1.1), (1, -0.1)]:
+        feeds["limit"][0] = limit
+        feeds["iou"][0] = iou
+        with pytest.raises(HarnessError, match="status 1"):
+            compiled.run(feeds)
+
+
+def test_nms_static_limit_bounds_capacity(tmp_path: Path) -> None:
+    model = _nms(0, 20)
+    model.graph.initializer.append(
+        helper.make_tensor("limit", TensorProto.INT64, [1], [3])
+    )
+    del model.graph.input[2]
+    artifact = compile_onnx(model, tmp_path)
+    assert artifact.report["entrypoint"]["outputs"][0]["shape"] == [18, 3]

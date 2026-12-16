@@ -16,6 +16,7 @@ from fnnx.extras.compilers.c.onnx.ops import (  # noqa: F401
     logic,
     loss,
     ml,
+    nms,
     normalization,
     pad,
     pool,

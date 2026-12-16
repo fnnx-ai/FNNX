@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 
 from onnx import GraphProto, NodeProto, TensorProto, TypeProto, helper
+
+from onnx.numpy_helper import to_array
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.folding import outer_scope_names
@@ -30,7 +33,7 @@ def selection_shape(node: NodeProto, source: Shape) -> tuple[Shape, int]:
 
 
 def _capacities(
-    node: NodeProto, inputs: list[Shape]
+    node: NodeProto, inputs: list[Shape], constants: Mapping[str, TensorProto]
 ) -> tuple[tuple[Shape, int | None], ...]:
     source = inputs[0]
     if node.op_type == "NonZero":
@@ -43,6 +46,28 @@ def _capacities(
             )
         width = min(shape[axis], inputs[1][0])
         return ((shape[:axis] + (width,) + shape[axis + 1 :], axis),)
+    if node.op_type == "NonMaxSuppression":
+        if (
+            len(inputs) < 2
+            or len(source) != 3
+            or source[2] != 4
+            or len(inputs[1]) != 3
+            or inputs[1][0] != source[0]
+            or inputs[1][2] != source[1]
+        ):
+            raise CompileError(
+                f"Node `{node.name}`: NonMaxSuppression requires boxes [B,N,4] and scores [B,C,N]."
+            )
+        batches, classes, count = inputs[1]
+        if len(node.input) < 3 or not node.input[2]:
+            count = 0
+        elif (limit := constants.get(node.input[2])) is not None:
+            if limit.data_type != TensorProto.INT64 or math.prod(limit.dims) != 1:
+                raise CompileError(
+                    f"Node `{node.name}`: invalid NonMaxSuppression limit."
+                )
+            count = min(count, max(0, int(to_array(limit).item())))
+        return (((batches * classes * count, 3), 0),)
     return ()
 
 
@@ -50,12 +75,17 @@ def bound_outputs(graph: GraphProto) -> dict[str, int]:
     """Record capacities only where no downstream operation could use them as lengths."""
     types = tensor_types(graph)
     outputs = {entry.name for entry in graph.output}
+    constants = {value.name: value for value in graph.initializer}
     consumed = {
         name for node in graph.node for name in (*node.input, *outer_scope_names(node))
     }
     axes: dict[str, int] = {}
     for node in graph.node:
-        if normalize_domain(node.domain) or node.op_type not in {"NonZero", "Compress"}:
+        if normalize_domain(node.domain) or node.op_type not in {
+            "NonZero",
+            "Compress",
+            "NonMaxSuppression",
+        }:
             continue
         inputs = [
             operand
@@ -69,7 +99,7 @@ def bound_outputs(graph: GraphProto) -> dict[str, int]:
             or len(inputs) != sum(bool(name) for name in node.input)
         ):
             continue
-        capacities = _capacities(node, inputs)
+        capacities = _capacities(node, inputs, constants)
         if not node.output or not node.output[0] or len(node.output) > len(capacities):
             raise CompileError(f"Node `{node.name}`: invalid {node.op_type} outputs.")
         for index, name in enumerate(node.output):

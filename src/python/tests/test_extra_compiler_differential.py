@@ -6035,6 +6035,22 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         for op_type in ("LogSoftmax", "Softmax")
     },
     ("", "Hardmax"): Sweep(Kind.POINTWISE, _ALONG_AXIS_VARIANTS),
+    ("", "NonMaxSuppression"): Sweep(
+        Kind.ACCUMULATING,
+        (
+            Variant(
+                "batches", ((2, 8, 4), (2, 3, 8), (1,), (1,)), values={2: 4, 3: 0.3}
+            ),
+            Variant(
+                "center",
+                ((1, 16, 4), (1, 2, 16), (1,), (1,), (1,)),
+                {"center_point_box": 1},
+                values={2: 6, 3: 0.5, 4: 0.1},
+                domains={0: Domain.NONNEGATIVE},
+            ),
+        ),
+        operand_types={2: TensorProto.INT64},
+    ),
     ("", "NonZero"): Sweep(
         Kind.POINTWISE,
         (Variant("matrix", ((4, 8),)), Variant("empty", ((3, 0),))),
