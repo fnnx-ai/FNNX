@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from onnx import NodeProto, TensorProto, TypeProto, helper
 
 from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.string_view import StringView
 
 # bool becomes a byte holding 0/1 rather than C99's `_Bool`: every tensor buffer then has
 # an explicit, fixed-width layout that is identical across compilers and ABIs.
@@ -148,15 +150,40 @@ _REDUCED_FORMATS = {
 }
 
 
+_STRING_OPS = frozenset(
+    {
+        "Concat",
+        "Equal",
+        "Expand",
+        "Flatten",
+        "Gather",
+        "GatherElements",
+        "Reshape",
+        "Shape",
+        "Size",
+        "Slice",
+        "Split",
+        "Squeeze",
+        "Tile",
+        "Transpose",
+        "Unsqueeze",
+        "Where",
+    }
+)
+
+
 def supports_storage(node: NodeProto, types: Mapping[str, TypeProto]) -> bool:
     standard = node.domain in ("", "ai.onnx")
-    if standard and node.op_type in _STORAGE_OPS:
-        return True
+    raw = standard and node.op_type in _STORAGE_OPS
     allowed = _REDUCED_FORMATS.get(node.op_type, ()) if standard else ()
     for name in (*node.input, *node.output):
         if name in types:
             elem_type = types[name].tensor_type.elem_type
-            if elem_type in STORAGE_TYPES and elem_type not in allowed:
+            if elem_type == TensorProto.STRING and not (
+                standard and node.op_type in _STRING_OPS
+            ):
+                return False
+            if elem_type in STORAGE_TYPES and not raw and elem_type not in allowed:
                 return False
     return True
 
@@ -186,7 +213,11 @@ def element_type_name(elem_type: int) -> str:
 
 
 def is_supported(elem_type: int) -> bool:
-    return elem_type in C_TYPES or elem_type in STORAGE_TYPES
+    return (
+        elem_type == TensorProto.STRING
+        or elem_type in C_TYPES
+        or elem_type in STORAGE_TYPES
+    )
 
 
 def numpy_dtype_name(elem_type: int) -> str:
@@ -195,6 +226,8 @@ def numpy_dtype_name(elem_type: int) -> str:
 
 
 def element_size(elem_type: int) -> int:
+    if elem_type == TensorProto.STRING:
+        return ctypes.sizeof(StringView)
     return helper.tensor_dtype_to_np_dtype(elem_type).itemsize
 
 
@@ -208,6 +241,8 @@ def element_bits(elem_type: int) -> int:
 
 
 def c_type(elem_type: int) -> str:
+    if elem_type == TensorProto.STRING:
+        return "fnnx_string_view"
     if elem_type in STORAGE_TYPES:
         return STORAGE_TYPES[elem_type]
     try:

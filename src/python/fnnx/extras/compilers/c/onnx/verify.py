@@ -87,12 +87,17 @@ def _verify_node(
         name = next(
             name
             for name in (*node.input, *node.output)
-            if name in types and types[name].tensor_type.elem_type in STORAGE_TYPES
+            if name in types
+            and (
+                types[name].tensor_type.elem_type in STORAGE_TYPES
+                or types[name].tensor_type.elem_type == TensorProto.STRING
+            )
         )
         dtype = element_type_name(types[name].tensor_type.elem_type)
+        role = "initializer" if name in constants else "tensor"
         raise CompileError(
             f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` cannot apply "
-            f"`{node.op_type}` to tensor `{name}` of element type `{dtype}`; "
+            f"`{node.op_type}` to {role} `{name}` of element type `{dtype}`; "
             "this operation is not implemented at that precision."
         )
     domain = normalize_domain(node.domain)

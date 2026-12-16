@@ -44,6 +44,13 @@ _WHERE_VERSIONS = (9, 16)
 _SHIFT_OPERATORS = {"LEFT": "<<", "RIGHT": ">>"}
 
 
+def string_equal(left: str, right: str) -> str:
+    return (
+        f"({left}.length == {right}.length && ({left}.length == 0 || "
+        f"memcmp({left}.data, {right}.data, {left}.length) == 0))"
+    )
+
+
 def _binary(context: NodeContext, *, expression: str) -> NodeEmission:
     """A two-operand kernel computing `expression` over `x0` and `x1`.
 
@@ -51,6 +58,15 @@ def _binary(context: NodeContext, *, expression: str) -> NodeEmission:
     operands' type for the bitwise family, both of which `$element` resolves to.
     """
     result = context.require_output(0)
+    if context.require_input(0).elem_type == TensorProto.STRING:
+        if (
+            context.node.op_type != "Equal"
+            or context.require_input(1).elem_type != TensorProto.STRING
+        ):
+            raise CompileError(
+                f"Node `{context.label}`: string equality requires two strings."
+            )
+        expression = string_equal("x0", "x1")
     return elementwise(
         context,
         expression=expand(f"($element)({expression})", result.elem_type),

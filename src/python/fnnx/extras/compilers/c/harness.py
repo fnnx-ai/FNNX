@@ -35,6 +35,8 @@ if find_spec("numpy") is None:
 
 import numpy  # noqa: E402
 
+from fnnx.extras.compilers.c.string_view import StringView, pack_strings, unpack_strings  # noqa: E402
+
 # The artifact's build contract: what the generated header must compile cleanly under.
 STRICT_FLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-Werror=vla")
 SHARED_FLAGS = ("-fPIC", "-shared")
@@ -232,8 +234,15 @@ class _Entrypoint:
             else self._checked(spec, values[spec.name], sizes)
             for spec in self.inputs
         )
+        owners: list[Any] = []
+        arguments = tuple(
+            pack_strings(array, owners) if array.dtype.hasobject else array
+            for array in arguments
+        )
         results = {
-            spec.name: numpy.empty(spec.shape_at(sizes), dtype=spec.dtype)
+            spec.name: numpy.zeros(spec.shape_at(sizes), dtype=StringView)
+            if spec.dtype.hasobject
+            else numpy.empty(spec.shape_at(sizes), dtype=spec.dtype)
             for spec in self.outputs
         }
         lengths = {
@@ -263,6 +272,9 @@ class _Entrypoint:
                 )
             shape[spec.length_axis] = length
             results[spec.name] = data.reshape(-1)[: math.prod(shape)].reshape(shape)
+        for spec in self.outputs:
+            if spec.dtype.hasobject:
+                results[spec.name] = unpack_strings(results[spec.name])
         return results
 
     def _check_names(self, values: Mapping[str, Any]) -> None:
@@ -320,7 +332,7 @@ class _Entrypoint:
             for axis, (name, factor) in enumerate(spec.axes):
                 if name != dim.name:
                     continue
-                extent = numpy.shape(values[spec.name])
+                extent = _input_array(spec, values[spec.name]).shape
                 if axis >= len(extent):
                     continue
                 size, remainder = divmod(extent[axis], factor)
@@ -339,7 +351,7 @@ class _Entrypoint:
     def _checked(
         self, spec: TensorSpec, value: Any, dims: Mapping[str, int]
     ) -> numpy.ndarray:
-        array = numpy.asarray(value)
+        array = _input_array(spec, value)
         if array.dtype != spec.dtype:
             raise HarnessError(
                 f"{self.label}: input `{spec.name}` has dtype `{array.dtype}`, but the "
@@ -352,6 +364,14 @@ class _Entrypoint:
                 f"artifact was compiled for {expected}."
             )
         return numpy.ascontiguousarray(array)
+
+
+def _input_array(spec: TensorSpec, value: Any) -> numpy.ndarray:
+    return (
+        numpy.asarray(value, dtype=object)
+        if spec.dtype.hasobject
+        else numpy.asarray(value)
+    )
 
 
 def _numpy_dtype(name: str) -> numpy.dtype[Any]:

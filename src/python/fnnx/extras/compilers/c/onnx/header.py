@@ -8,6 +8,7 @@ from onnx import TensorProto
 from onnx.numpy_helper import to_array
 
 from fnnx import __version__
+from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.codegen import (
     IOTensor,
     LabelTable,
@@ -45,6 +46,7 @@ def render_header(program: Program) -> str:
         'extern "C" {',
         "#endif",
         "",
+        *_string_declarations(program),
         *_status_enum(program),
         *_footprint_macros(program),
         *_runtime_dim_macros(program),
@@ -83,10 +85,50 @@ def render_header(program: Program) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _string_declarations(program: Program) -> list[str]:
+    buffers: tuple[IOTensor | StaticBuffer, ...] = (
+        *program.inputs,
+        *program.outputs,
+        *program.weights,
+        *program.scratch,
+    )
+    if not any(t.elem_type == TensorProto.STRING for t in buffers) and not any(
+        t.elem_type == TensorProto.STRING
+        for node in program.nodes
+        for t in (*node.inputs, *node.outputs)
+    ):
+        return []
+    return [
+        "#ifndef FNNX_STRING_VIEW_ABI_V1",
+        "#define FNNX_STRING_VIEW_ABI_V1",
+        "/* Borrowed UTF-8 bytes, including embedded NUL. Empty views may use NULL.",
+        "   Output views can reference input bytes. Keep those alive while consuming results. */",
+        "typedef struct { const unsigned char* data; size_t length; } fnnx_string_view;",
+        "#endif",
+        "",
+    ]
+
+
+def _payload_bytes(buffer: StaticBuffer) -> int:
+    if buffer.elem_type != TensorProto.STRING or buffer.tensor is None:
+        return 0
+    return sum(len(payload) for payload in buffer.tensor.string_data)
+
+
 def buffer_bytes(buffers: Iterable[StaticBuffer]) -> int:
     return sum(
-        buffer.declared_count * element_size(buffer.elem_type) for buffer in buffers
+        buffer.declared_count * element_size(buffer.elem_type) + _payload_bytes(buffer)
+        for buffer in buffers
     )
+
+
+def _footprint_value(buffers: tuple[StaticBuffer, ...]) -> str:
+    views = sum(b.declared_count for b in buffers if b.elem_type == TensorProto.STRING)
+    size = buffer_bytes(buffers)
+    if not views:
+        return str(size)
+    fixed = size - views * element_size(TensorProto.STRING)
+    return f"({fixed} + {views} * sizeof(fnnx_string_view))"
 
 
 def _preamble(program: Program) -> list[str]:
@@ -192,13 +234,11 @@ def _status_enum(program: Program) -> list[str]:
 
 def _footprint_macros(program: Program) -> list[str]:
     upper = program.prefix.upper()
-    weights = buffer_bytes(program.weights)
-    arena = buffer_bytes(program.scratch)
     return [
         "/* Static memory footprint, in bytes: constant data, scratch space, and the sum. */",
-        f"#define {upper}_WEIGHTS_BYTES {weights}",
-        f"#define {upper}_ARENA_BYTES {arena}",
-        f"#define {upper}_STATIC_BYTES {weights + arena}",
+        f"#define {upper}_WEIGHTS_BYTES {_footprint_value(program.weights)}",
+        f"#define {upper}_ARENA_BYTES {_footprint_value(program.scratch)}",
+        f"#define {upper}_STATIC_BYTES {_footprint_value(program.weights + program.scratch)}",
         "",
     ]
 
@@ -366,12 +406,39 @@ def _entry_definition(
             lines.append(
                 f"    if ({tensor.length_name} == NULL) return {program.prefix.upper()}_{INVALID_ARGUMENT_STATUS};"
             )
-    for statement in (*_dim_guard(program), *body):
+    for statement in (*_dim_guard(program), *_string_guards(program, inputs), *body):
         lines.extend(f"    {line}" if line else "" for line in statement.splitlines())
     lines.append(f"    return {program.prefix.upper()}_OK;")
     lines.append("}")
     lines.append("")
     return lines
+
+
+def _string_guards(program: Program, inputs: tuple[IOTensor, ...]) -> list[str]:
+    dims = {d.name: d.c_name for d in program.runtime_dims}
+    status = f"{program.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+    checks = []
+    for tensor in inputs:
+        if tensor.elem_type != TensorProto.STRING or tensor.elem_count == 0:
+            continue
+        name = tensor.c_name
+        variable = "i" if name != "i" else "j"
+        count = f"{tensor.elem_count}u"
+        if tensor.runtime_shape:
+            count = " * ".join(
+                f"{term.size}u"
+                if term.dim is None
+                else f"{term.coefficient}u * (size_t){dims[term.dim]}"
+                for term in tensor.runtime_shape
+            )
+        view = f"{name}[{variable}]"
+        checks.append(
+            f"if ({name} == NULL) return {status};\n"
+            f"for (size_t {variable} = 0; {variable} < {count}; ++{variable}) {{\n"
+            f"    if ({view}.length && !{view}.data) return {status};\n"
+            "}"
+        )
+    return checks
 
 
 def _dim_guard(program: Program) -> list[str]:
@@ -444,11 +511,30 @@ def _kernel_definitions(program: Program) -> list[str]:
 
 def _literals(buffer: StaticBuffer) -> Iterator[str]:
     assert buffer.tensor is not None
+    if buffer.elem_type == TensorProto.STRING:
+        if len(buffer.tensor.string_data) != buffer.elem_count:
+            raise CompileError(
+                f"String initializer `{buffer.name}` has the wrong length."
+            )
+        return (_string_view_literal(payload) for payload in buffer.tensor.string_data)
     values = to_array(buffer.tensor).reshape(-1)
     if buffer.elem_type in STORAGE_TYPES:
         bits = values.view(f"u{values.itemsize}")
         return (f"{int(value)}u" for value in bits)
     return (scalar_literal(value, buffer.elem_type) for value in values.tolist())
+
+
+def _string_view_literal(payload: bytes) -> str:
+    if not payload:
+        return "{NULL, 0}"
+    try:
+        payload.decode("utf-8")
+    except UnicodeError as exc:
+        raise CompileError("String initializer contains invalid UTF-8.") from exc
+    data = "\n".join(
+        initializer_lines((str(byte) for byte in payload), indent="        ")
+    )
+    return f"{{(const unsigned char[]){{\n{data}\n    }}, {len(payload)}u}}"
 
 
 def _buffer_comment(role: str, buffer: StaticBuffer) -> str:
