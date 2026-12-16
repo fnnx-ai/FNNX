@@ -42,6 +42,7 @@ from onnx import (  # noqa: E402
     helper,
     numpy_helper,
 )
+from onnx.backend.test.case.test_case import TestCase as BackendCase  # noqa: E402
 from onnx.backend.test.loader import load_model_tests  # noqa: E402
 from onnx.backend.test.runner import Runner  # noqa: E402
 
@@ -492,6 +493,23 @@ def test_ratcheted_conformance_test_passes(name):
     case = _corpus().get(name)
     assert case is not None, f"the corpus has no test `{name}`"
 
+    _execute(Path(case.model_dir), rtol=case.rtol, atol=case.atol)
+
+
+@pytest.mark.parametrize(
+    "case",
+    sorted(
+        (
+            case
+            for kind in ("pytorch-operator", "pytorch-converted")
+            for case in load_model_tests(kind=kind)
+        ),
+        key=lambda case: case.name,
+    ),
+    ids=lambda case: case.name,
+)
+def test_shipped_pytorch_model(case: BackendCase) -> None:
+    assert case.model_dir is not None
     _execute(Path(case.model_dir), rtol=case.rtol, atol=case.atol)
 
 
