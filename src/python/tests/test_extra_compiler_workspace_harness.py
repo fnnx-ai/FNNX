@@ -149,3 +149,43 @@ int probe_node(const double *x, double *out) { *out = 2 * *x; return 0; }
     x = np.array([3.0])
     assert model.run(x=x)["out"][0] == 4
     assert model.run_node("double", x=x)["out"][0] == 6
+
+
+@pytest.mark.parametrize("strings", [True, False])
+def test_query_and_fill_share_one_workspace_and_outputs_outlive_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, strings: bool
+) -> None:
+    pytest.importorskip("onnx")
+    from fnnx.extras.compilers.c import compile_onnx
+    from test_extra_compiler_sequence_map import _model
+    from test_extra_compiler_strings import _normalizers
+
+    model = compile_onnx(
+        _normalizers() if strings else _model("Shape"), tmp_path
+    ).load()
+    assert model.workspace_bytes == model.workspace_alignment == 1
+    workspaces: list[ctypes.Array[ctypes.c_char]] = []
+    call = model._entry.call
+
+    def track(*args: Any, **kwargs: Any) -> int:
+        workspaces.append(args[-1])
+        return call(*args, **kwargs)
+
+    monkeypatch.setattr(model._entry, "call", track)
+    if strings:
+        output = model.run(x=["Drop", "a\x00B", ""])["upper"]
+        model.run(x=["other"] * 3)
+    else:
+        output = model.run(first=[np.empty((2, 0)), np.empty(())])["result"]
+        model.run(first=[])
+    assert len(workspaces) == 4
+    assert workspaces[0] is workspaces[1]
+    assert workspaces[2] is workspaces[3]
+    assert workspaces[0] is not workspaces[2]
+    workspaces.clear()
+    gc.collect()
+    if strings:
+        np.testing.assert_array_equal(output, np.array(["A\x00B", ""], object))
+    else:
+        np.testing.assert_array_equal(output[0], [2, 0])
+        np.testing.assert_array_equal(output[1], [])
