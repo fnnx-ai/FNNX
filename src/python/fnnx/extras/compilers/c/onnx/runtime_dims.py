@@ -51,12 +51,17 @@ def resolve_runtime_dims(
 ) -> tuple[RuntimeDim, ...]:
     """Validate the requested runtime dimensions, in the order they were declared."""
     identifiers: dict[str, str] = {}
+    macros: dict[str, str] = {}
     resolved = []
     for name, maximum in (runtime_dims or {}).items():
         if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < 1:
             raise CompileError(
                 f"Runtime dimension `{name}` needs a maximum of at least 1, got "
                 f"{maximum!r}."
+            )
+        if maximum > 2**31 - 1:
+            raise CompileError(
+                f"Runtime dimension `{name}` exceeds the int32_t parameter range."
             )
         if name in (dim_bindings or {}):
             raise CompileError(
@@ -75,6 +80,13 @@ def resolve_runtime_dims(
                 f"Runtime dimensions `{identifiers[identifier]}` and `{name}` both "
                 f"sanitize to the C identifier `{identifier}`; rename one of them."
             )
+        macro = identifier.upper()
+        if macro in macros:
+            raise CompileError(
+                f"Runtime dimensions `{macros[macro]}` and `{name}` use the same C macro "
+                f"for their limits."
+            )
+        macros[macro] = name
         identifiers[identifier] = name
         resolved.append(RuntimeDim(name, maximum, identifier))
     return tuple(resolved)
