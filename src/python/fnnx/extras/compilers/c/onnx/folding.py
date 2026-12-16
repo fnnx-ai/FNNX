@@ -84,6 +84,10 @@ def evaluator_is_version_faithful(
         or (op_type == "BatchNormalization" and revision in (6, 9))
     ):
         return False
+    # ONNX 1.22's AveragePool_1 counts padding in the divisor. Revision 1
+    # requires excluding it, so even constant inputs must reach the C kernel.
+    if normalized == STANDARD_DOMAIN and op_type == "AveragePool" and revision == 1:
+        return False
     implemented = _implemented_revisions(normalized, op_type)
     if implemented and revision in implemented:
         return True

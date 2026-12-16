@@ -24,6 +24,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from string import Template
 
+from onnx import TensorProto, defs
+
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import c_type
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
@@ -204,12 +206,10 @@ static int $name(
     return 0;
 }""")
 
-# Every pooling arrived at opset 1 and was revised repeatedly since — AveragePool gained
-# `ceil_mode` at 10 and `dilations` at 19, MaxPool `Indices` at 8 and `dilations` at 10 — and
-# 22 widened them all to bfloat16. Only 22 is claimed: it is the revision the reference
-# evaluator is version-faithful for and the one every pooling test in the backend corpus
-# imports, so it is the only one anything can vouch for. A model importing an older one gets
-# the unsupported-version error.
+# AveragePool introduced count_include_pad at 7 and dilations at 19.
+# MaxPool gained indices at 8 and dilations at 10. Both added ceil_mode at 10.
+_AVERAGE_VERSIONS = (1, 22)
+_MAX_VERSIONS = (1, 8, 10, 11, 12, 22)
 _VERSIONS = (22,)
 
 
@@ -486,6 +486,8 @@ def _max_unpool(context: NodeContext) -> NodeEmission:
 def _geometry(context: NodeContext) -> _Geometry:
     """The window a pooling node states, resolved to concrete extents and pads."""
     source = context.require_input(0)
+    if context.since_version < 22:
+        _verify_legacy_pool(context, source)
     rank = _spatial_rank(context, source)
     window_shape = _kernel_shape(context, rank)
     strides = spatial_attribute(context, "strides", rank, 1)
@@ -508,6 +510,29 @@ def _geometry(context: NodeContext) -> _Geometry:
             extent + end for extent, end in zip(source.shape[2:], ends)
         ),
     )
+
+
+def _verify_legacy_pool(context: NodeContext, source: TensorRef) -> None:
+    schema = defs.get_schema(context.node.op_type, context.since_version)
+    for attribute in context.node.attribute:
+        if attribute.name not in schema.attributes:
+            raise CompileError(
+                f"Node `{context.label}`: `{schema.name}` does not accept "
+                f"`{attribute.name}` at opset {context.opset_version}."
+            )
+    if len(context.inputs) != 1:
+        raise CompileError(f"Node `{context.label}`: `{schema.name}` takes one input.")
+    if len(context.outputs) > schema.max_output:
+        raise CompileError(
+            f"Node `{context.label}`: `{schema.name}` accepts only "
+            f"{schema.max_output} output(s) at opset {context.opset_version}."
+        )
+    dtype = TensorProto.DataType.Name(source.elem_type).lower()
+    if f"tensor({dtype})" not in schema.type_constraints[0].allowed_type_strs:
+        raise CompileError(
+            f"Node `{context.label}`: `{schema.name}` does not accept "
+            f"`{dtype}` at opset {context.opset_version}."
+        )
 
 
 def _global_geometry(context: NodeContext) -> _Geometry:
@@ -562,7 +587,7 @@ def _window_positions(
     beyond the pads are simply not read — unless it would *start* past the padding, in which
     case the window would be nothing but padding and ONNX drops the position instead.
     """
-    ceil_mode = context.int_attribute("ceil_mode") != 0
+    ceil_mode = context.since_version >= 10 and context.int_attribute("ceil_mode") != 0
     positions = []
     for extent, window, dilation, stride, begin, end in zip(
         input_shape, window_shape, dilations, strides, begins, ends
@@ -602,9 +627,9 @@ def _unpooled_shape(context: NodeContext, source: TensorRef) -> tuple[int, ...]:
     )
 
 
-register_kernel("", "AveragePool", _VERSIONS, _pooling(_average_fold))
+register_kernel("", "AveragePool", _AVERAGE_VERSIONS, _pooling(_average_fold))
 register_kernel("", "LpPool", _VERSIONS, _pooling(_lp_fold))
-register_kernel("", "MaxPool", _VERSIONS, _max_pool)
+register_kernel("", "MaxPool", _MAX_VERSIONS, _max_pool)
 register_kernel("", "GlobalAveragePool", _VERSIONS, _global_pooling(_average_fold))
 register_kernel("", "GlobalLpPool", _VERSIONS, _global_pooling(_lp_fold))
 register_kernel("", "GlobalMaxPool", _VERSIONS, _global_pooling(_max_fold))
