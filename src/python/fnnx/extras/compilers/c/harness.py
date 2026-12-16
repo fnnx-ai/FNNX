@@ -27,7 +27,7 @@ if find_spec("numpy") is None:
     # `pytest.importorskip`) can tell a missing optional dependency from a broken one.
     raise ModuleNotFoundError(
         "The FNNX C load-and-run harness requires numpy. "
-        'Install it with `pip install "fnnx[core]"`.',
+        'Install it with `pip install "fnnx[standard]"`.',
         name="numpy",
     )
 

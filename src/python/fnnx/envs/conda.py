@@ -36,6 +36,7 @@ class CondaLikeEnvManager(BaseEnvManager):
         deps: list[dict[str, Any]] = list(env_spec.get("dependencies", []))
 
         if not deps:
+            # Not `standard`: the resolved fnnx may predate that name.
             deps.append({"package": "fnnx[core]"})
 
         self.selected_pip_deps = select_pip_deps(deps, self.accelerator)

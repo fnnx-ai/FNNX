@@ -31,7 +31,7 @@ jobs:
 
       - name: Install quality dependencies
         working-directory: src/python
-        run: uv sync --locked --extra core --extra test-essential --group dev
+        run: uv sync --locked --extra standard --extra test-essential --group dev
 
       - name: Run Ruff
         working-directory: src/python
@@ -83,7 +83,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -e "src/python[core,${{ matrix.extras }}]"
+          pip install -e "src/python[standard,${{ matrix.extras }}]"
 
       - name: Run tests
         working-directory: src/python
@@ -120,7 +120,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -e "src/python[core,test-essential,compiler]" \
+          pip install -e "src/python[standard,test-essential,compiler]" \
             "onnx==1.22.*" pytest-xdist scikit-learn skl2onnx
 
       - name: Run compiler tests
