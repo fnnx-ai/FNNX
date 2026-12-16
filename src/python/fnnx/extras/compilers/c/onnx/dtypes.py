@@ -175,12 +175,17 @@ _STRING_OPS = frozenset(
 def supports_storage(node: NodeProto, types: Mapping[str, TypeProto]) -> bool:
     standard = node.domain in ("", "ai.onnx")
     raw = standard and node.op_type in _STORAGE_OPS
+    string_encoder = node.domain == "ai.onnx.ml" and node.op_type in {
+        "LabelEncoder",
+        "OneHotEncoder",
+    }
     allowed = _REDUCED_FORMATS.get(node.op_type, ()) if standard else ()
     for name in (*node.input, *node.output):
         if name in types:
             elem_type = types[name].tensor_type.elem_type
             if elem_type == TensorProto.STRING and not (
-                standard and node.op_type in _STRING_OPS
+                (standard and node.op_type in _STRING_OPS)
+                or (string_encoder and name in node.input)
             ):
                 return False
             if elem_type in STORAGE_TYPES and not raw and elem_type not in allowed:

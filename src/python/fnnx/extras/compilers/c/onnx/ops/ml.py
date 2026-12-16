@@ -45,6 +45,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import Scalar, pointwise
+from fnnx.extras.compilers.c.onnx.ops.logic import string_equal
 
 _INITIAL_VERSIONS = (1,)
 _LABEL_ENCODER_VERSIONS = (4,)
@@ -147,7 +148,7 @@ static $status $name(
         const $element value = in[index];
         ptrdiff_t chosen = -1;
         for (category = 0; category < category_count; ++category) {
-            if (value == categories[category]) {
+            if ($match) {
                 chosen = (ptrdiff_t)category;
             }
         }
@@ -411,12 +412,12 @@ def _one_hot_encoder(context: NodeContext) -> NodeEmission:
     the failure the op's schema prescribes, reported through the status enum.
     """
     source = context.require_input(0)
-    categories = [int(value) for value in context.attribute("cats_int64s", [])]
+    strings = source.elem_type == TensorProto.STRING
+    attribute = "cats_strings" if strings else "cats_int64s"
+    categories = context.attribute(attribute, [])
     if not categories:
         raise CompileError(
-            f"Node `{context.label}`: OneHotEncoder sets no `cats_int64s`; a numeric input "
-            "is encoded against the integer category list, `cats_strings` being reachable "
-            "only from the string input this compiler does not support."
+            f"Node `{context.label}`: OneHotEncoder sets no `{attribute}`."
         )
     result = _float_result(context, (*source.shape, len(categories)))
 
@@ -428,13 +429,16 @@ def _one_hot_encoder(context: NodeContext) -> NodeEmission:
         name=name,
         element=c_type(source.elem_type),
         status="void" if zeros else "int",
+        match=string_equal("value", "categories[category]")
+        if strings
+        else "value == categories[category]",
         missing="" if zeros else _ONE_HOT_MISS,
         result="" if zeros else "    return 0;\n",
     )
     data, symbol = constant_data(
         context,
         "categories",
-        np.array(categories).astype(numpy_dtype_name(source.elem_type)),
+        np.array(categories, dtype=numpy_dtype_name(source.elem_type)),
     )
     arguments = [
         result.expr,
@@ -468,12 +472,11 @@ def _label_encoder(context: NodeContext) -> NodeEmission:
     verify_shape(context, result, source.shape)
     keys, values, fallback = _label_pairs(context, source, result)
 
-    floating = source.elem_type in FLOAT_TYPES
-    match = (
-        "value == keys[pair] || (isnan((double)value) && isnan((double)keys[pair]))"
-        if floating
-        else "value == keys[pair]"
-    )
+    match = "value == keys[pair]"
+    if source.elem_type == TensorProto.STRING:
+        match = string_equal("value", "keys[pair]")
+    elif source.elem_type in FLOAT_TYPES:
+        match += " || (isnan((double)value) && isnan((double)keys[pair]))"
     name = kernel_name(context, c_type(source.elem_type), c_type(result.elem_type))
     definition = _LABEL_ENCODER_TEMPLATE.substitute(
         name=name,
@@ -626,18 +629,19 @@ def _label_pairs(
 ) -> tuple[np.ndarray, np.ndarray, float | int]:
     """`LabelEncoder`'s key/value tables and its default, in the attribute family in force.
 
-    ONNX carries the mapping in one of three families and the schema picks whichever is set,
-    in the order the reference evaluator reads them; the pairs stop at the shorter of the two
-    lists. The string family never reaches here — ONNX's own type inference refuses a key type
-    that differs from the input's, and a string result is refused by the static verification —
-    so it is the numeric families or nothing.
+    String keys are length-delimited. The emitted numeric table and fallback have
+    the output tensor's element type.
     """
     keys = _label_table(context, "keys", source.elem_type)
     values = _label_table(context, "values", result.elem_type)
     if keys is None or values is None:
         raise CompileError(
-            f"Node `{context.label}`: LabelEncoder sets no numeric `keys_*`/`values_*` "
+            f"Node `{context.label}`: LabelEncoder sets no matching `keys_*`/`values_*` "
             f"pair to map `{element_type_name(source.elem_type)}` through."
+        )
+    if source.elem_type == TensorProto.STRING and len(keys) != len(values):
+        raise CompileError(
+            f"Node `{context.label}`: LabelEncoder key and value lengths differ."
         )
     pairs = min(len(keys), len(values))
     return keys[:pairs], values[:pairs], _label_default(context, result.elem_type)
@@ -645,6 +649,14 @@ def _label_pairs(
 
 def _label_table(context: NodeContext, role: str, elem_type: int) -> np.ndarray | None:
     """The `role` list of the first attribute family the node sets, at `elem_type`."""
+    if elem_type == TensorProto.STRING:
+        strings = context.attribute(f"{role}_strings", [])
+        if strings:
+            return np.array(strings, dtype=object)
+        tensor = context.attribute(f"{role}_tensor", None)
+        if tensor is not None and tensor.data_type == TensorProto.STRING:
+            return np.array(tensor.string_data, dtype=object)
+        return None
     for family in (f"{role}_floats", f"{role}_int64s"):
         values = context.attribute(family, [])
         if values:
@@ -659,7 +671,12 @@ def _label_default(context: NodeContext, elem_type: int) -> float | int:
     """The value an element matching no key takes, from the family the values came from."""
     tensor = context.attribute("default_tensor", None)
     if tensor is not None:
-        return to_array(tensor).reshape(-1).tolist()[0]
+        data = to_array(tensor)
+        if data.size != 1 or tensor.data_type != elem_type:
+            raise CompileError(
+                f"Node `{context.label}`: LabelEncoder requires a scalar default matching its values."
+            )
+        return float(data.item()) if elem_type in FLOAT_TYPES else int(data.item())
     if context.attribute("values_floats", []):
         return context.float_attribute("default_float")
     if context.attribute("values_int64s", []):

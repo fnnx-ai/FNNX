@@ -195,7 +195,9 @@ def _constant_inputs(
         if not name or name in inputs:
             continue
         constant = constants.get(name)
-        if constant is None:
+        # numpy_helper.to_array first builds a fixed-width Unicode array,
+        # which strips trailing NULs from string elements.
+        if constant is None or constant.data_type == TensorProto.STRING:
             return None
         inputs[name] = constant
     return list(inputs.values())
@@ -251,6 +253,21 @@ def _static_value(
     """Exact tensor rules independent of the evaluator's versioned implementations."""
     if normalize_domain(node.domain) != STANDARD_DOMAIN or len(node.output) != 1:
         return None
+    if node.op_type == "Constant" and len(node.attribute) == 1:
+        attr = node.attribute[0]
+        if attr.name == "value" and attr.t.data_type == TensorProto.STRING:
+            result = TensorProto()
+            result.CopyFrom(attr.t)
+            result.name = node.output[0]
+            return result
+        if attr.name in ("value_string", "value_strings"):
+            scalar = attr.name == "value_string"
+            return TensorProto(
+                name=node.output[0],
+                data_type=TensorProto.STRING,
+                dims=[] if scalar else [len(attr.strings)],
+                string_data=[attr.s] if scalar else attr.strings,
+            )
     if node.op_type not in _SHAPE_ONLY_OPS and node.op_type not in {
         "Identity",
         "Cast",

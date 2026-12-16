@@ -143,3 +143,102 @@ int main(void) {
         check=True,
     )
     subprocess.run([str(binary)], check=True)
+
+
+def _encoder(node: NodeProto, output: int, shape: list[int | str]) -> ModelProto:
+    model = _model([node], {"x": (T.STRING, [2, 3])}, {"y": (output, shape)})
+    model.opset_import.append(helper.make_opsetid("ai.onnx.ml", 4))
+    return model
+
+
+@pytest.mark.parametrize("as_tensor", [True, False])
+def test_label_encoder_null_bytes_duplicate_keys_and_default(
+    as_tensor: bool, tmp_path: Path
+) -> None:
+    keys = ["a\x00b", "é", "a\x00", "", "é"]
+    values = [1, 2, -3, 4, 50]
+    if as_tensor:
+        node = helper.make_node(
+            "LabelEncoder",
+            ["x"],
+            ["y"],
+            domain="ai.onnx.ml",
+            keys_tensor=numpy_helper.from_array(np.array(keys, object)),
+            values_tensor=numpy_helper.from_array(np.array(values, np.int64)),
+            default_tensor=numpy_helper.from_array(np.array(-6, np.int64)),
+        )
+    else:
+        node = helper.make_node(
+            "LabelEncoder",
+            ["x"],
+            ["y"],
+            domain="ai.onnx.ml",
+            keys_strings=keys,
+            values_int64s=values,
+            default_int64=-6,
+        )
+    model = _encoder(node, T.INT64, [2, 3])
+    first = compile_onnx(model, tmp_path / "one")
+    second = compile_onnx(model, tmp_path / "two")
+    assert first.header_path.read_bytes() == second.header_path.read_bytes()
+    x = np.array([["a", "a\x00", "é"], ["a\x00b", "", "🦊"]], object)
+    np.testing.assert_array_equal(
+        first.load().run(x=x)["y"], [[-6, -3, 50], [1, 4, -6]]
+    )
+
+
+def test_label_encoder_requires_matching_table_lengths(tmp_path: Path) -> None:
+    node = helper.make_node(
+        "LabelEncoder",
+        ["x"],
+        ["y"],
+        domain="ai.onnx.ml",
+        keys_strings=["a", "b"],
+        values_floats=[1.0],
+    )
+    with pytest.raises(CompileError):
+        compile_onnx(_encoder(node, T.FLOAT, [2, 3]), tmp_path)
+
+
+@pytest.mark.parametrize("zeros", [0, 1])
+def test_one_hot_encoder_string_categories(zeros: int, tmp_path: Path) -> None:
+    categories = ["", "e\x00", "e", "é"]
+    node = helper.make_node(
+        "OneHotEncoder",
+        ["x"],
+        ["y"],
+        domain="ai.onnx.ml",
+        cats_strings=categories,
+        zeros=zeros,
+    )
+    model = _encoder(node, T.FLOAT, [2, 3, len(categories)])
+    native = compile_onnx(model, tmp_path).load()
+    x = np.array([["", "é", "e"], ["é", "e\x00", ""]], object)
+    np.testing.assert_array_equal(
+        native.run(x=x)["y"], x[..., None] == np.array(categories, object)
+    )
+    x[1, 2] = "absent"
+    if not zeros:
+        with pytest.raises(HarnessError, match="status 1"):
+            native.run(x=x)
+    else:
+        np.testing.assert_array_equal(
+            native.run(x=x)["y"], x[..., None] == np.array(categories, object)
+        )
+
+
+def test_string_constant_folding_preserves_trailing_nul(tmp_path: Path) -> None:
+    values = np.array(["a\x00", "é", ""], object)
+    model = _model(
+        [
+            helper.make_node(
+                "Constant", [], ["a"], value=numpy_helper.from_array(values)
+            ),
+            helper.make_node("Constant", [], ["b"], value_strings=["a", "é", "\x00"]),
+            helper.make_node("Equal", ["a", "b"], ["same"]),
+        ],
+        {},
+        {"same": (T.BOOL, [3])},
+    )
+    out = compile_onnx(model, tmp_path).load().run({})["same"]
+    np.testing.assert_array_equal(out, [False, True, False])

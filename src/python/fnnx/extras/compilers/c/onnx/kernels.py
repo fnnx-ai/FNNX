@@ -222,14 +222,16 @@ def constant_data(
     one definition and two different tables can never collide on a name.
     """
     array = np.ascontiguousarray(values)
-    digest = hashlib.sha256(
-        f"{array.dtype.str}{array.shape}".encode() + array.tobytes()
-    )
+    tensor = from_array(array)
+    # Object arrays store process-local pointers. Hash the serialized string payloads.
+    payload = tensor.SerializeToString() if array.dtype.hasobject else array.tobytes()
+    digest = hashlib.sha256(f"{array.dtype.str}{array.shape}".encode() + payload)
     symbol = (
         f"{context.prefix}_{context.node.op_type.lower()}_{role}_"
         f"{digest.hexdigest()[:12]}"
     )
-    return ConstantData(symbol, from_array(array, symbol)), symbol
+    tensor.name = symbol
+    return ConstantData(symbol, tensor), symbol
 
 
 def broadcast_strides(
