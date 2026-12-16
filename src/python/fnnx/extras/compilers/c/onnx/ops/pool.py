@@ -208,7 +208,7 @@ static int $name(
 
 # AveragePool introduced count_include_pad at 7 and dilations at 19.
 # MaxPool gained indices at 8 and dilations at 10. Both added ceil_mode at 10.
-_AVERAGE_VERSIONS = (1, 22)
+_AVERAGE_VERSIONS = (1, 7, 22)
 _MAX_VERSIONS = (1, 8, 10, 11, 12, 22)
 _VERSIONS = (22,)
 
@@ -538,6 +538,8 @@ def _verify_legacy_pool(context: NodeContext, source: TensorRef) -> None:
 def _global_geometry(context: NodeContext) -> _Geometry:
     """A `Global*` pooling: one window covering every spatial position of the operand."""
     source = context.require_input(0)
+    if context.since_version < 22:
+        _verify_legacy_pool(context, source)
     rank = _spatial_rank(context, source)
     return _Geometry(
         batch_count=source.shape[0],
@@ -630,7 +632,7 @@ def _unpooled_shape(context: NodeContext, source: TensorRef) -> tuple[int, ...]:
 register_kernel("", "AveragePool", _AVERAGE_VERSIONS, _pooling(_average_fold))
 register_kernel("", "LpPool", _VERSIONS, _pooling(_lp_fold))
 register_kernel("", "MaxPool", _MAX_VERSIONS, _max_pool)
-register_kernel("", "GlobalAveragePool", _VERSIONS, _global_pooling(_average_fold))
+register_kernel("", "GlobalAveragePool", (1, 22), _global_pooling(_average_fold))
 register_kernel("", "GlobalLpPool", _VERSIONS, _global_pooling(_lp_fold))
 register_kernel("", "GlobalMaxPool", _VERSIONS, _global_pooling(_max_fold))
 register_kernel("", "MaxUnpool", _VERSIONS, _max_unpool)

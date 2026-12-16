@@ -37,7 +37,7 @@ def _pool_model(
     )
 
 
-@pytest.mark.parametrize("version", [1, 6, 22])
+@pytest.mark.parametrize("version", [1, 6, 7, 9, 22])
 def test_average_pool_excludes_padding_by_default(tmp_path: Path, version: int) -> None:
     model = _pool_model("AveragePool", version, kernel_shape=[3], pads=[1, 1])
     values = np.array([[[1, 2, 3, 4]]], dtype=np.float32)
@@ -97,7 +97,7 @@ def test_legacy_max_pool_respects_dilation_and_ceil_mode(
     np.testing.assert_array_equal(result["y"], [[[2, 3, 3]]])
 
 
-@pytest.mark.parametrize("version", [7, 10, 11, 19])
+@pytest.mark.parametrize("version", [10, 11, 19])
 def test_average_pool_does_not_inherit_v1_across_schema_changes(
     tmp_path: Path, version: int
 ) -> None:
@@ -108,9 +108,10 @@ def test_average_pool_does_not_inherit_v1_across_schema_changes(
         compile_onnx(model, tmp_path)
 
 
-def test_average_pool_honors_the_include_pad_flag(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [7, 9, 22])
+def test_average_pool_honors_the_include_pad_flag(tmp_path: Path, version: int) -> None:
     model = _pool_model(
-        "AveragePool", 22, kernel_shape=[2], pads=[1, 0], count_include_pad=1
+        "AveragePool", version, kernel_shape=[2], pads=[1, 0], count_include_pad=1
     )
     x = np.array([[[2, 4, 8, 16]]], dtype=np.float32)
     result = compile_onnx(model, tmp_path).load().run({"x": x})
@@ -123,6 +124,8 @@ def test_average_pool_honors_the_include_pad_flag(tmp_path: Path) -> None:
         ("AveragePool", 6, "count_include_pad", 1),
         ("AveragePool", 6, "ceil_mode", 1),
         ("AveragePool", 6, "dilations", [2]),
+        ("AveragePool", 7, "ceil_mode", 1),
+        ("AveragePool", 9, "dilations", [2]),
         ("MaxPool", 6, "storage_order", 0),
         ("MaxPool", 8, "dilations", [2]),
     ],
@@ -186,4 +189,20 @@ def test_legacy_pool_rejects_an_extra_input(tmp_path: Path) -> None:
     model = _pool_model("MaxPool", 6, kernel_shape=[3])
     model.graph.node[0].input.append("x")
     with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("version", [1, 9, 21, 22])
+def test_global_average_pool_preserves_batch_and_channels(
+    tmp_path: Path, version: int
+) -> None:
+    model = _pool_model("GlobalAveragePool", version, shape=(2, 3, 5, 2))
+    x = np.arange(60, dtype=np.float32).reshape(2, 3, 5, 2)
+    result = compile_onnx(model, tmp_path).load().run({"x": x})
+    np.testing.assert_array_equal(result["y"], x.mean(axis=(2, 3), keepdims=True))
+
+
+def test_global_average_pool_rejects_local_kernel(tmp_path: Path) -> None:
+    model = _pool_model("GlobalAveragePool", 9, kernel_shape=[2])
+    with pytest.raises(CompileError, match="kernel_shape"):
         compile_onnx(model, tmp_path)

@@ -1231,7 +1231,10 @@ _AVERAGE_POOL_VARIANTS = (
     Variant("spatial_1d_strided", ((2, 2, 7),), {"kernel_shape": [3], "strides": [2]}),
     Variant("spatial_1d_padded", ((2, 2, 7),), {"kernel_shape": [3], "pads": [2, 1]}),
     Variant(
-        "spatial_1d_dilated", ((2, 2, 7),), {"kernel_shape": [3], "dilations": [2]}
+        "spatial_1d_dilated",
+        ((2, 2, 7),),
+        {"kernel_shape": [3], "dilations": [2]},
+        versions=(19, 22),
     ),
     Variant("spatial_2d", ((2, 3, 5, 4),), {"kernel_shape": [3, 2]}),
     Variant("pads", ((2, 3, 5, 4),), {"kernel_shape": [3, 2], "pads": [1, 1, 1, 1]}),
@@ -1242,7 +1245,10 @@ _AVERAGE_POOL_VARIANTS = (
     ),
     Variant("strides", ((2, 3, 5, 4),), {"kernel_shape": [3, 2], "strides": [2, 2]}),
     Variant(
-        "dilations", ((2, 3, 5, 4),), {"kernel_shape": [3, 2], "dilations": [2, 1]}
+        "dilations",
+        ((2, 3, 5, 4),),
+        {"kernel_shape": [3, 2], "dilations": [2, 1]},
+        versions=(19, 22),
     ),
     Variant(
         "strided_dilated_padded",
@@ -1253,6 +1259,7 @@ _AVERAGE_POOL_VARIANTS = (
             "dilations": [1, 2],
             "pads": [1, 2, 0, 1],
         },
+        versions=(19, 22),
     ),
     # The padded positions counted, and not: the only thing that tells the two apart is a
     # window the padding reaches into, so every one of these pads.
@@ -1282,6 +1289,7 @@ _AVERAGE_POOL_VARIANTS = (
         "ceil_mode",
         ((1, 1, 4, 4),),
         {"kernel_shape": [3, 3], "strides": [2, 2], "ceil_mode": 1},
+        versions=(10, 11, 19, 22),
     ),
     Variant(
         "ceil_mode_dilated",
@@ -1292,6 +1300,7 @@ _AVERAGE_POOL_VARIANTS = (
             "dilations": [2, 2],
             "ceil_mode": 1,
         },
+        versions=(19, 22),
     ),
     # The position ONNX drops again: rounding up puts the last window's own start beyond the
     # padding, where it would cover nothing but pad.
@@ -1305,6 +1314,7 @@ _AVERAGE_POOL_VARIANTS = (
             "ceil_mode": 1,
             "count_include_pad": 1,
         },
+        versions=(10, 11, 19, 22),
     ),
     Variant("unit_window", ((2, 3, 5, 4),), {"kernel_shape": [1, 1]}),
     Variant("spatial_3d", ((1, 2, 4, 3, 3),), {"kernel_shape": [2, 2, 2]}),
