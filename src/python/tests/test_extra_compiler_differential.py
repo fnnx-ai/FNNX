@@ -2779,12 +2779,30 @@ _RANGE_VARIANTS = (
     ),
 )
 
+
 # OneHot's depth is the extent of the axis it inserts, so it is an initializer; the two
 # values it selects between are parameters, pinned for the reason Clip's bounds are — and
 # pinned to ordinary numbers, since the reference reaches them through `off + (on - off) * m`
 # rather than by selecting, which is the same value for every pair but an infinite one and no
 # value at all for a boolean one, where numpy refuses to subtract. ONNX's own shape inference
 # refuses indices of rank 0, so the smallest case here is rank 1.
+def _one_hot_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    node = model.graph.node[0]
+    indices = feeds[node.input[0]]
+    if not np.issubdtype(indices.dtype, np.floating):
+        return list(ReferenceEvaluator(model).run(None, dict(feeds)))
+    # The reference evaluator omits the schema's cast of floating indices.
+    depth = int(numpy_helper.to_array(model.graph.initializer[0]).item())
+    result = indices.astype(np.int64)
+    if model.opset_import[0].version >= 11:
+        result = np.where(result < 0, result + depth, result)
+    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    axis = int(attrs.get("axis", -1))
+    off, on = feeds[node.input[2]]
+    values = np.where(result[..., None] == np.arange(depth), on, off)
+    return [np.moveaxis(values, -1, axis)]
+
+
 _ONE_HOT_VALUES = (2, 7)
 _ONE_HOT_VARIANTS = _typed_at(
     (
@@ -2827,8 +2845,7 @@ _ONE_HOT_VARIANTS = _typed_at(
             ((0, 3), (), (2,)),
             values={0: (), 1: 4, 2: _ONE_HOT_VALUES},
         ),
-        # ONNX types the indices and the depth as any numeric tensor, and folds an index into
-        # the depth whichever it is: a fractional one then matches no position at all.
+        # Non-integer indices convert to int64 before the range check.
         Variant(
             "float_indices",
             ((4,), (), (2,)),
@@ -6513,6 +6530,7 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     ("", "OneHot"): Sweep(
         Kind.POINTWISE,
         _ONE_HOT_VARIANTS,
+        oracle=_one_hot_outputs,
         # The output — and so the sweep's element types — is the type of the two values the
         # op selects between; the indices and the depth are typed independently of it.
         type_operand=2,

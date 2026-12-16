@@ -407,6 +407,10 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
             "SplitToSequence",
         }:
             return True
+        # Reference OneHot compares fractions instead of converting to int64,
+        # and arithmetic selection can destroy signed zeros and infinities.
+        if node.op_type == "OneHot":
+            return True
         # Older ONNX evaluators wrap every coordinate in circular mode.
         if node.op_type == "TensorScatter" and any(
             a.name == "mode" and a.s == b"circular" for a in node.attribute

@@ -78,3 +78,62 @@ def test_one_hot_bfloat_values_are_not_integer_codes(tmp_path: Path) -> None:
         [[np.inf, -0.0, -0.0, -0.0, -0.0], [-0.0, -0.0, np.inf, np.inf, -0.0]], dtype
     )
     np.testing.assert_array_equal(out.view(np.uint16), expected.view(np.uint16))
+
+
+@pytest.mark.parametrize("version", [9, 11, 28])
+def test_one_hot_converts_float_indices_before_wrapping(
+    tmp_path: Path, version: int
+) -> None:
+    if defs.onnx_opset_version() < version:
+        pytest.skip(f"ONNX opset {version} required")
+    indices = np.array(
+        [
+            -3.95,
+            -1.2,
+            -0.6,
+            0.3,
+            1.99,
+            2.1,
+            3.8,
+            -4.01,
+            -np.inf,
+            np.nan,
+            np.inf,
+            np.finfo(np.float64).max,
+            -(2.0**63),
+            2.0**63,
+        ]
+    )
+    values = np.array([-0.0, np.inf], np.float32)
+    result = _run(tmp_path, version, indices, values, 3)
+    expected = np.full((3, len(indices)), -0.0, dtype=np.float32)
+    expected[0, [2, 3]] = expected[1, 4] = expected[2, 5] = np.inf
+    if version >= 11:
+        expected[0, 0] = expected[2, 1] = np.inf
+    np.testing.assert_array_equal(result.view(np.uint32), expected.view(np.uint32))
+    assert _run(tmp_path, version, indices, values, 0).shape == (0, len(indices))
+
+
+def test_one_hot_preserves_fractional_index_rules_for_constant_operands(
+    tmp_path: Path,
+) -> None:
+    from onnx import numpy_helper
+
+    indices = np.array([1.5, -1.5, -4, 4], np.float32)
+    values = np.array([-0.0, np.inf], np.float32)
+    graph = helper.make_graph(
+        [helper.make_node("OneHot", ["indices", "depth", "values"], ["y"])],
+        "fixed",
+        [],
+        [helper.make_tensor_value_info("y", T.FLOAT, [4, 3])],
+        initializer=[
+            numpy_helper.from_array(indices, "indices"),
+            numpy_helper.from_array(np.array(3, np.int64), "depth"),
+            numpy_helper.from_array(values, "values"),
+        ],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)])
+    result = compile_onnx(model, tmp_path).load().run()["y"]
+    expected = np.full((4, 3), -0.0, dtype=np.float32)
+    expected[0, 1] = expected[1, 2] = np.inf
+    np.testing.assert_array_equal(result.view(np.uint32), expected.view(np.uint32))

@@ -317,11 +317,12 @@ def _fold(context: NodeContext, elem_type: int) -> CFunction:
     name = f"{context.prefix}_onehot_fold_{element}"
     lines = [f"static size_t {name}({element} value, size_t depth)", "{"]
     if floating:
-        # As in the reference evaluator, a fractional index matches no class.
-        lines.append(
-            "    if (!isfinite(value) || value != trunc(value) || "
-            "value < -0x1p63 || value >= 0x1p63) return depth;"
-        )
+        # Cast to int64 only where defined. Truncate before testing the sign
+        # so indices between -1 and 0 select class zero in every revision.
+        lines += [
+            "    if (!isfinite(value) || value < -0x1p63 || value >= 0x1p63) return depth;",
+            "    value = trunc(value);",
+        ]
     if elem_type not in UNSIGNED_TYPES:
         if context.since_version >= 11:
             lines += [
