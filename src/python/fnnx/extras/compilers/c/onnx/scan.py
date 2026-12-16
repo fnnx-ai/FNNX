@@ -14,6 +14,7 @@ from fnnx.extras.compilers.c.onnx.emit import UniqueNames
 from fnnx.extras.compilers.c.onnx.folding import free_names
 from fnnx.extras.compilers.c.onnx.kernels import TensorRef
 from fnnx.extras.compilers.c.onnx.loop import LoopPlan, StatePlan, plan_states
+from fnnx.extras.compilers.c.onnx.runtime_dims import RuntimeDim
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,7 @@ def _plan_sequence(
     prefix: str,
     *,
     runtime_shapes: bool,
+    time: RuntimeDim | None = None,
 ) -> tuple[GraphProto, LoopPlan]:
     graph, count, length, sources, targets = _layout(node, opset, inputs, outputs)
     # A single iteration reads only caller inputs and every frame is contiguous.
@@ -165,9 +167,12 @@ def _plan_sequence(
         if any(s.tensor.elem_count for s in (*sources, *targets))
         else "uint64_t"
     )
+    if time is not None and (time.maximum != length or not runtime_shapes):
+        raise CompileError("Inconsistent runtime Scan capacity.")
+    extent = f"({counter}){time.c_name}" if time is not None else f"{length}u"
     before = [
         *states.before,
-        f"const {counter} {steps} = {length}u;",
+        f"const {counter} {steps} = {extent};",
         f"for ({counter} {index} = 0; {index} < {steps}; ++{index}) {{",
     ]
     after: list[str] = []
@@ -221,12 +226,20 @@ def plan_scan(
     prefix: str,
     *,
     runtime_shapes: bool,
+    time: RuntimeDim | None = None,
 ) -> tuple[GraphProto, LoopPlan]:
     if opset != 8:
         if not node.input[0]:
             raise CompileError("Scan inputs cannot be omitted.")
         return _plan_sequence(
-            node, opset, inputs, outputs, names, prefix, runtime_shapes=runtime_shapes
+            node,
+            opset,
+            inputs,
+            outputs,
+            names,
+            prefix,
+            runtime_shapes=runtime_shapes,
+            time=time,
         )
 
     # Scan-8 restarts every state for each item in a leading batch dimension.

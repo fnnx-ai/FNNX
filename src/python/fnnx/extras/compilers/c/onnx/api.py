@@ -19,6 +19,7 @@ from fnnx.extras.compilers.c.onnx.header import buffer_bytes, render_header
 from fnnx.extras.compilers.c.onnx.loader import display_domain, load_model
 from fnnx.extras.compilers.c.onnx.memory import plan_memory, share_index_tables
 from fnnx.extras.compilers.c.onnx.runtime_dims import ShapeTerm, resolve_runtime_dims
+from fnnx.extras.compilers.c.onnx.scan_time import direct_scan
 from fnnx.extras.compilers.c.onnx.specialize import specialize
 from fnnx.extras.compilers.c.result import CompileResult
 from fnnx.extras.compilers.c.sequence_view import (
@@ -57,11 +58,12 @@ def compile_onnx(
             runtime_dims=dims,
         )
 
-    program = (
-        specialize(build, dims, dim_bindings=dim_bindings or {})
-        if dims
-        else build(dim_bindings or {})
-    )
+    bindings = dim_bindings or {}
+    program = direct_scan(loaded, dims, prefix=prefix, dim_bindings=bindings)
+    if program is None:
+        program = (
+            specialize(build, dims, dim_bindings=bindings) if dims else build(bindings)
+        )
     return write_artifact(
         program,
         output_dir,

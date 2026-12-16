@@ -210,6 +210,7 @@ def build_program(
     prefix: str | None = None,
     scope: ArtifactScope | None = None,
     runtime_dims: tuple[RuntimeDim, ...] = (),
+    scan_time: RuntimeDim | None = None,
 ) -> Program:
     """Plan the C code for a prepared graph.
 
@@ -219,7 +220,7 @@ def build_program(
     scope of the graph's own; a caller passing one owns reserving `runtime_dims`' parameter
     names in it, so that no tensor is emitted under a name a parameter already carries.
     """
-    return _ProgramBuilder(prepared, prefix, scope, runtime_dims).build()
+    return _ProgramBuilder(prepared, prefix, scope, runtime_dims, scan_time).build()
 
 
 def reserve_dim_parameters(
@@ -285,6 +286,7 @@ class _ProgramBuilder:
     requested_prefix: str | None
     requested_scope: ArtifactScope | None = None
     runtime_dims: tuple[RuntimeDim, ...] = ()
+    scan_time: RuntimeDim | None = None
 
     prefix: str = field(init=False)
     scope: ArtifactScope = field(init=False)
@@ -1009,6 +1011,7 @@ class _ProgramBuilder:
                 self.names,
                 self.scope.prefix,
                 runtime_shapes=bool(self.runtime_dims),
+                time=self.scan_time if self.depth == 0 else None,
             )
         else:
             graph = node.attribute[0].g
