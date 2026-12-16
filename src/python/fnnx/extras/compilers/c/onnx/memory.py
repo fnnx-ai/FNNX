@@ -256,6 +256,10 @@ def forward_state_copies(graph: GraphProto, program: Program) -> Program:
         buffer_uses=tuple(
             tuple(aliases.get(s, s) for s in step) for step in program.buffer_uses
         ),
+        pins=tuple(
+            replace(pin, symbols=tuple(aliases.get(s, s) for s in pin.symbols))
+            for pin in program.pins
+        ),
     )
 
 
@@ -306,6 +310,7 @@ def plan_memory(program: Program) -> Program:
             ),
             buffer_uses=(),
             inplace_pairs=(),
+            storage_aliases=tuple(aliases.items()),
         ),
         aliases,
     )

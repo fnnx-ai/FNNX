@@ -26,6 +26,7 @@ from fnnx.extras.compilers.c.onnx.memory import (
     plan_memory,
     share_index_tables,
 )
+from fnnx.extras.compilers.c.onnx.plan_check import verify_plan
 from fnnx.extras.compilers.c.onnx.runtime_dims import ShapeTerm, resolve_runtime_dims
 from fnnx.extras.compilers.c.onnx.scan_time import direct_scan
 from fnnx.extras.compilers.c.onnx.specialize import specialize
@@ -103,8 +104,11 @@ def write_artifact(
     The last step of every compilation, and the only one that writes: a model that fails to
     compile leaves no partial artifact behind.
     """
-    planned = share_index_tables(plan_memory(program))
+    planned = plan_memory(program)
+    verification = verify_plan(program, planned)
+    planned = share_index_tables(planned)
     report = build_report(planned, options=options)
+    report["memory_verification"] = verification
     original_bytes = buffer_bytes(program.scratch)
     report["memory_plan"] = {
         "original_arena_bytes": original_bytes,

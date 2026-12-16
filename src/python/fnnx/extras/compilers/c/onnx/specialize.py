@@ -100,7 +100,9 @@ def specialize(
             program = _build_at(build, dim_bindings, binding, dims)
         try:
             _check_binding(plan, program, binding, dims)
-            same_schedule &= program.buffer_uses == plan.buffer_uses
+            same_schedule &= (
+                program.buffer_uses == plan.buffer_uses and program.pins == plan.pins
+            )
             inplace.intersection_update(program.inplace_pairs)
         except CompileError as error:
             raise CompileError(f"At {_probe_label(binding, dims)}: {error}") from error
@@ -109,7 +111,7 @@ def specialize(
     verified = _specialize_bodies(plan, dims, checked)
     # A single static allocation must be safe in every runtime branch.
     if not same_schedule:
-        return replace(verified, buffer_uses=(), inplace_pairs=())
+        return replace(verified, buffer_uses=(), inplace_pairs=(), pins=())
     return replace(
         verified,
         inplace_pairs=tuple(pair for pair in plan.inplace_pairs if pair in inplace),

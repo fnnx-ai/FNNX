@@ -170,6 +170,15 @@ class ArtifactScope:
 
 
 @dataclass(frozen=True)
+class PinnedRange:
+    """A call or loop whose boundaries must retain the enclosing buffers."""
+
+    begin: int
+    end: int
+    symbols: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Program:
     """Everything the header renderer needs, with every ordering already fixed.
 
@@ -196,6 +205,8 @@ class Program:
     default_item_count: int = 0
     index_tables: tuple[IndexTable, ...] = ()
     inplace_pairs: tuple[tuple[str, str], ...] = ()
+    pins: tuple[PinnedRange, ...] = ()
+    storage_aliases: tuple[tuple[str, str], ...] = ()
 
     @property
     def index_counts(self) -> dict[str, int]:
@@ -318,6 +329,7 @@ class _ProgramBuilder:
     statement_owners: list[str] = field(default_factory=list, init=False)
     buffer_uses: list[tuple[str, ...]] = field(default_factory=list, init=False)
     inplace_pairs: list[tuple[str, str]] = field(default_factory=list, init=False)
+    pins: list[PinnedRange] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
         graph = self.prepared.model.graph
@@ -417,6 +429,7 @@ class _ProgramBuilder:
             body_owners=tuple([""] * len(prologue) + self.statement_owners),
             buffer_uses=tuple(self.buffer_uses),
             inplace_pairs=tuple(self.inplace_pairs),
+            pins=tuple(self.pins),
             default_item_count=self.default_item_count,
         )
 
@@ -1039,6 +1052,7 @@ class _ProgramBuilder:
             if ref is not None
         )
         self.referenced.update(plan.referenced)
+        begin = len(self.buffer_uses)
         self.buffer_uses.append(pinned)
         self._emit(plan.before, label)
         try:
@@ -1053,6 +1067,7 @@ class _ProgramBuilder:
                 f"Node `{label}`, {node.op_type} body: {error}"
             ) from error
         self._emit(plan.after, label)
+        self.pins.append(PinnedRange(begin, len(self.buffer_uses), pinned))
         self.buffer_uses.append(pinned)
 
     def _emit_if(

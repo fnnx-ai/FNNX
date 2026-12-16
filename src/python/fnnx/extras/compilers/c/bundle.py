@@ -26,6 +26,7 @@ from fnnx.extras.compilers.c.onnx.codegen import (
     ArtifactScope,
     IOTensor,
     NodeEntry,
+    PinnedRange,
     Program,
     StaticBuffer,
     build_program,
@@ -609,14 +610,22 @@ class _PipelineBuilder:
         )
         edges, buffers = self._plan_edges(ordered, ports, (*inputs, *outputs))
         body, body_owners = self._emit_body(ordered, entries, edges, inputs)
-        buffer_uses = []
+        buffer_uses: list[tuple[str, ...]] = []
+        pins: list[PinnedRange] = []
         for node in ordered:
             # Both sides of the call must stay live while the callee uses its own scratch.
             ports_used = tuple(
                 edges[name].expr for name in (*node.inputs, *node.outputs)
             )
+            begin = len(buffer_uses)
             buffer_uses.append(ports_used)
-            buffer_uses.extend(programs[node.instance.id].buffer_uses)
+            program = programs[node.instance.id]
+            pins.extend(
+                PinnedRange(begin + 1 + pin.begin, begin + 1 + pin.end, pin.symbols)
+                for pin in program.pins
+            )
+            buffer_uses.extend(program.buffer_uses)
+            pins.append(PinnedRange(begin, len(buffer_uses), ports_used))
             buffer_uses.append(ports_used)
         return Program(
             prefix=self.prefix,
@@ -639,6 +648,7 @@ class _PipelineBuilder:
             runtime_dims=self.runtime_dims,
             body_owners=body_owners,
             buffer_uses=tuple(buffer_uses),
+            pins=tuple(pins),
             inplace_pairs=tuple(
                 pair for program in programs.values() for pair in program.inplace_pairs
             ),
