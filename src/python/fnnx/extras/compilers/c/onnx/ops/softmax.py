@@ -8,7 +8,10 @@ from __future__ import annotations
 from functools import partial
 from string import Template
 
-from fnnx.extras.compilers.c.onnx.dtypes import c_type, numpy_dtype_name
+from onnx import TensorProto
+
+from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.onnx.dtypes import HALF_TYPES, c_type, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
@@ -26,6 +29,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_same_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import combiner, expand, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 from fnnx.extras.compilers.c.onnx.ops.reduce import extremum_test
 
 _VERSIONS = (1, 11, 13)
@@ -43,16 +47,17 @@ $parameters)
     size_t group, index;
     for (group = 0; group < group_count; ++group) {
         const size_t base = $offset(group, kept_rank, kept_shape, kept_strides);
-        $element largest = -INFINITY;
-        $element total = $zero;
+        $accumulator largest = -INFINITY;
+        $accumulator total = $zero;
         for (index = 0; index < group_size; ++index) {
-            largest = ($element)$maximum(largest, in[base
-                + $offset(index, reduced_rank, reduced_shape, reduced_strides)]);
+            const size_t position = base
+                + $offset(index, reduced_rank, reduced_shape, reduced_strides);
+            largest = $maximum(largest, $value);
         }
         for (index = 0; index < group_size; ++index) {
-            total += exp$f(in[base
-                + $offset(index, reduced_rank, reduced_shape, reduced_strides)]
-                - largest);
+            const size_t position = base
+                + $offset(index, reduced_rank, reduced_shape, reduced_strides);
+            total += exp$f($value - largest);
         }
         for (index = 0; index < group_size; ++index) {
             const size_t position = base
@@ -88,28 +93,41 @@ $parameters)
     }
 }""")
 
-_NORMALIZED = "exp$f(in[position] - largest) / total"
-
 
 def _softmax(context: NodeContext, *, logarithmic: bool) -> NodeEmission:
     elem_type = context.require_output(0).elem_type
-    largest = combiner(context, elem_type, largest=True)
+    if context.require_input(0).elem_type != elem_type:
+        raise CompileError(
+            f"Node `{context.label}`: `{context.node.op_type}` requires matching tensor types."
+        )
+    accumulator = TensorProto.FLOAT if elem_type in HALF_TYPES else elem_type
+    largest = combiner(context, accumulator, largest=True)
     offset = offset_helper(context.prefix)
+    conversions = Conversions(context.prefix)
     name = kernel_name(context, numpy_dtype_name(elem_type))
-    result = f"log$f({_NORMALIZED})" if logarithmic else _NORMALIZED
+    value = conversions.operand(elem_type, "in[position]")
+    normalized = f"exp$f({value} - largest) / total"
+    result = f"log$f({normalized})" if logarithmic else normalized
     if logarithmic and context.since_version < 13:
-        result = "(in[position] - largest) - log$f(total)"
+        result = f"({value} - largest) - log$f(total)"
+    result = expand(result, accumulator)
     definition = _SOFTMAX_TEMPLATE.substitute(
         name=name,
         element=c_type(elem_type),
+        accumulator=c_type(accumulator),
         parameters=GROUP_PARAMETERS,
         offset=offset.name,
         maximum=largest.name,
-        zero=scalar_literal(0, elem_type),
-        f=math_suffix(elem_type),
-        result=expand(result, elem_type),
+        value=value,
+        zero=scalar_literal(0, accumulator),
+        f=math_suffix(accumulator),
+        result=conversions.write(elem_type, result)
+        if elem_type in HALF_TYPES
+        else result,
     )
-    return _emit(context, CFunction(name, definition), (offset, largest))
+    return _emit(
+        context, CFunction(name, definition), (offset, largest, *conversions.helpers)
+    )
 
 
 def _hardmax(context: NodeContext) -> NodeEmission:

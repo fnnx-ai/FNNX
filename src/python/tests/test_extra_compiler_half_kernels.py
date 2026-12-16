@@ -277,3 +277,62 @@ def test_attention_rejects_mixed_mask_format(tmp_path: Path) -> None:
     )
     with pytest.raises(CompileError, match="attn_mask"):
         compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("elem_type", sorted(HALF_TYPES))
+@pytest.mark.parametrize("vector", [False, True])
+def test_matmul_broadcast_half_dot_products(
+    elem_type: int, vector: bool, tmp_path: Path
+) -> None:
+    rng = np.random.default_rng(128)
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    left = rng.standard_normal((7,) if vector else (2, 1, 3, 7)).astype(dtype)
+    right = rng.standard_normal((4, 7, 5)).astype(dtype)
+    expected = left.astype(np.float32) @ right.astype(np.float32)
+    model = _model(
+        helper.make_node("MatMul", ["left", "right"], ["y"]),
+        {"left": (elem_type, left.shape), "right": (elem_type, right.shape)},
+        {"y": (elem_type, expected.shape)},
+    )
+    actual = compile_onnx(model, tmp_path).load().run(left=left, right=right)["y"]
+    np.testing.assert_array_equal(actual, expected.astype(dtype))
+
+
+@pytest.mark.parametrize(
+    "elem_type,version", [(T.FLOAT16, 11), *((t, 13) for t in sorted(HALF_TYPES))]
+)
+def test_softmax_nonfinal_axis_with_extremes(
+    elem_type: int, version: int, tmp_path: Path
+) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    x = np.array(
+        [
+            [[5, 32], [50, 32], [np.nan, 31]],
+            [[10000, -10], [10000, -11], [-np.inf, -11]],
+        ],
+        dtype=dtype,
+    )
+    model = _model(
+        helper.make_node("Softmax", ["x"], ["y"], axis=1),
+        {"x": (elem_type, x.shape)},
+        {"y": (elem_type, x.shape)},
+        version,
+    )
+    full = x.astype(np.float32)
+    axes = (1, 2) if version < 13 else (1,)
+    weights = np.exp(full - np.max(full, axis=axes, keepdims=True))
+    expected = weights / np.sum(weights, axis=axes, keepdims=True)
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(
+        actual.astype(np.float32), expected.astype(dtype).astype(np.float32)
+    )
+
+
+def test_matmul_rejects_mixed_half_formats(tmp_path: Path) -> None:
+    model = _model(
+        helper.make_node("MatMul", ["left", "right"], ["y"]),
+        {"left": (T.FLOAT16, (2, 3)), "right": (T.BFLOAT16, (3, 1))},
+        {"y": (T.FLOAT16, (2, 1))},
+    )
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)

@@ -141,6 +141,8 @@ _REDUCED_FORMATS = {
     "CausalConvWithState": HALF_TYPES,
     "Conv": HALF_TYPES,
     "LinearAttention": HALF_TYPES,
+    "MatMul": HALF_TYPES,
+    "Softmax": HALF_TYPES,
 }
 
 

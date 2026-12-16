@@ -15,7 +15,12 @@ from string import Template
 from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, c_type
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    FLOAT_TYPES,
+    HALF_TYPES,
+    c_type,
+    numpy_dtype_name,
+)
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
@@ -32,6 +37,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # Both transposes and C's broadcast become strides, so one kernel per element type covers
 # every attribute combination.
@@ -212,12 +218,11 @@ $parameters)
         }
         for (row = 0; row < rows; ++row) {
             for (column = 0; column < columns; ++column) {
-                $element sum = $zero;
+                $accumulator sum = $zero;
                 for (index = 0; index < inner; ++index) {
-                    sum += left[left_base + row * inner + index]
-                         * right[right_base + index * columns + column];
+                    sum += $left * $right;
                 }
-                out[(batch * rows + row) * columns + column] = sum;
+                out[(batch * rows + row) * columns + column] = $store;
             }
         }
     }
@@ -298,21 +303,37 @@ def _matmul(context: NodeContext) -> NodeEmission:
     left = context.require_input(0)
     right = context.require_input(1)
     result = context.require_output(0)
+    dtype = result.elem_type
+    if left.elem_type != dtype or right.elem_type != dtype:
+        raise CompileError(
+            f"Node `{context.label}`: `MatMul` requires matching tensor types."
+        )
     product = matrix_product(context, left, right)
     verify_shape(context, result, product.result_shape)
     if result.elem_count == 0:
         return NodeEmission(functions=(), statements=())
 
-    element = c_type(result.elem_type)
-    name = kernel_name(context, element)
+    conversions = Conversions(context.prefix)
+    half = dtype in HALF_TYPES
+    accumulator = TensorProto.FLOAT if half else dtype
+    name = kernel_name(context, numpy_dtype_name(dtype) if half else c_type(dtype))
     definition = _MATMUL_TEMPLATE.substitute(
         name=name,
-        element=element,
-        zero=scalar_literal(0, result.elem_type),
+        element=c_type(dtype),
+        accumulator=c_type(accumulator),
+        zero=scalar_literal(0, accumulator),
+        left=conversions.operand(dtype, "left[left_base + row * inner + index]"),
+        right=conversions.operand(
+            dtype, "right[right_base + index * columns + column]"
+        ),
+        store=conversions.write(dtype, "sum") if half else "sum",
         parameters=PRODUCT_PARAMETERS,
     )
     call = call_kernel(name, [result.expr, left.expr, right.expr, *product.arguments])
-    return NodeEmission(functions=(CFunction(name, definition),), statements=(call,))
+    return NodeEmission(
+        functions=(*conversions.helpers, CFunction(name, definition)),
+        statements=(call,),
+    )
 
 
 def _matrix_stack(
