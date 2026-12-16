@@ -203,17 +203,25 @@ def _classify(model: ModelProto) -> str | None:
         if info.type.WhichOneof("value") == "tensor_type"
     }
     declared |= {initializer.data_type for initializer in graph.initializer}
-    if TensorProto.STRING in declared:
-        return "runtime-strings"
     # UNDEFINED is a tensor whose element type the model does not state, not one whose
     # element type is unsupported; the compiler's own verification rejects it by name.
-    if not declared <= set(C_TYPES) | set(STORAGE_TYPES) | {TensorProto.UNDEFINED}:
+    if not declared <= set(C_TYPES) | set(STORAGE_TYPES) | {
+        TensorProto.UNDEFINED,
+        TensorProto.STRING,
+    }:
         return "unsupported-dtype"
 
     folded = _folded_graph(model)
     types = tensor_types(folded)
-    if any(not supports_storage(node, types) for node in _nodes(folded)):
-        return "unsupported-dtype"
+    for node in _nodes(folded):
+        if not supports_storage(node, types):
+            if any(
+                name in types
+                and types[name].tensor_type.elem_type == TensorProto.STRING
+                for name in (*node.input, *node.output)
+            ):
+                return "runtime-strings"
+            return "unsupported-dtype"
     op_types = {node.op_type for node in _nodes(folded)}
     for category, family in (
         ("control-flow", CONTROL_FLOW_OPS),

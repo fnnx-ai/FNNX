@@ -236,7 +236,9 @@ class _Entrypoint:
         )
         owners: list[Any] = []
         arguments = tuple(
-            pack_strings(array, owners) if array.dtype.hasobject else array
+            pack_strings(array, owners)
+            if array is not None and array.dtype.hasobject
+            else array
             for array in arguments
         )
         results = {

@@ -17,8 +17,6 @@
   "test_bernoulli_expanded": "random-op",
   "test_bernoulli_seed": "random-op",
   "test_bernoulli_seed_expanded": "random-op",
-  "test_equal_string": "runtime-strings",
-  "test_equal_string_broadcast": "runtime-strings",
   "test_identity_opt": "non-tensor-io",
   "test_identity_sequence": "non-tensor-io",
   "test_if_opt": "non-tensor-io",
