@@ -498,15 +498,11 @@ def test_ratcheted_conformance_test_passes(name):
 
 @pytest.mark.parametrize(
     "case",
-    sorted(
-        (
-            case
-            for kind in ("pytorch-operator", "pytorch-converted")
-            for case in load_model_tests(kind=kind)
-        ),
-        key=lambda case: case.name,
-    ),
-    ids=lambda case: case.name,
+    [
+        pytest.param(case, id=case.name)
+        for kind in ("pytorch-operator", "pytorch-converted")
+        for case in sorted(load_model_tests(kind=kind), key=lambda item: item.name)
+    ],
 )
 def test_shipped_pytorch_model(case: BackendCase) -> None:
     assert case.model_dir is not None
