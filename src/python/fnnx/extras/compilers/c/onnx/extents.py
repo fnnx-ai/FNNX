@@ -83,17 +83,38 @@ def _backward_shape(
 ) -> _Shape | None:
     if node.op_type in _SAME_SHAPE_AS_FIRST:
         return result
-    if node.op_type == "Squeeze":
-        if len(node.input) != 2 or (axes := equations.constants(node.input[1])) is None:
+    if node.op_type == "Transpose":
+        permutation = next(
+            (list(attr.ints) for attr in node.attribute if attr.name == "perm"),
+            list(reversed(range(len(result)))),
+        )
+        if sorted(permutation) != list(range(len(result))):
             return None
-        rank = len(result) + len(axes)
+        original: list[int | None] = [None] * len(result)
+        for axis, extent in zip(permutation, result, strict=True):
+            original[axis] = extent
+        return tuple(original)
+    if node.op_type in {"Squeeze", "Unsqueeze"}:
+        axes = (
+            equations.constants(node.input[1])
+            if len(node.input) == 2
+            else next((list(a.ints) for a in node.attribute if a.name == "axes"), None)
+        )
+        if axes is None:
+            return None
+        squeeze = node.op_type == "Squeeze"
+        rank = len(result) + (len(axes) if squeeze else 0)
         if any(not -rank <= axis < rank for axis in axes):
             return None
-        removed = {axis % rank for axis in axes}
-        if len(removed) != len(axes):
+        changed = {axis % rank for axis in axes}
+        if len(changed) != len(axes):
             return None
+        if not squeeze:
+            if any(result[i] not in (1, None) for i in changed):
+                return None
+            return tuple(d for i, d in enumerate(result) if i not in changed)
         kept = iter(result)
-        return tuple(1 if i in removed else next(kept) for i in range(rank))
+        return tuple(1 if i in changed else next(kept) for i in range(rank))
     if node.op_type == "Slice" and len(node.input) >= 3:
         if len(node.input) >= 4 and node.input[3]:
             sliced = equations.constants(node.input[3])

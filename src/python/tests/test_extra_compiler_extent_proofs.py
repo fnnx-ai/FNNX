@@ -200,3 +200,65 @@ def test_schema_generated_affine_grid_at_other_extents(
         feeds[size][-1] += 1
         with pytest.raises(HarnessError, match="status 1"):
             compiled.run(feeds)
+
+
+@pytest.mark.parametrize(
+    ("opset", "perm", "axes"),
+    [
+        (11, None, [0, 3]),
+        (13, [1, 2, 0], [1, -1]),
+        (21, [2, 0, 1], [-3]),
+        (21, [0, 2, 1], [1, 3]),
+    ],
+)
+def test_invert_transpose_and_inserted_axes_with_runtime_extent_guards(
+    tmp_path: Path, opset: int, perm: list[int] | None, axes: list[int]
+) -> None:
+    base = np.full((2, 5, 3), 3.25, dtype=np.float32)
+    expected = np.expand_dims(np.transpose(base, perm), axis=tuple(axes))
+    transpose = helper.make_node("Transpose", ["matrix"], ["transposed"], perm=perm)
+    expand = (
+        helper.make_node("Unsqueeze", ["transposed"], ["y"], axes=axes)
+        if opset < 13
+        else helper.make_node("Unsqueeze", ["transposed", "axes"], ["y"])
+    )
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Gather", ["sizes", "order"], ["dims"]),
+                helper.make_node("Expand", ["x", "dims"], ["filled"]),
+                helper.make_node("Reshape", ["filled", "dims"], ["matrix"]),
+                transpose,
+                expand,
+                helper.make_node("Less", ["dims", "limits"], ["comparisons"]),
+                helper.make_node("Identity", ["sizes"], ["unmodified"]),
+            ],
+            "reordered",
+            [
+                _tensor("sizes", TensorProto.INT64, [5]),
+                _tensor("x", TensorProto.FLOAT, []),
+            ],
+            [
+                _tensor("y", TensorProto.FLOAT, expected.shape),
+                _tensor("comparisons", TensorProto.BOOL, [3]),
+                _tensor("unmodified", TensorProto.INT64, [5]),
+            ],
+            initializer=[
+                helper.make_tensor("order", TensorProto.INT64, [3], [4, 1, 3]),
+                helper.make_tensor("limits", TensorProto.INT64, [3], [3, 5, 4]),
+                helper.make_tensor("axes", TensorProto.INT64, [len(axes)], axes),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", opset)],
+    )
+    compiled = compile_onnx(model, tmp_path).load()
+    scalar = np.asarray(3.25, dtype=np.float32)
+    for spare in (-100, 0, 44):
+        sizes = np.asarray([spare, 5, -spare, 3, 2], dtype=np.int64)
+        outputs = compiled.run(x=scalar, sizes=sizes)
+        np.testing.assert_array_equal(outputs["y"], expected)
+        np.testing.assert_array_equal(outputs["comparisons"], [True, False, True])
+        np.testing.assert_array_equal(outputs["unmodified"], sizes)
+    for invalid in ([0, 2, 0, 3, 5], [0, 5, 0, 0, 2], [0, -1, 0, 3, 2]):
+        with pytest.raises(HarnessError, match="status 1"):
+            compiled.run(x=scalar, sizes=np.asarray(invalid, dtype=np.int64))
