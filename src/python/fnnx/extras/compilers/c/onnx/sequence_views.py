@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, replace
 
-from onnx import GraphProto, TensorProto, TypeProto
+from onnx import GraphProto, NodeProto, TensorProto, TypeProto
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES, c_type
@@ -57,14 +58,150 @@ def _merge_shapes(
     return tuple(x if x is not None else y for x, y in zip(a, b, strict=True))
 
 
+def _optional_constructors(graph: GraphProto, opset: int) -> set[str]:
+    """Fuse the presence bit of a terminal Optional into its only producer."""
+    if opset < 15:
+        return set()
+    producers = {
+        node.output[0]: node
+        for node in graph.node
+        if not normalize_domain(node.domain)
+        and node.op_type == "SequenceConstruct"
+        and len(node.output) == 1
+    }
+    if not producers:
+        return set()
+    uses = Counter(
+        name for n in graph.node for name in (*n.input, *outer_scope_names(n))
+    )
+    outputs = {o.name for o in graph.output}
+    fused: set[str] = set()
+    kept = []
+    for node in graph.node:
+        if (
+            node.op_type == "Optional"
+            and not normalize_domain(node.domain)
+            and len(node.input) == len(node.output) == 1
+            and node.input[0] in producers
+            and node.output[0] in outputs
+            and node.input[0] not in outputs
+            and uses[node.input[0]] == 1
+            and not uses[node.output[0]]
+        ):
+            producers[node.input[0]].output[0] = node.output[0]
+            fused.add(node.output[0])
+        else:
+            kept.append(node)
+    if fused:
+        del graph.node[:]
+        graph.node.extend(kept)
+    return fused
+
+
+def _part_bound(node: NodeProto, name: str) -> int:
+    if node.op_type == "SequenceConstruct":
+        return len(node.input)
+    if node.op_type != "If":
+        return 1
+    index = list(node.output).index(name)
+    bound = 1
+    for attr in node.attribute:
+        branch = attr.g
+        if index >= len(branch.output):
+            raise CompileError("If branch is missing an output.")
+        producers = {output: n for n in branch.node for output in n.output}
+        result = branch.output[index].name
+        child = producers.get(result)
+        if child is not None and child.op_type == "Optional" and child.input:
+            result = child.input[0]
+            child = producers.get(result)
+        if child is not None:
+            bound = max(bound, _part_bound(child, result))
+    return bound
+
+
+def _constructed_views(
+    graph: GraphProto,
+    opset: int,
+    fused: set[str],
+    terminal: set[str],
+    types: dict[str, TypeProto],
+) -> dict[str, SequenceViewSpec]:
+    stable = {entry.name for entry in (*graph.input, *graph.initializer)}
+    views = {}
+    for node in graph.node:
+        if normalize_domain(node.domain) or node.op_type not in {
+            "If",
+            "SequenceConstruct",
+            "Optional",
+        }:
+            continue
+        for name in terminal.intersection(node.output):
+            target = _sequence(types[name])
+            if target is None:
+                continue
+            if node.op_type == "If":
+                if opset < (16 if target.optional else 13):
+                    raise CompileError("If cannot return sequences at this opset.")
+            elif node.op_type == "Optional":
+                declared = next(
+                    (a.tp for a in node.attribute if a.name == "type"), None
+                )
+                if (
+                    opset < 15
+                    or not target.optional
+                    or len(node.output) != 1
+                    or any(node.input)
+                    or declared is None
+                ):
+                    raise CompileError("Expected a typed empty optional sequence.")
+                empty = _sequence(declared)
+                if empty is None or empty.dtype != target.dtype or empty.optional:
+                    raise CompileError("Empty optional has incompatible sequence type.")
+                _merge_shapes(target.shape, empty.shape)
+            else:
+                if (
+                    opset < 11
+                    or not node.input
+                    or len(node.output) != 1
+                    or (name in fused) != target.optional
+                ):
+                    raise CompileError("Expected a non-empty sequence constructor.")
+                for operand in node.input:
+                    value = types.get(operand)
+                    shape = static_shape(value)
+                    if (
+                        operand not in stable
+                        or value is None
+                        or shape is None
+                        or value.tensor_type.elem_type != target.dtype
+                    ):
+                        raise CompileError(
+                            "SequenceConstruct requires fixed inputs or initializers."
+                        )
+                    _merge_shapes(target.shape, shape)
+            views[name] = replace(target, parts=_part_bound(node, name))
+    return views
+
+
+def verify_branch_view(outer: SequenceViewSpec, branch: SequenceViewSpec) -> None:
+    if (
+        outer.dtype != branch.dtype
+        or outer.optional != branch.optional
+        or branch.parts > outer.parts
+    ):
+        raise CompileError("If branch has incompatible sequence output.")
+    if _merge_shapes(outer.shape, branch.shape) != branch.shape:
+        raise CompileError("If branch cannot guarantee the required item shape.")
+
+
 def borrowed_views(graph: GraphProto, opset: int) -> dict[str, SequenceViewSpec]:
     inputs = {
         entry.name: spec
         for entry in graph.input
         if (spec := _sequence(entry.type)) is not None
     }
-    if not inputs:
-        return {}
+    fused = _optional_constructors(graph, opset)
     types = tensor_types(graph)
     outputs = {entry.name for entry in graph.output}
     consumed = {
@@ -72,7 +209,10 @@ def borrowed_views(graph: GraphProto, opset: int) -> dict[str, SequenceViewSpec]
     }
     if outputs.intersection(inputs):
         raise CompileError("A sequence output aliasing an input requires Identity.")
-    views = dict(inputs)
+    views = _constructed_views(graph, opset, fused, outputs - consumed, types)
+    views.update(inputs)
+    if not inputs:
+        return views
     for node in graph.node:
         sources = inputs.keys() & {*node.input, *outer_scope_names(node)}
         if not sources:

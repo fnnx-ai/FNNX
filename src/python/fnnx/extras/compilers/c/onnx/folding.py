@@ -211,6 +211,8 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
         # element has the same shape and numpy could stack it as one tensor.
         if node.op_type in NONDETERMINISTIC_OPS or node.op_type in {
             "Loop",
+            "Optional",
+            "SequenceConstruct",
             "SplitToSequence",
         }:
             return True

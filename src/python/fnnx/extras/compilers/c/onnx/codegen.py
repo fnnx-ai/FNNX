@@ -43,6 +43,7 @@ from fnnx.extras.compilers.c.onnx.sequence_views import (
     insert_sequence,
     sequence_guard,
     transfer_sequence,
+    verify_branch_view,
 )
 from fnnx.extras.compilers.c.onnx.shapes import graph_label, static_shape, tensor_types
 
@@ -532,6 +533,13 @@ class _ProgramBuilder:
             )
         inputs = tuple(self._read_ref(name, label) for name in node.input)
         outputs = tuple(self._write_ref(name) for name in node.output)
+        if (
+            node.op_type in {"Optional", "SequenceConstruct"}
+            and len(node.output) == 1
+            and node.output[0] in self.prepared.views
+        ):
+            self._emit_construct(inputs, _bound(outputs[0]), label)
+            return
         if node.input and node.input[0] in self.prepared.views:
             self._emit_view(node, inputs, _bound(outputs[0]), label)
             return
@@ -573,6 +581,34 @@ class _ProgramBuilder:
         )
         self.referenced.add(symbol)
         return symbol
+
+    def _emit_construct(
+        self, inputs: tuple[TensorRef | None, ...], result: TensorRef, label: str
+    ) -> None:
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        target = result.expr
+        self.referenced.add(target)
+        self._emit((f"if (!{target}) return {status};",), label)
+        if not any(inputs):
+            self._emit((f"{target}->present = 0;",), label)
+            return
+        for i, operand in enumerate(inputs):
+            item = _bound(operand)
+            if item.nullable or any(buf.symbol == item.expr for buf in self.scratch):
+                raise CompileError("A sequence cannot borrow temporary storage.")
+            self.referenced.add(item.expr)
+            dims = self._shape_table(item.shape)
+            self._emit(
+                (
+                    f"{target}[{i}].items = NULL;",
+                    f"{target}[{i}].count = 1;",
+                    f"{target}[{i}].repeat.data = {item.expr};",
+                    f"{target}[{i}].repeat.shape = {dims};",
+                    f"{target}[{i}].repeat.rank = {len(item.shape)}u;",
+                    f"{target}[{i}].present = 1;",
+                ),
+                label,
+            )
 
     def _emit_view(
         self,
@@ -812,7 +848,8 @@ class _ProgramBuilder:
             self._check_extents()
             self._plan_weights()
             for name, index in expansion.outputs:
-                self._bind_body_output(name, _bound(outputs[index]))
+                ref = _bound(outputs[index])
+                self._bind_body_output(name, ref, outer[0].views.get(ref.name))
             for node in graph.node:
                 self._emit_node(node)
             for name, index in expansion.outputs:
@@ -821,12 +858,35 @@ class _ProgramBuilder:
             self.prepared, self.types, self.constants, self.slots = outer
             self.depth -= 1
 
-    def _bind_body_output(self, name: str, ref: TensorRef) -> None:
+    def _bind_body_output(
+        self, name: str, ref: TensorRef, view: SequenceViewSpec | None
+    ) -> None:
         """Point a body output at the caller's buffer, so the body writes straight into it.
 
         A name the body already binds — an input it passes through, or a constant folding
         resolved it to — keeps that binding and is copied out afterwards instead.
         """
+        branch = self.prepared.views.get(name)
+        if view or branch:
+            if not view or not branch:
+                raise CompileError("If cannot mix tensor and sequence outputs.")
+            verify_branch_view(view, branch)
+            self.slots[name] = _slot_for(ref)
+            if branch.parts < ref.shape[0]:
+                status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+                counter = self.names.assign("part", fallback="part")
+                self._emit(
+                    (
+                        f"if (!{ref.expr}) return {status};",
+                        f"for (size_t {counter} = {branch.parts}u; {counter} < {ref.shape[0]}u; ++{counter}) {{",
+                        f"    {ref.expr}[{counter}].count = 0;",
+                        f"    {ref.expr}[{counter}].items = NULL;",
+                        f"    {ref.expr}[{counter}].present = 1;",
+                        "}",
+                    ),
+                    name,
+                )
+            return
         declared = self._tensor_type(name, f"output `{name}`")
         if declared != (ref.elem_type, ref.shape):
             raise CompileError(

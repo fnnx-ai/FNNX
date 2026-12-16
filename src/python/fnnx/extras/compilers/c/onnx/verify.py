@@ -39,7 +39,7 @@ def verify_static(model: ModelProto, views: Container[str] = ()) -> None:
     types = tensor_types(graph)
     constants = {initializer.name for initializer in graph.initializer}
     for node in graph.node:
-        _verify_node(graph, node, constants, types)
+        _verify_node(graph, node, constants, types, views)
     if graph.sparse_initializer:
         names = ", ".join(
             f"`{sparse.values.name}`" for sparse in graph.sparse_initializer
@@ -84,6 +84,7 @@ def _verify_node(
     node: NodeProto,
     constants: Container[str],
     types: Mapping[str, TypeProto],
+    views: Container[str],
 ) -> None:
     if not supports_storage(node, types):
         name = next(
@@ -131,7 +132,10 @@ def _verify_node(
                 for branch in branches.values()
             )
             or not node.output
-            or any(static_shape(types.get(name)) is None for name in node.output)
+            or any(
+                name not in views and static_shape(types.get(name)) is None
+                for name in node.output
+            )
         ):
             raise CompileError(
                 f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
@@ -159,7 +163,10 @@ def _verify_node(
             or len(node.attribute[0].g.input) != len(node.input)
             or len(node.attribute[0].g.output) != len(node.output) + 1
             or any(n.op_type in NONDETERMINISTIC_OPS for n in node.attribute[0].g.node)
-            or any(static_shape(types.get(name)) is None for name in node.output)
+            or any(
+                name not in views and static_shape(types.get(name)) is None
+                for name in node.output
+            )
         ):
             raise CompileError(
                 f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
