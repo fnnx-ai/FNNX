@@ -621,3 +621,99 @@ def test_bfloat16_checks_integer_limit_before_cast(target: int, tmp_path: Path) 
         assert int(result["y"][0]) == value
     with pytest.raises(HarnessError, match="status 1"):
         native.run(x=np.array([float(high)], dtype=dtype))
+
+
+_NATIVE_INTEGERS = (
+    T.INT8,
+    T.UINT8,
+    T.INT16,
+    T.UINT16,
+    T.INT32,
+    T.UINT32,
+    T.INT64,
+    T.UINT64,
+)
+
+
+@pytest.mark.parametrize("source", [T.FLOAT, T.DOUBLE])
+@pytest.mark.parametrize("target", _NATIVE_INTEGERS)
+def test_native_float_cast_checks_truncated_integer_range(
+    source: int, target: int, tmp_path: Path
+) -> None:
+    from fnnx.extras.compilers.c.errors import HarnessError
+
+    model = _model(
+        [helper.make_node("Cast", ["x"], ["y"], to=target)],
+        source,
+        {"y": target},
+        1,
+    )
+    src = helper.tensor_dtype_to_np_dtype(source)
+    dst = helper.tensor_dtype_to_np_dtype(target)
+    native = compile_onnx(model, tmp_path).load()
+    lo = src.type(np.iinfo(dst).min)
+    high = src.type(int(np.iinfo(dst).max) + 1)
+    below = np.nextafter(high, src.type(0))
+    invalid_low = min(src.type(lo - 1), np.nextafter(lo, src.type(-np.inf)))
+    values = [lo, np.nextafter(lo, high), -0.999, -0.0, 0.999, 1.99, below]
+    if dst.kind == "i":
+        values.extend([-1.99, src.type(lo - 0.75)])
+    for value in values:
+        x = np.array([value], src)
+        assert int(native.run(x=x)["y"][0]) == int(x[0])
+    for invalid in [np.nan, np.inf, -np.inf, high, invalid_low]:
+        with pytest.raises(HarnessError, match="status 1"):
+            native.run(x=np.array([invalid], src))
+
+
+@pytest.mark.parametrize("source", _NATIVE_INTEGERS)
+def test_all_integer_endpoints_follow_twos_complement(
+    source: int, tmp_path: Path
+) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(source)
+    limits = np.iinfo(dtype)
+    values = {int(limits.min), int(limits.max)}
+    for width in (2, 4, 8, 16, 32, 64):
+        for power in (width - 1, width):
+            values.update(
+                sign * (1 << power) + d for sign in (-1, 1) for d in (-1, 0, 1)
+            )
+    inputs = sorted(v for v in values if limits.min <= v <= limits.max)
+    outputs = {f"out{t}": t for t in (*_NATIVE_INTEGERS, *SUBBYTE_INTS)}
+    model = _model(
+        [helper.make_node("Cast", ["x"], [name], to=t) for name, t in outputs.items()],
+        source,
+        outputs,
+        len(inputs),
+    )
+    actual = compile_onnx(model, tmp_path).load().run(x=np.array(inputs, dtype))
+    for name, target in outputs.items():
+        modulus = 1 << element_bits(target)
+        if target in SUBBYTE_INTS:
+            signed = SUBBYTE_INTS[target][1]
+        else:
+            signed = helper.tensor_dtype_to_np_dtype(target).kind == "i"
+        offset = modulus // 2 if signed else 0
+        expected = [(v + offset) % modulus - offset for v in inputs]
+        assert [int(v) for v in actual[name]] == expected
+
+
+@pytest.mark.parametrize("target", sorted(SUBBYTE_INTS))
+def test_subbyte_truncation_checks_nonfinite_values(
+    target: int, tmp_path: Path
+) -> None:
+    from fnnx.extras.compilers.c.errors import HarnessError
+
+    model = _model(
+        [helper.make_node("Cast", ["x"], ["y"], to=target)],
+        T.DOUBLE,
+        {"y": target},
+        1,
+    )
+    native = compile_onnx(model, tmp_path).load()
+    for value in (-257.75, -0.99, 0.99, 3.99, 15.75, 2.0**100):
+        result = native.run(x=np.array([value], np.float64))
+        assert result["y"].view(np.uint8)[0] == int(value) % (1 << element_bits(target))
+    for invalid in (np.nan, np.inf, -np.inf):
+        with pytest.raises(HarnessError, match="status 1"):
+            native.run(x=np.array([invalid], np.float64))

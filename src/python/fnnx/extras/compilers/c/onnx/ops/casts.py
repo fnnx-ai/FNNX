@@ -74,19 +74,30 @@ def _checked_integer_cast(context: NodeContext) -> NodeEmission:
     decoded = conversions.read(source.elem_type, "in[i]")
     target = c_type(result.elem_type)
     name = (
-        f"{context.prefix}_cast_{element_type_name(source.elem_type).lower()}_{target}"
+        f"{context.prefix}_checked_cast_{element_type_name(source.elem_type).lower()}"
+        f"_{element_type_name(result.elem_type).lower()}"
     )
-    unsigned = result.elem_type in UNSIGNED_TYPES
-    high = 1 << (element_bits(result.elem_type) - (0 if unsigned else 1))
-    low = 0 if unsigned else -high
-    # The upper bound is exclusive: UINT64_MAX may round up to 2**64 in C.
+    width = element_bits(result.elem_type)
+    if result.elem_type in SUBBYTE_INTS:
+        # Compact integer casts retain the low bits of a finite truncated value.
+        valid = "isfinite(value)"
+        stored = conversions.write(
+            result.elem_type, f"(int)fmod(value, {1 << width}.0)"
+        )
+    else:
+        unsigned = result.elem_type in UNSIGNED_TYPES
+        high = 1 << (width - (0 if unsigned else 1))
+        low = 0 if unsigned else -high
+        # The upper bound is exclusive: UINT64_MAX may round up to 2**64 in C.
+        valid = f"value >= {low}.0 && value < {high}.0"
+        stored = f"({target})value"
     definition = f"""static int {name}({target}* out, const {c_type(source.elem_type)}* in, size_t count)
 {{
     size_t i;
     for (i = 0; i < count; ++i) {{
         const double value = trunc({decoded});
-        if (!(value >= {low}.0 && value < {high}.0)) return 1;
-        out[i] = ({target})value;
+        if (!({valid})) return 1;
+        out[i] = {stored};
     }}
     return 0;
 }}"""
@@ -96,6 +107,20 @@ def _checked_integer_cast(context: NodeContext) -> NodeEmission:
     return NodeEmission(
         functions=(*conversions.helpers, CFunction(name, definition)),
         statements=(call,),
+    )
+
+
+def _signed_integer(prefix: str, width: int) -> CFunction:
+    # Narrowing to unsigned is modulo 2**width. Reconstruct the signed value
+    # without converting an out-of-range unsigned integer to a signed type.
+    name = f"{prefix}_signed_{width}"
+    return CFunction(
+        name,
+        f"""static int{width}_t {name}(uint{width}_t bits)
+{{
+    if (bits <= INT{width}_MAX) return (int{width}_t)bits;
+    return (int{width}_t)(-1 - (int{width}_t)(UINT{width}_MAX - bits));
+}}""",
     )
 
 
@@ -132,7 +157,9 @@ def _cast(context: NodeContext) -> NodeEmission:
     if source.elem_type == result.elem_type:
         return copy_tensor(source, result)
     reduced_float = source.elem_type in BINARY_FORMATS or source.elem_type == E8M0
-    if reduced_float and result.elem_type in _NATIVE_INTS:
+    if (reduced_float or source.elem_type in FLOAT_TYPES) and (
+        result.elem_type in _NATIVE_INTS or result.elem_type in SUBBYTE_INTS
+    ):
         return _checked_integer_cast(context)
     conversions = Conversions(context.prefix)
     value = conversions.read(source.elem_type, "x0")
@@ -145,12 +172,16 @@ def _cast(context: NodeContext) -> NodeEmission:
     if result.elem_type == TensorProto.BOOL:
         value = f"({value} != 0)"
         variant = "_to_bool"
-    if result.elem_type in SUBBYTE_INTS and (
-        source.elem_type in FLOAT_TYPES or reduced_float
+    if (
+        source.elem_type in _NATIVE_INTS
+        and result.elem_type in _NATIVE_INTS - UNSIGNED_TYPES
+        and element_bits(source.elem_type) >= element_bits(result.elem_type)
     ):
-        # Reduce to a representable signed remainder before truncating to integer.
-        width, _ = SUBBYTE_INTS[result.elem_type]
-        value = f"(isfinite({value}) ? (int)fmod({value}, {1 << width}.0) : 0)"
+        width = element_bits(result.elem_type)
+        signed = _signed_integer(context.prefix, width)
+        conversions.helpers.append(signed)
+        value = f"{signed.name}((uint{width}_t)x0)"
+        variant = "_signed"
     fmt = BINARY_FORMATS.get(result.elem_type)
     is_float8 = result.elem_type == E8M0 or (fmt is not None and fmt.bits == 8)
     saturate = is_float8 and bool(context.attribute("saturate", 1))
