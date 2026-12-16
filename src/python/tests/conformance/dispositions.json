@@ -291,7 +291,7 @@
     },
     "Loop": {
       "disposition": "folding-or-graph-pass",
-      "note": "The graph emitter reuses fixed loop state and checks each scan write and the final iteration count against the declared output lengths."
+      "note": "The graph emitter checks fixed scan limits and reuses tensor state. Append-only sequence states also support per-iteration maps with runtime count and capacity checks."
     },
     "LpNormalization": {
       "disposition": "native-kernel"
@@ -500,18 +500,16 @@
       "disposition": "native-kernel"
     },
     "SequenceAt": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "Append-only loops can index captured sequences by the current iteration after checking that every accessed item exists."
     },
     "SequenceConstruct": {
       "disposition": "folding-or-graph-pass",
       "note": "Terminal sequences of fixed inputs and constants are emitted as borrowed spans, including those returned through conditional branches."
     },
     "SequenceEmpty": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "A zero-item result or initial append-only sequence has a fixed descriptor and no payload."
     },
     "SequenceErase": {
       "disposition": "unsupported",
@@ -523,9 +521,8 @@
       "note": "A terminal insertion of an input or initializer splits a borrowed sequence into two spans and the inserted item. The runtime validates the item shapes and insertion position."
     },
     "SequenceLength": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "A borrowed input provides a checked item count, including when it controls a loop."
     },
     "SequenceMap": {
       "disposition": "folding-or-graph-pass",
