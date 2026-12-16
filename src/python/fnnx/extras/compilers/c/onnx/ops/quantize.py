@@ -61,6 +61,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.casts import signed_integer
 from fnnx.extras.compilers.c.onnx.ops.conv import (
     WINDOW_PARAMETERS,
     convolution_geometry,
@@ -585,6 +586,8 @@ register_kernel("", "DequantizeLinear", _DEQUANTIZE_VERSIONS, _dequantize_linear
 # The quantized matrix products
 # --------------------------------------------------------------------------------------
 
+# Centered byte products fit int32_t, but their sum may wrap. The unsigned
+# long operand keeps the addition unsigned even where uint32_t promotes.
 _PRODUCT_TEMPLATE = Template("""\
 static void $name(
 $parameters)
@@ -604,12 +607,13 @@ $locals
         }
         for (row = 0; row < rows; ++row) {
             for (column = 0; column < columns; ++column) {
-                int32_t sum = 0;
+                uint32_t bits = 0;
                 for (index = 0; index < inner; ++index) {
-                    sum += ((int32_t)left[left_base + row * inner + index] - left_zero)
-                         * ((int32_t)right[right_base + index * columns + column]
-                            - right_zero);
+                    const int32_t a = (int32_t)left[left_base + row * inner + index];
+                    const int32_t b = (int32_t)right[right_base + index * columns + column];
+                    bits += (unsigned long)((a - left_zero) * (b - right_zero));
                 }
+                const int32_t sum = $signed(bits);
 $store
             }
         }
@@ -639,8 +643,10 @@ def _matmul_integer(context: NodeContext) -> NodeEmission:
         return NodeEmission(functions=(), statements=())
 
     name = kernel_name(context, c_type(left.elem_type), c_type(right.elem_type))
+    signed = signed_integer(context.prefix, 32)
     definition = _PRODUCT_TEMPLATE.substitute(
         name=name,
+        signed=signed.name,
         parameters=",\n".join(
             [
                 f"    {c_type(result.elem_type)}* out",
@@ -662,7 +668,9 @@ def _matmul_integer(context: NodeContext) -> NodeEmission:
             *product.arguments,
         ],
     )
-    return NodeEmission(functions=(CFunction(name, definition),), statements=(call,))
+    return NodeEmission(
+        functions=(signed, CFunction(name, definition)), statements=(call,)
+    )
 
 
 def _qlinear_matmul(context: NodeContext) -> NodeEmission:
@@ -719,8 +727,10 @@ def _qlinear_matmul(context: NodeContext) -> NodeEmission:
         c_type(result.elem_type),
         _type_tag(scale_type),
     )
+    signed = signed_integer(context.prefix, 32)
     definition = _PRODUCT_TEMPLATE.substitute(
         name=name,
+        signed=signed.name,
         parameters=",\n".join(
             [
                 f"    {c_type(result.elem_type)}* out",
@@ -763,7 +773,7 @@ def _qlinear_matmul(context: NodeContext) -> NodeEmission:
         ],
     )
     return NodeEmission(
-        functions=(*conversions.helpers, saturate, CFunction(name, definition)),
+        functions=(*conversions.helpers, saturate, signed, CFunction(name, definition)),
         statements=(call,),
     )
 
@@ -804,7 +814,7 @@ $locals
                     out + (batch * groups * group_filters + channel_index) * output_size;
 $channel
                 for (position = 0; position < output_size; ++position) {
-                    int32_t sum = $initial;
+                    uint32_t bits = $initial;
                     for (tap = 0; tap < window_size; ++tap) {
                         size_t remaining_position = position;
                         size_t remaining_tap = tap;
@@ -831,13 +841,13 @@ $channel
                         }
                         if (inside) {
                             for (channel = 0; channel < group_channels; ++channel) {
-                                sum += ((int32_t)plane[channel * input_size + offset]
-                                            - input_zero)
-                                     * ((int32_t)window[channel * window_size + tap]
-                                            - filter_zero);
+                                const int32_t a = (int32_t)plane[channel * input_size + offset];
+                                const int32_t b = (int32_t)window[channel * window_size + tap];
+                                bits += (unsigned long)((a - input_zero) * (b - filter_zero));
                             }
                         }
                     }
+                    const int32_t sum = $signed(bits);
 $store
                 }
             }
@@ -872,8 +882,10 @@ def _conv_integer(context: NodeContext) -> NodeEmission:
         return NodeEmission(functions=(), statements=())
 
     name = kernel_name(context, c_type(source.elem_type), c_type(weights.elem_type))
+    signed = signed_integer(context.prefix, 32)
     definition = _CONVOLUTION_TEMPLATE.substitute(
         name=name,
+        signed=signed.name,
         source=c_type(source.elem_type),
         weight=c_type(weights.elem_type),
         result=c_type(result.elem_type),
@@ -901,7 +913,9 @@ def _conv_integer(context: NodeContext) -> NodeEmission:
             *geometry.arguments,
         ],
     )
-    return NodeEmission(functions=(CFunction(name, definition),), statements=(call,))
+    return NodeEmission(
+        functions=(signed, CFunction(name, definition)), statements=(call,)
+    )
 
 
 def _qlinear_conv(context: NodeContext) -> NodeEmission:
@@ -941,8 +955,10 @@ def _qlinear_conv(context: NodeContext) -> NodeEmission:
         c_type(result.elem_type),
         c_type(result_scale.elem_type),
     )
+    signed = signed_integer(context.prefix, 32)
     definition = _CONVOLUTION_TEMPLATE.substitute(
         name=name,
+        signed=signed.name,
         source=c_type(source.elem_type),
         weight=c_type(weights.elem_type),
         result=c_type(result.elem_type),
@@ -977,7 +993,7 @@ def _qlinear_conv(context: NodeContext) -> NodeEmission:
                 "                        / result_scale[0];",
             ]
         ),
-        initial="(bias != NULL) ? bias[channel_index] : 0",
+        initial="(bias != NULL) ? (uint32_t)bias[channel_index] : 0",
         store=(
             "                    result[position] =\n"
             f"                        {saturate.name}("
@@ -1003,7 +1019,7 @@ def _qlinear_conv(context: NodeContext) -> NodeEmission:
         ],
     )
     return NodeEmission(
-        functions=(saturate, CFunction(name, definition)), statements=(call,)
+        functions=(saturate, signed, CFunction(name, definition)), statements=(call,)
     )
 
 
