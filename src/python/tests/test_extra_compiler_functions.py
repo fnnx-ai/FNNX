@@ -110,6 +110,7 @@ def test_a_function_defined_op_compiles_and_matches_the_reference(
     outputs = compiled.run({"x": values})
 
     expected = ReferenceEvaluator(model).run(None, {"x": values})
+    assert isinstance(expected, list)
     np.testing.assert_array_equal(outputs["y"], expected[0])
 
 
@@ -138,6 +139,7 @@ def test_a_context_dependent_body_carries_the_type_castlike_reads_off_its_operan
     outputs = compile_onnx(model, tmp_path).load().run(feeds)
 
     expected = ReferenceEvaluator(model).run(None, feeds)
+    assert isinstance(expected, list)
     np.testing.assert_array_equal(outputs["y"], expected[0])
 
 
@@ -274,6 +276,7 @@ def test_a_body_made_of_function_defined_ops_expands_recursively(tmp_path, monke
         kernel for kernel in result.report["kernels"] if "hardsigmoid" in kernel
     ]
     expected = ReferenceEvaluator(model).run(None, {"x": values})
+    assert isinstance(expected, list)
     np.testing.assert_array_equal(outputs["y"], expected[0])
 
 
@@ -300,6 +303,7 @@ def test_the_body_is_specialized_to_the_operands_the_node_passes():
     without = expand_function(unbounded, "", CLIP_OPSET, [float_type, None, None])
     with_bounds = expand_function(bounded, "", CLIP_OPSET, [float_type, scalar, scalar])
 
+    assert without is not None and with_bounds is not None
     assert [node.op_type for node in without.prepared.model.graph.node] == ["Identity"]
     assert without.inputs == (("input", 0),)
     assert with_bounds.inputs == (("input", 0), ("min", 1), ("max", 2))
@@ -311,6 +315,7 @@ def test_an_attribute_the_node_sets_reaches_the_body():
     node = helper.make_node("LeakyRelu", ["x"], ["y"], alpha=0.25)
 
     expansion = expand_function(node, "", 16, [_type(TensorProto.FLOAT, (2, 3))])
+    assert expansion is not None
 
     assert 0.25 in _folded_values(expansion)
 
@@ -323,6 +328,7 @@ def test_an_attribute_the_node_omits_falls_back_on_the_schema_default():
     )
 
     expansion = expand_function(node, "", 16, [_type(TensorProto.FLOAT, (2, 3))])
+    assert expansion is not None
 
     assert np.float32(default.f) in _folded_values(expansion)
 
@@ -331,9 +337,11 @@ def test_the_body_of_an_omitted_optional_output_is_not_compiled():
     """A body computes every output its op declares; the caller pays only for the ones it
     asked for. Asserted as the property pruning establishes: nothing left in the compiled
     body fails to reach an output the node wants."""
-    graph = expand_function(
+    expansion = expand_function(
         _layer_norm_node(), "", LAYER_NORM_OPSET, list(_LAYER_NORM_TYPES)
-    ).prepared.model.graph
+    )
+    assert expansion is not None
+    graph = expansion.prepared.model.graph
 
     assert [entry.name for entry in graph.output] == ["Y"]
     live = {entry.name for entry in graph.output}
@@ -349,9 +357,9 @@ def test_the_unpruned_body_does_compute_the_omitted_outputs():
     node = _layer_norm_node()
 
     body = function_body(node, "", LAYER_NORM_OPSET, list(_LAYER_NORM_TYPES))
-    compiled = expand_function(
-        node, "", LAYER_NORM_OPSET, list(_LAYER_NORM_TYPES)
-    ).prepared.model.graph
+    expansion = expand_function(node, "", LAYER_NORM_OPSET, list(_LAYER_NORM_TYPES))
+    assert expansion is not None and body is not None
+    compiled = expansion.prepared.model.graph
 
     assert list(body.output) == ["Y", "Mean", "InvStdDev"]
     assert len(compiled.node) < len(
@@ -451,4 +459,5 @@ def test_an_operand_the_graph_fixes_reaches_the_body(tmp_path):
 
     assert not KERNELS.registered_versions("", "CenterCropPad")
     expected = ReferenceEvaluator(model).run(None, feeds)
+    assert isinstance(expected, list)
     np.testing.assert_array_equal(outputs["y"], expected[0])

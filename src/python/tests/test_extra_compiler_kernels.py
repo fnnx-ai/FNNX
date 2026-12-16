@@ -3788,9 +3788,7 @@ def test_an_extent_read_at_run_time_is_rejected_as_a_dynamic_shape(
     model = (
         _affine_grid_model((2, 3, 4, 5), runtime=True)
         if op_type == "AffineGrid"
-        else _col2im_model(
-            (1, 5, 5), (5, 5), (1, 5), runtime=runtime
-        )
+        else _col2im_model((1, 5, 5), (5, 5), (1, 5), runtime=runtime)
     )
 
     with pytest.raises(CompileError) as error:
