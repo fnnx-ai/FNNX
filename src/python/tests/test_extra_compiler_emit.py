@@ -744,7 +744,10 @@ def test_unsupported_op_writes_no_files(tmp_path, monkeypatch):
 
 def test_data_dependent_shape_op_writes_no_files(tmp_path):
     model = _model(
-        [helper.make_node("NonZero", ["x"], ["y"], name="nonzero")],
+        [
+            helper.make_node("NonZero", ["x"], ["indices"], name="nonzero"),
+            helper.make_node("Identity", ["indices"], ["y"]),
+        ],
         [_tensor("x", TensorProto.FLOAT, [2, 3])],
         [_tensor("y", TensorProto.INT64, [2, "n"])],
     )

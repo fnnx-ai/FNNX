@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from onnx import ModelProto
 
 from fnnx.extras.compilers.c.onnx import folding, shapes
+from fnnx.extras.compilers.c.onnx.bounds import bound_outputs
 from fnnx.extras.compilers.c.onnx.constraints import constrain_inputs
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
 from fnnx.extras.compilers.c.onnx.scan import ScanBudget, unroll_scans
@@ -24,6 +25,7 @@ class PreparedModel:
     dim_bindings: dict[str, int]
     class_labels: tuple[ClassLabels, ...] = ()
     input_checks: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    output_axes: dict[str, int] = field(default_factory=dict)
 
 
 def prepare_model(
@@ -56,6 +58,7 @@ def prepare_model(
     folding.prune_unused_initializers(model.graph)
     folding.prune_stale_value_info(model.graph)
 
+    output_axes = bound_outputs(model.graph)
     verify_static(model)
     return PreparedModel(
         model=model,
@@ -63,4 +66,5 @@ def prepare_model(
         dim_bindings=applied,
         class_labels=class_labels,
         input_checks=input_checks,
+        output_axes=output_axes,
     )

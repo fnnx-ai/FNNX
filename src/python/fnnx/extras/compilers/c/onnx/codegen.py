@@ -58,6 +58,8 @@ class IOTensor:
     shape: tuple[int, ...]
     runtime_shape: tuple[ShapeTerm, ...] = ()
     owner: str = ""
+    length_axis: int | None = None
+    length_name: str | None = None
 
     @property
     def elem_count(self) -> int:
@@ -212,6 +214,7 @@ class _ProgramBuilder:
     scope: ArtifactScope = field(init=False)
     types: dict[str, TypeProto] = field(init=False)
     constants: dict[str, TensorProto] = field(init=False)
+    lengths: dict[str, str] = field(default_factory=dict, init=False)
     slots: dict[str, _Slot] = field(default_factory=dict, init=False)
     depth: int = field(default=0, init=False)
     referenced: set[str] = field(default_factory=set, init=False)
@@ -257,6 +260,16 @@ class _ProgramBuilder:
             self.statement_owners.append(owner)
 
     def build(self) -> Program:
+        if self.requested_scope is not None and self.prepared.output_axes:
+            producer = next(
+                node
+                for node in self.graph.node
+                if any(name in self.prepared.output_axes for name in node.output)
+            )
+            raise CompileError(
+                f"Node `{producer.name}` (`{producer.op_type}`): pipeline connections "
+                "require fixed output lengths."
+            )
         inputs = self._plan_inputs()
         self._check_extents()
         self._plan_weights()
@@ -698,7 +711,9 @@ class _ProgramBuilder:
             slot = _Slot(symbol, elem_type, shape)
             self.slots[name] = slot
             self.scratch.append(StaticBuffer(name, symbol, elem_type, shape, None))
-        return TensorRef(name, slot.elem_type, slot.shape, slot.expr)
+        return TensorRef(
+            name, slot.elem_type, slot.shape, slot.expr, self.lengths.get(slot.expr)
+        )
 
     def _add_function(self, function: CFunction) -> None:
         existing = self.functions.get(function.name)
@@ -809,7 +824,21 @@ class _ProgramBuilder:
         owner: str = "",
     ) -> IOTensor:
         macro = f"{self.prefix.upper()}_{role}_{c_name.upper()}"
-        return IOTensor(name, c_name, macro, elem_type, shape, owner=owner)
+        axis = self.prepared.output_axes.get(name) if role == "OUTPUT" else None
+        if axis is not None:
+            self.lengths[c_name] = self.names.assign(
+                f"{c_name}_length", fallback="length"
+            )
+        return IOTensor(
+            name,
+            c_name,
+            macro,
+            elem_type,
+            shape,
+            owner=owner,
+            length_axis=axis,
+            length_name=self.lengths.get(c_name),
+        )
 
     def _storage_symbol(self, kind: str, name: str) -> str:
         return self.names.assign(

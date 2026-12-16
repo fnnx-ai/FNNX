@@ -28,6 +28,7 @@ class TensorRef:
     elem_type: int
     shape: tuple[int, ...]
     expr: str
+    length_expr: str | None = None
 
     @property
     def elem_count(self) -> int:

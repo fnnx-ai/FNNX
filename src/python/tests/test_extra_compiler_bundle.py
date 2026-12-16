@@ -1142,7 +1142,10 @@ def test_a_node_the_onnx_core_rejects_names_the_op_instance(tmp_path):
     nodes = _diamond_nodes()
     nodes[1].model = helper.make_model(
         helper.make_graph(
-            [helper.make_node("NonZero", ["x"], ["y"], name="nonzero")],
+            [
+                helper.make_node("NonZero", ["x"], ["indices"], name="nonzero"),
+                helper.make_node("Identity", ["indices"], ["y"]),
+            ],
             "left",
             [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 3])],
             [helper.make_tensor_value_info("y", TensorProto.INT64, [2, "count"])],

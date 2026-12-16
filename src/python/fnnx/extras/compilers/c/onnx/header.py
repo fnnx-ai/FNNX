@@ -39,6 +39,7 @@ def render_header(program: Program) -> str:
         f"#define {upper}_H_INCLUDED",
         "",
         "#include <stdint.h>",
+        "#include <stddef.h>",
         "",
         "#ifdef __cplusplus",
         'extern "C" {',
@@ -61,7 +62,6 @@ def render_header(program: Program) -> str:
         f"#define {upper}_IMPLEMENTATION_INCLUDED",
         "",
         "#include <math.h>",
-        "#include <stddef.h>",
         "#include <string.h>",
         "",
         "#ifdef __cplusplus",
@@ -90,6 +90,7 @@ def buffer_bytes(buffers: Iterable[StaticBuffer]) -> int:
 
 
 def _preamble(program: Program) -> list[str]:
+    variable = any(t.length_name for t in program.outputs)
     upper = program.prefix.upper()
     opsets = ", ".join(
         f"{display_domain(domain)}={version}"
@@ -115,9 +116,9 @@ def _preamble(program: Program) -> list[str]:
         f" * from {comment_safe(program.source)}.",
         " *",
         " * Self-contained C99 inference code: no dynamic allocation, no I/O, "
-        + ("every buffer" if program.runtime_dims else "every shape"),
+        + ("every buffer" if program.runtime_dims or variable else "every shape"),
         " * "
-        + ("sized" if program.runtime_dims else "fixed")
+        + ("sized" if program.runtime_dims or variable else "fixed")
         + " at compile time, and libm the only thing to link against. Builds clean",
         " * under -std=c99 -Wall -Wextra -Werror -Werror=vla.",
         " *",
@@ -132,6 +133,15 @@ def _preamble(program: Program) -> list[str]:
         " * Every buffer is caller-provided, contiguous and row-major, of exactly the shape",
         f" * the {upper}_* macros below describe.",
         *_runtime_dim_preamble(program),
+        *(
+            [
+                " * For variable outputs, DIM and COUNT give capacities. Trailing size_t pointers",
+                " * receive actual extents along LENGTH_AXIS, in output order. Results occupy",
+                " * a packed row-major prefix, including when the returned length is zero.",
+            ]
+            if variable
+            else []
+        ),
         " *",
         " * Not reentrant: the implementation owns static scratch buffers, so at most one",
         " * call per compiled model may be in flight at a time.",
@@ -230,6 +240,11 @@ def _tensor_macros(
                 for axis, size in enumerate(tensor.shape)
             )
             lines.append(f"#define {tensor.macro}_COUNT {tensor.elem_count}")
+            if tensor.length_axis is not None:
+                lines.append(f"#define {tensor.macro}_LENGTH_AXIS {tensor.length_axis}")
+                lines.append(
+                    f"#define {tensor.macro}_LENGTH_MAX {tensor.shape[tensor.length_axis]}"
+                )
             lines.append("")
     return lines
 
@@ -342,6 +357,11 @@ def _entry_definition(
     body: Iterable[str],
 ) -> list[str]:
     lines = [f"int {symbol}({_signature(program, inputs, outputs)})", "{"]
+    for tensor in outputs:
+        if tensor.length_name:
+            lines.append(
+                f"    if ({tensor.length_name} == NULL) return {program.prefix.upper()}_{INVALID_ARGUMENT_STATUS};"
+            )
     for statement in (*_dim_guard(program), *body):
         lines.extend(f"    {line}" if line else "" for line in statement.splitlines())
     lines.append(f"    return {program.prefix.upper()}_OK;")
@@ -369,11 +389,15 @@ def _dim_guard(program: Program) -> list[str]:
 def _signature(
     program: Program, inputs: Iterable[IOTensor], outputs: Iterable[IOTensor]
 ) -> str:
+    outputs = tuple(outputs)
     parameters = [f"int32_t {dim.c_name}" for dim in program.runtime_dims]
     parameters += [
         f"const {c_type(tensor.elem_type)}* {tensor.c_name}" for tensor in inputs
     ]
     parameters += [f"{c_type(tensor.elem_type)}* {tensor.c_name}" for tensor in outputs]
+    parameters += [
+        f"size_t* {tensor.length_name}" for tensor in outputs if tensor.length_name
+    ]
     return ", ".join(parameters) if parameters else "void"
 
 

@@ -54,9 +54,12 @@ def _relu_model(
 
 
 def _nonzero_model(path: Path) -> Path:
-    """`NonZero`'s output shape depends on the data, so this can never compile."""
+    """A variable-length intermediate cannot feed a static Identity."""
     graph = helper.make_graph(
-        [helper.make_node("NonZero", ["x"], ["y"], name="find")],
+        [
+            helper.make_node("NonZero", ["x"], ["indices"], name="find"),
+            helper.make_node("Identity", ["indices"], ["y"]),
+        ],
         "dynamic",
         [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4])],
         [helper.make_tensor_value_info("y", TensorProto.INT64, [1, "n"])],

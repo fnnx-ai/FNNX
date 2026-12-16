@@ -26,9 +26,8 @@ from fnnx.extras.compilers.c.onnx.shapes import (
 
 CONTROL_FLOW_OPS = frozenset({"If", "Loop", "Scan"})
 
-# Ops whose output shape is a function of input values, not of input shapes: no binding or
-# folding can make them static, so they are rejected by name rather than through the
-# generic shape check, which could only report the symptom.
+# Ops whose output shape is a function of input values, not of input shapes: only terminal
+# results can carry a runtime length; kernels verify any fixed lengths at runtime.
 DATA_DEPENDENT_SHAPE_OPS = frozenset(
     {"NonZero", "Unique", "Compress", "NonMaxSuppression"}
 )
@@ -156,12 +155,13 @@ def _verify_node(
                 "and statically sized scan outputs."
             )
         return
-    if node.op_type in DATA_DEPENDENT_SHAPE_OPS:
+    if node.op_type in DATA_DEPENDENT_SHAPE_OPS and any(
+        static_shape(types.get(name)) is None for name in node.output if name
+    ):
         raise CompileError(
             f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses op "
             f"`{node.op_type}` (domain `{display_domain(domain)}`), whose output shape "
-            "depends on input data; the C compiler requires every shape to be known at "
-            "compile time."
+            "depends on input data; variable-length results must be terminal graph outputs."
         )
 
 

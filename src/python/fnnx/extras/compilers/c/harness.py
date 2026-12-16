@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -95,6 +96,7 @@ class TensorSpec:
     dtype: numpy.dtype
     shape: tuple[int, ...]
     axes: tuple[tuple[str | None, int], ...] = ()
+    length_axis: int | None = None
 
     def shape_at(self, dims: Mapping[str, int]) -> tuple[int, ...]:
         if not self.axes:
@@ -200,7 +202,9 @@ class CompiledModel:
         outputs = _tensor_specs(description["outputs"])
         function.restype = ctypes.c_int
         function.argtypes = [ctypes.c_int32] * len(self._dims) + [ctypes.c_void_p] * (
-            len(inputs) + len(outputs)
+            len(inputs)
+            + len(outputs)
+            + sum(spec.length_axis is not None for spec in outputs)
         )
         return _Entrypoint(label, symbol, inputs, outputs, function, self._dims)
 
@@ -228,15 +232,33 @@ class _Entrypoint:
             spec.name: numpy.empty(spec.shape_at(sizes), dtype=spec.dtype)
             for spec in self.outputs
         }
+        lengths = {
+            spec.name: ctypes.c_size_t()
+            for spec in self.outputs
+            if spec.length_axis is not None
+        }
         buffers = (*arguments, *results.values())
         status = self.call(
             *[sizes[dim.name] for dim in self.dims],
             *[buffer.ctypes.data for buffer in buffers],
+            *[ctypes.byref(length) for length in lengths.values()],
         )
         if status != 0:
             raise HarnessError(
                 f"{self.label}: `{self.symbol}` returned status {status}."
             )
+        for spec in self.outputs:
+            if spec.length_axis is None:
+                continue
+            data = results[spec.name]
+            shape = list(data.shape)
+            length = lengths[spec.name].value
+            if length > shape[spec.length_axis]:
+                raise HarnessError(
+                    f"{self.label}: output `{spec.name}` exceeds its capacity."
+                )
+            shape[spec.length_axis] = length
+            results[spec.name] = data.reshape(-1)[: math.prod(shape)].reshape(shape)
         return results
 
     def _check_names(self, values: Mapping[str, Any]) -> None:
@@ -344,6 +366,7 @@ def _tensor_specs(
             dtype=_numpy_dtype(description["dtype"]),
             shape=tuple(description["shape"]),
             axes=_axes(description.get("runtime_shape")),
+            length_axis=description.get("length_axis"),
         )
         for description in descriptions
     )

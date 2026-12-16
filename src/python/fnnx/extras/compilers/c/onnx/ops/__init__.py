@@ -3,6 +3,7 @@
 from fnnx.extras.compilers.c.onnx.ops import (  # noqa: F401
     activations,
     attention,
+    bounded,
     casts,
     conv,
     cumulative,

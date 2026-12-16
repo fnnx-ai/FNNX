@@ -630,6 +630,8 @@ def _check_binding(
                 tensor.name != concrete.name
                 or tensor.c_name != concrete.c_name
                 or tensor.elem_type != concrete.elem_type
+                or tensor.length_name != concrete.length_name
+                or tensor.length_axis != concrete.length_axis
                 or concrete.shape != shape
             ):
                 raise _untrackable(

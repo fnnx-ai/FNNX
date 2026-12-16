@@ -731,7 +731,10 @@ class _AxisAttrs(TypedDict, total=False):
 class StaticVerificationTest(unittest.TestCase):
     def test_data_dependent_output_shape_names_the_node_and_op(self):
         model = _model(
-            [helper.make_node("NonZero", ["x"], ["y"], name="find")],
+            [
+                helper.make_node("NonZero", ["x"], ["indices"], name="find"),
+                helper.make_node("Identity", ["indices"], ["y"]),
+            ],
             [_tensor("x", TensorProto.FLOAT, ["batch", 3])],
             [_unshaped("y", TensorProto.INT64)],
         )
