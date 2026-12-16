@@ -265,6 +265,7 @@ class _ProgramBuilder:
     string_parts: dict[str, int] = field(init=False)
     buffer_sources: dict[str, str] = field(default_factory=dict, init=False)
     string_buffers: dict[str, tuple[str, str]] = field(default_factory=dict, init=False)
+    shape_tables: dict[tuple[int, ...], str] = field(default_factory=dict, init=False)
     prechecks: list[str] = field(default_factory=list, init=False)
     lengths: dict[str, str] = field(default_factory=dict, init=False)
     slots: dict[str, _Slot] = field(default_factory=dict, init=False)
@@ -682,12 +683,15 @@ class _ProgramBuilder:
     def _shape_table(self, shape: tuple[int, ...]) -> str:
         if not shape:
             return "NULL"
+        if shape in self.shape_tables:
+            return self.shape_tables[shape]
         symbol = self._storage_symbol("shape", "item")
         tensor = helper.make_tensor(symbol, TensorProto.INT64, [len(shape)], shape)
         self.weights.append(
             StaticBuffer(symbol, symbol, TensorProto.INT64, (len(shape),), tensor)
         )
         self.referenced.add(symbol)
+        self.shape_tables[shape] = symbol
         return symbol
 
     def _emit_construct(

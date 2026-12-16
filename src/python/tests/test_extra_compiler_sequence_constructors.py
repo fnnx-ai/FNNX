@@ -105,3 +105,38 @@ def test_constructor_cannot_expose_an_intermediate_captured_by_if(
     model.graph.node.insert(0, helper.make_node("Neg", ["x"], ["data"]))
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
+
+
+def test_repeated_sequence_dimensions_share_static_storage(tmp_path: Path) -> None:
+    inputs = {
+        "a": np.arange(6, dtype=np.int32).reshape(2, 3),
+        "b": np.arange(6, dtype=np.int32).reshape(3, 2),
+        "c": np.arange(6, 12, dtype=np.int32).reshape(2, 3),
+    }
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("SequenceConstruct", list(inputs), ["items"])],
+            "repeated",
+            [
+                helper.make_tensor_value_info(name, TensorProto.INT32, array.shape)
+                for name, array in inputs.items()
+            ],
+            [helper.make_tensor_sequence_value_info("items", TensorProto.INT32, None)],
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    artifact = compile_onnx(model, tmp_path)
+    assert artifact.report["memory"]["weights_bytes"] == 2 * 2 * 8
+    items = artifact.load().run(inputs)["items"]
+    for expected, item in zip(inputs.values(), items, strict=True):
+        np.testing.assert_array_equal(item, expected)
+
+
+def test_branch_captures_share_static_dimensions(tmp_path: Path) -> None:
+    artifact = compile_onnx(_conditional(), tmp_path)
+    assert artifact.report["memory"]["weights_bytes"] == 4 + 2 * 8
+    native = artifact.load()
+    data = np.arange(6, dtype=np.int32).reshape(2, 3)
+    for condition in (True, False):
+        item = native.run(data=data, cond=np.bool_(condition))["items"][0]
+        np.testing.assert_array_equal(item, data)
