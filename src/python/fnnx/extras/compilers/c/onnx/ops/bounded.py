@@ -102,4 +102,4 @@ def _selection(context: NodeContext) -> NodeEmission:
 
 
 register_kernel("", "NonZero", (9, 13), _selection)
-register_kernel("", "Compress", (9, 11), _selection)
+register_kernel("", "Compress", (9, 11, 28), _selection)

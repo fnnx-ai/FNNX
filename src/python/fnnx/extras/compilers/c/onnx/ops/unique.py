@@ -9,7 +9,12 @@ from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.bounds import selection_shape
-from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, c_type, numpy_dtype_name
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    FLOAT_TYPES,
+    HALF_TYPES,
+    c_type,
+    numpy_dtype_name,
+)
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
@@ -18,6 +23,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     register_kernel,
 )
 from fnnx.extras.compilers.c.onnx.ops.axes import checked_call, kernel_name
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 _COMPARE = Template("""\
 static int $name(const $element* x, size_t outer, size_t width, size_t inner,
@@ -27,8 +33,8 @@ static int $name(const $element* x, size_t outer, size_t width, size_t inner,
     int has_nan = 0;
     for (i = 0; i < outer; ++i) {
         for (j = 0; j < inner; ++j) {
-            const $element a = x[(i * width + left) * inner + j];
-            const $element b = x[(i * width + right) * inner + j];
+            const $compute a = $left;
+            const $compute b = $right;
             $nan
             if (a < b) return -1;
             if (a > b) return 1;
@@ -137,15 +143,25 @@ def _unique(context: NodeContext) -> NodeEmission:
     )
     args.extend([order, groups])
     nan = ""
-    if source.elem_type in FLOAT_TYPES:
+    if source.elem_type in FLOAT_TYPES | HALF_TYPES:
         nan = """if (!!isnan(a) != !!isnan(b)) return isnan(a) ? 1 : -1;
             if (isnan(a)) has_nan = 1;"""
     element = c_type(source.elem_type)
+    conversions = Conversions(context.prefix)
+    comparator = _COMPARE.substitute(
+        name=compare,
+        element=element,
+        compute="float" if source.elem_type in HALF_TYPES else element,
+        left=conversions.operand(source.elem_type, "x[(i * width + left) * inner + j]"),
+        right=conversions.operand(
+            source.elem_type, "x[(i * width + right) * inner + j]"
+        ),
+        nan=nan,
+    )
     return NodeEmission(
         functions=(
-            CFunction(
-                compare, _COMPARE.substitute(name=compare, element=element, nan=nan)
-            ),
+            *conversions.helpers,
+            CFunction(compare, comparator),
             CFunction(
                 name, _UNIQUE.substitute(name=name, element=element, compare=compare)
             ),
@@ -158,4 +174,4 @@ def _unique(context: NodeContext) -> NodeEmission:
     )
 
 
-register_kernel("", "Unique", (11,), _unique)
+register_kernel("", "Unique", (11, 28), _unique)

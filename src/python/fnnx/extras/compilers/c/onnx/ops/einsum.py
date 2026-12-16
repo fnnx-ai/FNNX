@@ -29,8 +29,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from string import Template
 
+from onnx import TensorProto
+
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import c_type
+from fnnx.extras.compilers.c.onnx.dtypes import HALF_TYPES, c_type, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
@@ -46,9 +48,10 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
-# Einsum has had a single revision since it arrived at opset 12.
-_VERSIONS = (12,)
+# Einsum-28 adds bfloat16 to the supported tensor types.
+_VERSIONS = (12, 28)
 
 # A term is letters with at most one `...` among them; numpy reads nothing else, and neither
 # does this.
@@ -74,7 +77,7 @@ $summed_strides)
     size_t index, term;
     for (index = 0; index < count; ++index) {
         size_t remainder = index;
-        $element total = $zero;
+        $accumulator total = $zero;
 $bases
         int axis;
         for (axis = rank - 1; axis >= 0; --axis) {
@@ -93,7 +96,7 @@ $walk_summed
             }
             total += $product;
         }
-        out[index] = total;
+        out[index] = $output;
     }
 }""")
 
@@ -132,7 +135,12 @@ def _einsum(context: NodeContext) -> NodeEmission:
         for term, operand in zip(equation.terms, operands)
     ]
     element = c_type(result.elem_type)
-    name = kernel_name(context, str(len(operands)), element)
+    token = (
+        numpy_dtype_name(result.elem_type)
+        if result.elem_type in HALF_TYPES
+        else element
+    )
+    name = kernel_name(context, str(len(operands)), token)
     arguments = [
         result.expr,
         *(operand.expr for operand in operands),
@@ -145,20 +153,30 @@ def _einsum(context: NodeContext) -> NodeEmission:
         extents([equation.extents[label] for label in summed]),
         *(_stride_literal(stride, summed) for stride in strides),
     ]
-    definition = _definition(name, element, len(operands), result.elem_type)
+    conversions = Conversions(context.prefix)
+    definition = _definition(
+        name, element, len(operands), result.elem_type, conversions
+    )
     return NodeEmission(
-        functions=(CFunction(name, definition),),
+        functions=(*conversions.helpers, CFunction(name, definition)),
         statements=(call_kernel(name, arguments),),
     )
 
 
-def _definition(name: str, element: str, arity: int, elem_type: int) -> str:
+def _definition(
+    name: str, element: str, arity: int, elem_type: int, conversions: Conversions
+) -> str:
     """The kernel for `arity` operands of `element`, which every equation shares."""
     operands = range(arity)
+    accumulator = TensorProto.FLOAT if elem_type in HALF_TYPES else elem_type
     return _TEMPLATE.substitute(
         name=name,
         element=element,
-        zero=scalar_literal(0, elem_type),
+        accumulator=c_type(accumulator),
+        zero=scalar_literal(0, accumulator),
+        output=conversions.write(elem_type, "total")
+        if elem_type in HALF_TYPES
+        else "total",
         operands=",\n".join(f"    const {element}* in{index}" for index in operands),
         result_strides=",\n".join(
             f"    const size_t* result_strides{index}" for index in operands
@@ -178,7 +196,10 @@ def _definition(name: str, element: str, arity: int, elem_type: int) -> str:
             f"                offset{index} += coordinate * summed_strides{index}[summed];"
             for index in operands
         ),
-        product=" * ".join(f"in{index}[offset{index}]" for index in operands),
+        product=" * ".join(
+            conversions.operand(elem_type, f"in{index}[offset{index}]")
+            for index in operands
+        ),
     )
 
 

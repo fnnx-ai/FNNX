@@ -44,12 +44,11 @@ from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 from fnnx.extras.compilers.c.onnx.ops.shape_checks import axis_extent
 
 # OneHot-11 only clarified how a negative axis is counted; EyeLike-22 and Trilu's single
-# revision widened nothing this compiler compiles differently. ReverseSequence has one
-# revision of its own.
+# revision widened nothing this compiler compiles differently. ReverseSequence-28 adds bfloat16.
 _ONE_HOT_VERSIONS = (9, 11)
 _EYE_LIKE_VERSIONS = (9, 22)
 _TRILU_VERSIONS = (14,)
-_REVERSE_SEQUENCE_VERSIONS = (10,)
+_REVERSE_SEQUENCE_VERSIONS = (10, 28)
 
 _ONE_HOT_TEMPLATE = Template("""\
 static void $name(
@@ -131,7 +130,7 @@ static int $name(
     size_t row, step;
     for (row = 0; row < batch; ++row) {
         const int64_t length = lengths[row];
-        if (length < 1 || (size_t)length > time) {
+        if (length < $minimum || (uint64_t)length > time) {
             return 1;
         }
         for (step = 0; step < time; ++step) {
@@ -490,7 +489,9 @@ def _reverse_sequence(context: NodeContext) -> NodeEmission:
             CFunction(
                 name,
                 _REVERSE_SEQUENCE_TEMPLATE.substitute(
-                    name=name, element=c_type(result.elem_type)
+                    name=name,
+                    element=c_type(result.elem_type),
+                    minimum=0 if context.since_version >= 28 else 1,
                 ),
             ),
         ),

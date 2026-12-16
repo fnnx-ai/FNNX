@@ -142,11 +142,15 @@ _REDUCED_FORMATS = {
     **POINTWISE_FORMATS,
     "Attention": HALF_TYPES,
     "CausalConvWithState": HALF_TYPES,
+    "Compress": HALF_TYPES,
     "Conv": HALF_TYPES,
+    "Einsum": HALF_TYPES,
     "LinearAttention": HALF_TYPES,
     "MatMul": HALF_TYPES,
     "Range": HALF_TYPES,
+    "ReverseSequence": HALF_TYPES,
     "Softmax": HALF_TYPES,
+    "Unique": HALF_TYPES,
 }
 
 
