@@ -64,7 +64,6 @@ from fnnx.extras.compilers.c.onnx.loader import (  # noqa: E402
     normalize_domain,
     resolve_opsets,
 )
-from fnnx.extras.compilers.c.onnx.scan import ScanBudget, unroll_scans  # noqa: E402
 from fnnx.extras.compilers.c.onnx.shapes import (  # noqa: E402
     infer_shapes,
     runtime_shape_operand,
@@ -333,8 +332,7 @@ def _folded_graph(model: ModelProto) -> GraphProto:
     try:
         opsets = resolve_opsets(folded)
         folded = infer_shapes(folded)
-        budget = ScanBudget()
-        while fold_constants(folded, opsets) or unroll_scans(folded, opsets, budget):
+        while fold_constants(folded, opsets):
             folded = infer_shapes(folded)
     except CompileError:
         return model.graph

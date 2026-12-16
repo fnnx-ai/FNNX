@@ -486,7 +486,7 @@
     },
     "Scan": {
       "disposition": "folding-or-graph-pass",
-      "note": "The graph emitter iterates over fixed tensor slices with checked state layouts for Scan-9 and later. Short fixed-batch Scan-8 graphs use bounded unrolling."
+      "note": "The graph emitter iterates over tensor slices with checked state layouts, restarting each state per batch item for fixed-length Scan-8 graphs."
     },
     "Scatter": {
       "disposition": "native-kernel"

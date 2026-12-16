@@ -37,9 +37,9 @@ from fnnx.extras.compilers.c.onnx.kernels import (
 from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
 from fnnx.extras.compilers.c.onnx.loop import plan_loop
 from fnnx.extras.compilers.c.onnx.map_kernels import map_kernel
-from fnnx.extras.compilers.c.onnx.native_scan import plan_scan
 from fnnx.extras.compilers.c.onnx.registry import KernelSpec
 from fnnx.extras.compilers.c.onnx.runtime_dims import RuntimeDim, ShapeTerm
+from fnnx.extras.compilers.c.onnx.scan import plan_scan
 from fnnx.extras.compilers.c.onnx.sequence_views import (
     SequenceViewSpec,
     insert_sequence,
@@ -1004,7 +1004,7 @@ class _ProgramBuilder:
             graph, plan = plan_scan(
                 node,
                 self.prepared.opsets[""],
-                tuple(_bound(t) for t in inputs),
+                tuple(_bound(t) for t in (inputs[1:] if inputs[0] is None else inputs)),
                 outputs,
                 self.names,
                 self.scope.prefix,

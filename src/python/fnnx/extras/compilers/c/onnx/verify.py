@@ -16,7 +16,6 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
 )
 from fnnx.extras.compilers.c.onnx.folding import NONDETERMINISTIC_OPS
 from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
-from fnnx.extras.compilers.c.onnx.scan import MAX_SCAN_BODY_BYTES, MAX_SCAN_NODES
 from fnnx.extras.compilers.c.onnx.shapes import (
     graph_label,
     runtime_shape_operand,
@@ -145,23 +144,23 @@ def _verify_node(
         return
     if node.op_type == "Scan":
         bodies = [a.g for a in node.attribute if a.name == "body"]
+        inputs = node.input[1:] if node.input and not node.input[0] else node.input
         if (
-            not node.input
+            not inputs
             or not node.output
             or len(bodies) != 1
-            or len(bodies[0].input) != len(node.input)
+            or len(bodies[0].input) != len(inputs)
             or len(bodies[0].output) != len(node.output)
             or any(n.op_type in NONDETERMINISTIC_OPS for n in bodies[0].node)
             or any(
                 static_shape(types.get(name)) is None
-                for name in (*node.input, *node.output)
+                for name in (*inputs, *node.output)
             )
         ):
             raise CompileError(
                 f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
-                "op `Scan`, which requires a deterministic body with fixed tensor layouts. "
-                "Scan-8 additionally requires fixed nonempty batches without sequence lengths "
-                f"and is limited to {MAX_SCAN_NODES} generated nodes and {MAX_SCAN_BODY_BYTES} copied bytes."
+                "op `Scan`, which requires a deterministic body with fixed tensor layouts "
+                "and no variable sequence lengths."
             )
         return
     if node.op_type == "Loop":

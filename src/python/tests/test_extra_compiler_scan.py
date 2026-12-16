@@ -233,33 +233,32 @@ def test_scan_temporary_cannot_fill_in_for_a_missing_capture(tmp_path: Path) -> 
         compile_onnx(model, tmp_path)
 
 
-@pytest.mark.parametrize("cap", ["MAX_SCAN_NODES", "MAX_SCAN_BODY_BYTES"])
-def test_legacy_scans_share_one_expansion_budget(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap: str
-) -> None:
-    from fnnx.extras.compilers.c.onnx import scan
+def test_chained_legacy_scans_do_not_duplicate_their_bodies(tmp_path: Path) -> None:
+    def chained(length: int) -> ModelProto:
+        model = _scalar_scan(length)
+        model.opset_import[0].version = 8
+        model.graph.node[0].input.insert(0, "")
+        model.graph.input[0].CopyFrom(_float("init", 2))
+        model.graph.input[1].CopyFrom(_float("x", 2, length))
+        model.graph.output[0].CopyFrom(_float("y", 2))
+        second = model.graph.node.add()
+        second.CopyFrom(model.graph.node[0])
+        second.input[1] = "y"
+        second.output[0] = "z"
+        model.graph.output.append(_float("z", 2))
+        return model
 
-    model = _scalar_scan(3)
-    model.opset_import[0].version = 8
-    model.graph.node[0].input.insert(0, "")
-    model.graph.input[0].CopyFrom(_float("init", 1))
-    model.graph.input[1].CopyFrom(_float("x", 1, 3))
-    model.graph.output[0].CopyFrom(_float("y", 1))
-    second = model.graph.node.add()
-    second.CopyFrom(model.graph.node[0])
-    second.input[1] = "y"
-    second.output[0] = "z"
-    model.graph.output.append(_float("z", 1))
-    body = next(a.g for a in second.attribute if a.name == "body")
-    # Seven step/state nodes, two batch gathers, unsqueeze and concat.
-    cost = 11 if cap == "MAX_SCAN_NODES" else 3 * body.node[0].ByteSize()
-    monkeypatch.setattr(scan, cap, 2 * cost - 1)
-    with pytest.raises(CompileError, match="Scan"):
-        compile_onnx(model, tmp_path / "over")
-    monkeypatch.setattr(scan, cap, 2 * cost)
-    compiled = compile_onnx(model, tmp_path / "exact").load()
-    inputs = {
-        "init": np.array([3], dtype=np.float32),
-        "x": np.arange(3, dtype=np.float32)[None, :],
-    }
-    np.testing.assert_array_equal(compiled.run(inputs)["z"], inputs["init"])
+    short = compile_onnx(chained(3), tmp_path / "short")
+    long = compile_onnx(chained(10001), tmp_path / "long")
+    assert long.report["memory"] == short.report["memory"]
+    assert abs(long.header_path.stat().st_size - short.header_path.stat().st_size) < 256
+    for result, length in ((short, 3), (long, 10001)):
+        inputs = {
+            "init": np.array([3, 5], dtype=np.float32),
+            "x": np.arange(2 * length, dtype=np.float32).reshape(2, length),
+        }
+        actual = result.load().run(inputs)
+        np.testing.assert_array_equal(
+            actual["y"], inputs["x"][:, length // 2] - inputs["init"]
+        )
+        np.testing.assert_array_equal(actual["z"], inputs["init"])

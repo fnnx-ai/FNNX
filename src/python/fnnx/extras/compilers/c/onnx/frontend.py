@@ -22,7 +22,6 @@ from fnnx.extras.compilers.c.onnx.constraints import (
 from fnnx.extras.compilers.c.onnx.extents import constrain_extents
 from fnnx.extras.compilers.c.onnx.layout import infer_layouts
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
-from fnnx.extras.compilers.c.onnx.scan import ScanBudget, unroll_scans
 from fnnx.extras.compilers.c.onnx.sequence_loops import (
     SequenceLoop,
     mapped_inputs,
@@ -73,13 +72,11 @@ def prepare_model(
     lower_sequences(model.graph, loaded.opsets, split_totals)
     model = shapes.infer_shapes(model)
     input_checks = constrain_inputs(model.graph)
-    scan_budget = ScanBudget()
     while (
         scalarize_ranges(model.graph)
         or folding.fold_constants(model, loaded.opsets)
         or inline_constant_branches(model.graph)
         or lower_sequences(model.graph, loaded.opsets, split_totals)
-        or unroll_scans(model, loaded.opsets, scan_budget)
         or infer_layouts(model.graph)
         or constrain_extents(model.graph, input_checks)
     ):
