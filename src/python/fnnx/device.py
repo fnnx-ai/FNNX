@@ -4,7 +4,7 @@ from dataclasses import dataclass
 @dataclass
 class DeviceConfig:
     accelerator: str
-    device_config: dict | None
+    device_config: dict | str | None
 
 
 @dataclass
