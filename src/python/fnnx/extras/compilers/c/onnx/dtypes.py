@@ -139,6 +139,7 @@ _REDUCED_FORMATS = {
     **POINTWISE_FORMATS,
     "CausalConvWithState": HALF_TYPES,
     "Conv": HALF_TYPES,
+    "LinearAttention": HALF_TYPES,
 }
 
 

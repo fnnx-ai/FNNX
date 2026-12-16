@@ -28,12 +28,9 @@ key/value head serves consecutive.
 
 **Where the recurrence accumulates.** The reference converts every operand to float32 and
 runs the whole recurrence there whatever the tensors hold, casting the result back to the
-query's type and `present_state` to `past_state`'s. The op's type constraints admit float16,
-bfloat16 and float, of which this compiler supports only the last, so the accumulator and
-the tensors' own type coincide — which is what lets the running state live directly in the
-`present_state` output buffer, updated in place across the whole sequence, with no scratch
-and no rounding between steps. The kernel still names the accumulator type in its own right,
-and the C compiler rejects the call site if the two ever stop coinciding.
+query's type and `present_state` to `past_state`'s. Float32 states accumulate in the output
+buffer. Narrow states use one float32 scratch matrix shared by all heads and batch items
+to keep rounding at the boundary of the recurrence.
 
 `chunk_size` is read here by nothing: ONNX documents it as a tuning hint for a
 chunk-parallel implementation, and its own reference implementation ignores it outright.
@@ -50,8 +47,8 @@ from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
+    HALF_TYPES,
     c_type,
-    element_type_name,
     numpy_dtype_name,
 )
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
@@ -59,18 +56,19 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
     NodeEmission,
+    ScratchBuffer,
     TensorRef,
     register_kernel,
 )
 from fnnx.extras.compilers.c.onnx.ops.axes import call_kernel, kernel_name, verify_shape
 from fnnx.extras.compilers.c.onnx.ops.broadcast import math_suffix
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # LinearAttention arrived at opset 27 and has had one revision.
 _VERSIONS = (27,)
 
 # The reference evaluator converts every operand to float32 and runs the recurrence there
-# regardless of what the tensors hold; float is the one of the op's three element types this
-# compiler supports, so the two coincide, and the kernel says which is which.
+# regardless of what the tensors hold.
 _ACCUMULATOR = TensorProto.FLOAT
 
 _QUERY, _KEY, _VALUE, _PAST_STATE, _DECAY, _BETA = range(6)
@@ -86,20 +84,19 @@ _UPDATE_RULES: dict[str, tuple[bool, bool]] = {
     "gated_delta": (True, True),
 }
 
-# The recurrence, per batch item and key/value head. Three properties shape the loops:
+# The recurrence, per batch item and key/value head. Two properties shape the loops:
 # the state's columns are independent — the delta correction of column `m` reads and then
-# rewrites only column `m` — so no copy of the pre-write state is needed anywhere; the read
+# rewrites only column `m` — so no copy of the pre-write state is needed anywhere. The read
 # happens after the write, which is what makes `o_t` a function of `S_t` rather than
-# `S_{t-1}`; and the state matrix is `present_state` itself, so the sequence ends with the
-# answer already in place.
+# `S_{t-1}`.
 _KERNEL_TEMPLATE = Template("""\
 static void $name(
     $element* out,
-    $accumulate* state,
+    $state* state,$workspace_param
     const $element* query,
     const $element* key,
     const $element* value,
-    const $element* past,
+    const $state* past,
     const $element* decay,
     const $element* beta,
     size_t batch,
@@ -125,9 +122,9 @@ static void $name(
     for (item = 0; item < batch; ++item) {
         for (head = 0; head < kv_heads; ++head) {
             const size_t origin = (item * kv_heads + head) * cells;
-            $accumulate* carried = state + origin;
+            $accumulate* carried = $workspace;
             for (row = 0; row < cells; ++row) {
-                carried[row] = past == NULL ? $zero : ($accumulate)past[origin + row];
+                carried[row] = past == NULL ? $zero : $past;
             }
             for (step = 0; step < steps; ++step) {
                 const size_t token = item * steps + step;
@@ -142,14 +139,14 @@ static void $name(
                     for (row = 0; row < d_k; ++row) {
                         $accumulate* line = carried + row * d_v;
                         const $accumulate factor =
-                            exp$f(($accumulate)g_t[row * decay_dim_stride]);
+                            exp$f($gate);
                         for (column = 0; column < d_v; ++column) {
                             line[column] *= factor;
                         }
                     }
                 }
                 for (column = 0; column < d_v; ++column) {
-                    $accumulate written = ($accumulate)v_t[column];
+                    $accumulate written = $value;
                     if (beta != NULL) {
                         /* The delta rule writes only what this key is not already answered
                            with, at the rate beta names; the state it reads is the decayed
@@ -157,13 +154,12 @@ static void $name(
                         $accumulate retrieved = $zero;
                         for (row = 0; row < d_k; ++row) {
                             retrieved +=
-                                carried[row * d_v + column] * ($accumulate)k_t[row];
+                                carried[row * d_v + column] * $key;
                         }
-                        written = ($accumulate)beta[token * beta_row
-                            + head * beta_head_stride] * (written - retrieved);
+                        written = $beta * (written - retrieved);
                     }
                     for (row = 0; row < d_k; ++row) {
-                        carried[row * d_v + column] += ($accumulate)k_t[row] * written;
+                        carried[row * d_v + column] += $key * written;
                     }
                 }
                 for (share = 0; share < group; ++share) {
@@ -175,17 +171,17 @@ static void $name(
                     for (column = 0; column < d_v; ++column) {
                         $accumulate total = $zero;
                         for (row = 0; row < d_k; ++row) {
-                            total += ($accumulate)q_t[row] * carried[row * d_v + column];
+                            total += $query * carried[row * d_v + column];
                         }
                         /* The derived scale is a numpy float64 in the reference, so the
                            product widens and rounds once on the way into the result; a
                            scale the node states outright is a Python float, which numpy
                            weakens to the sum's own type. The two differ by that rounding
                            alone, and this takes the wider of them. */
-                        answer[column] = ($element)(scale * (double)total);
+                        answer[column] = $output;
                     }
                 }
-            }
+            }$store_state
         }
     }
 }""")
@@ -261,10 +257,42 @@ def _linear_attention(context: NodeContext) -> NodeEmission:
     verify_shape(context, results[_PRESENT_STATE], geometry.state_shape)
 
     elem_type = context.require_input(_QUERY).elem_type
-    name = kernel_name(context, numpy_dtype_name(elem_type))
+    state_type = results[_PRESENT_STATE].elem_type
+    name = kernel_name(
+        context, numpy_dtype_name(elem_type), numpy_dtype_name(state_type)
+    )
+    conversions = Conversions(context.prefix)
+    scratch: tuple[ScratchBuffer, ...] = ()
+    store_state = ""
+    if state_type in HALF_TYPES:
+        scratch = (
+            ScratchBuffer(
+                kernel_name(context, "workspace"),
+                _ACCUMULATOR,
+                geometry.d_k * geometry.d_v,
+            ),
+        )
+        stored = conversions.write(state_type, "carried[row]")
+        store_state = f"""
+            for (row = 0; row < cells; ++row) {{
+                state[origin + row] = {stored};
+            }}"""
     definition = _KERNEL_TEMPLATE.substitute(
         name=name,
         element=c_type(elem_type),
+        state=c_type(state_type),
+        workspace_param="\n    float* workspace," if scratch else "",
+        workspace="workspace" if scratch else "state + origin",
+        store_state=store_state,
+        past=conversions.operand(state_type, "past[origin + row]"),
+        query=conversions.operand(elem_type, "q_t[row]"),
+        key=conversions.operand(elem_type, "k_t[row]"),
+        value=conversions.operand(elem_type, "v_t[column]"),
+        gate=conversions.operand(elem_type, "g_t[row * decay_dim_stride]"),
+        beta=conversions.operand(
+            elem_type, "beta[token * beta_row + head * beta_head_stride]"
+        ),
+        output=conversions.write(elem_type, "(float)(scale * (double)total)"),
         accumulate=c_type(_ACCUMULATOR),
         f=math_suffix(_ACCUMULATOR),
         zero=scalar_literal(0, _ACCUMULATOR),
@@ -272,6 +300,7 @@ def _linear_attention(context: NodeContext) -> NodeEmission:
     arguments = [
         results[_OUTPUT].expr,
         results[_PRESENT_STATE].expr,
+        *(buffer.symbol for buffer in scratch),
         *(_operand(ref) for ref in operands),
         *geometry.arguments,
         # An absent gate reaches the kernel as the NULL pointer its branch reads, so the
@@ -282,7 +311,8 @@ def _linear_attention(context: NodeContext) -> NodeEmission:
         scalar_literal(_scale(context, geometry), TensorProto.DOUBLE),
     ]
     return NodeEmission(
-        functions=(CFunction(name, definition),),
+        functions=(*conversions.helpers, CFunction(name, definition)),
+        scratch=scratch,
         statements=(call_kernel(name, arguments),),
     )
 
@@ -462,20 +492,21 @@ def _verify_element_types(
     operands: tuple[TensorRef | None, ...],
     results: tuple[TensorRef, ...],
 ) -> None:
-    """Refuse every element type but the one the recurrence accumulates in.
-
-    ONNX types the state independently of the activations, and the reference accumulates in
-    float32 whatever either of them holds. The running state lives in the `present_state`
-    buffer here, which is sound exactly while that buffer holds the accumulator's own type;
-    the compiler supports no other of the op's three types anyway, so the two never part.
-    """
-    for ref in (*operands, *results):
-        if ref is not None and ref.elem_type != _ACCUMULATOR:
+    activation = context.require_input(_QUERY).elem_type
+    past = operands[_PAST_STATE]
+    state = past.elem_type if past is not None else activation
+    supported = HALF_TYPES | {_ACCUMULATOR}
+    for index, ref in enumerate((*operands, *results)):
+        expected = (
+            state
+            if index in (_PAST_STATE, len(operands) + _PRESENT_STATE)
+            else activation
+        )
+        if ref is not None and (expected not in supported or ref.elem_type != expected):
             raise CompileError(
-                f"Node `{context.label}`: `LinearAttention` accumulates in "
-                f"`{element_type_name(_ACCUMULATOR)}`, which is the only one of its element "
-                f"types the C compiler serves, but `{ref.name}` is "
-                f"`{element_type_name(ref.elem_type)}`."
+                f"Node `{context.label}`: `LinearAttention` requires matching float16, "
+                f"bfloat16 or float32 activations and matching state types. "
+                f"Check `{ref.name}`."
             )
 
 

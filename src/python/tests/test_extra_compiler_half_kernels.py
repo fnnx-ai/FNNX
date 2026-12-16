@@ -1,4 +1,5 @@
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -19,8 +20,8 @@ pytestmark = pytest.mark.skipif(
 
 def _model(
     node: NodeProto,
-    inputs: dict[str, tuple[int, tuple[int, ...]]],
-    outputs: dict[str, tuple[int, tuple[int, ...]]],
+    inputs: Mapping[str, tuple[int, tuple[int, ...]]],
+    outputs: Mapping[str, tuple[int, tuple[int, ...]]],
     version: int = defs.onnx_opset_version(),
 ) -> ModelProto:
     return helper.make_model(
@@ -119,6 +120,104 @@ def test_conv_rejects_mixed_storage_formats(tmp_path: Path) -> None:
         helper.make_node("Conv", ["x", "weights"], ["y"]),
         {"x": (T.FLOAT16, (1, 1, 3)), "weights": (T.BFLOAT16, (1, 1, 2))},
         {"y": (T.FLOAT16, (1, 1, 2))},
+    )
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "elem_type,state_type",
+    [
+        (T.FLOAT16, T.FLOAT),
+        (T.FLOAT16, T.BFLOAT16),
+        (T.BFLOAT16, T.FLOAT16),
+        (T.FLOAT, T.BFLOAT16),
+    ],
+)
+def test_linear_attention_mixed_state_and_gates(
+    elem_type: int, state_type: int, tmp_path: Path
+) -> None:
+    from onnx.reference import ReferenceEvaluator
+
+    inputs = {
+        "query": (elem_type, (2, 5, 12)),
+        "key": (elem_type, (2, 5, 6)),
+        "value": (elem_type, (2, 5, 4)),
+        "past": (state_type, (2, 2, 3, 2)),
+        "decay": (elem_type, (2, 5, 6)),
+        "beta": (elem_type, (2, 5, 1)),
+    }
+    model = _model(
+        helper.make_node(
+            "LinearAttention",
+            list(inputs),
+            ["y", "present"],
+            q_num_heads=4,
+            kv_num_heads=2,
+            update_rule="gated_delta",
+        ),
+        inputs,
+        {"y": (elem_type, (2, 5, 8)), "present": inputs["past"]},
+    )
+    rng = np.random.default_rng(413)
+    feeds = {
+        name: rng.uniform(-0.5, 0.5, size=shape).astype(
+            helper.tensor_dtype_to_np_dtype(t)
+        )
+        for name, (t, shape) in inputs.items()
+    }
+    expected = ReferenceEvaluator(model).run(None, feeds)
+    result = compile_onnx(model, tmp_path).load().run(feeds)
+    for name, value in zip(("y", "present"), expected, strict=True):
+        assert result[name].dtype == value.dtype
+        np.testing.assert_allclose(
+            result[name].astype(np.float32),
+            value.astype(np.float32),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+
+
+@pytest.mark.parametrize("elem_type", sorted(HALF_TYPES))
+def test_linear_attention_keeps_sub_ulp_updates(elem_type: int, tmp_path: Path) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    inputs = {name: (elem_type, (1, 6, 1)) for name in ("q", "k", "v")}
+    model = _model(
+        helper.make_node(
+            "LinearAttention",
+            list(inputs),
+            ["y", "present"],
+            q_num_heads=1,
+            kv_num_heads=1,
+            update_rule="linear",
+        ),
+        inputs,
+        {"y": inputs["q"], "present": (elem_type, (1, 1, 1, 1))},
+    )
+    delta = 2.0 ** (-12 if elem_type == T.FLOAT16 else -9)
+    q = np.ones((1, 6, 1), dtype=dtype)
+    v = np.full_like(q, delta)
+    v[:, 0] = 1
+    result = compile_onnx(model, tmp_path).load().run(q=q, k=q, v=v)
+    expected = np.cumsum(v.astype(np.float32), axis=1).astype(dtype)
+    np.testing.assert_array_equal(result["y"], expected)
+    np.testing.assert_array_equal(result["present"], expected[:, -1:, :, None])
+
+
+def test_linear_attention_rejects_mixed_gate_storage(tmp_path: Path) -> None:
+    inputs = {name: (T.FLOAT16, (1, 3, 1)) for name in ("q", "k", "v")}
+    inputs["gate"] = (T.BFLOAT16, (1, 3, 1))
+    model = _model(
+        helper.make_node(
+            "LinearAttention",
+            ["q", "k", "v", "", "gate"],
+            ["y", "present"],
+            q_num_heads=1,
+            kv_num_heads=1,
+            update_rule="gated",
+        ),
+        inputs,
+        {"y": inputs["q"], "present": (T.FLOAT16, (1, 1, 1, 1))},
     )
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
