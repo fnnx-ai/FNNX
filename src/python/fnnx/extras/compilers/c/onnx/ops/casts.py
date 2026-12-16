@@ -30,7 +30,7 @@ from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # Cast-1 took `to` as a type name. From revision 6 on, shape inference
 # has already applied the target type to the result.
-_CAST_VERSIONS = (6, 9, 13, 19, 21, 23, 24, 25)
+_CAST_VERSIONS = (6, 9, 13, 19, 21, 23, 24, 25, 28)
 _BITCAST_VERSIONS = (26,)
 
 

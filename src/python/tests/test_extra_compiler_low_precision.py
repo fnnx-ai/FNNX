@@ -218,6 +218,17 @@ def test_odd_length_constants_round_trip_bitwise(
 def test_bitcast_preserves_logical_bits(elem_type: int, tmp_path: Path) -> None:
     dtype = helper.tensor_dtype_to_np_dtype(elem_type)
     bits = element_bits(elem_type)
+    if bits == 6:
+        # BitCast-26 has no six-bit operand types, including unsigned integers.
+        model = _model(
+            [helper.make_node("BitCast", ["x"], ["y"], to=elem_type)],
+            elem_type,
+            {"y": elem_type},
+            1,
+        )
+        with pytest.raises(CompileError):
+            compile_onnx(model, tmp_path)
+        return
     target = getattr(T, f"UINT{bits}")
     raw = np.arange(1 << bits, dtype=f"u{dtype.itemsize}")
     model = _model(
@@ -322,6 +333,8 @@ def test_floating_affine_grids_keep_fractional_values(
     result = compile_onnx(_affine_model(grid, T.FLOAT, saturate=saturate), tmp_path)
     outputs = result.load().run(x=x, s=s, z=z)
     quotient = x / s
+    if fmt.bits == 6:
+        quotient = quotient + z
     if saturate and fmt.bits == 8:
         quotient = np.clip(quotient, -limit, limit)
     with np.errstate(over="ignore", invalid="ignore"):
@@ -717,3 +730,70 @@ def test_subbyte_truncation_checks_nonfinite_values(
     for invalid in (np.nan, np.inf, -np.inf):
         with pytest.raises(HarnessError, match="status 1"):
             native.run(x=np.array([invalid], np.float64))
+
+
+@pytest.mark.parametrize(
+    "grid", sorted(t for t, fmt in BINARY_FORMATS.items() if fmt.bits == 6)
+)
+@pytest.mark.parametrize("scalar", [T.FLOAT16, T.BFLOAT16, T.FLOAT])
+def test_six_bit_grids_honor_fractional_offsets_and_signed_zero(
+    grid: int, scalar: int, tmp_path: Path
+) -> None:
+    from onnx.reference import ReferenceEvaluator
+
+    model = _affine_model(grid, scalar)
+    dtype = helper.tensor_dtype_to_np_dtype(scalar)
+    grid_dtype = helper.tensor_dtype_to_np_dtype(grid)
+    rng = np.random.default_rng(413)
+    oracle = ReferenceEvaluator(model)
+    artifact = compile_onnx(model, tmp_path)
+    assert artifact.report["entrypoint"]["outputs"][0]["bytes"] == 12
+    native = artifact.load()
+    for i in range(24):
+        z = rng.integers(0, 64, 3, dtype=np.uint8).view(grid_dtype)
+        s = rng.uniform(0.01, 2.1, 3).astype(dtype)
+        x = rng.uniform(-5, 5, (4, 3)).astype(dtype) * s
+        if not i:
+            z[0] = 0
+            x[0, 0] = -0.0
+        feeds = {"x": x, "s": s, "z": z}
+        expected = oracle.run(None, feeds)
+        result = native.run(feeds)
+        for name, value in zip(("q", "y"), expected, strict=True):
+            np.testing.assert_array_equal(
+                result[name].view(np.uint8), value.view(np.uint8)
+            )
+    model.opset_import[0].version = 27
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "grid", sorted(t for t, fmt in BINARY_FORMATS.items() if fmt.bits == 6)
+)
+def test_float6_quantization_without_zero_preserves_sign(
+    grid: int, tmp_path: Path
+) -> None:
+    from onnx.reference import ReferenceEvaluator
+
+    model = _affine_model(grid, T.FLOAT)
+    del model.graph.input[-1]
+    for node in model.graph.node:
+        del node.input[-1]
+    model.graph.node[0].attribute.append(helper.make_attribute("output_dtype", grid))
+    feeds = {
+        "x": np.array(
+            [
+                [-0.0, 0.0, -0.0625],
+                [0.8125, -2.5, -100.5],
+                [1.0, 2.0, 3.0],
+                [0.99, -0.001, -0.0],
+            ],
+            np.float32,
+        ),
+        "s": np.array([1.0, 0.5, 2.0], np.float32),
+    }
+    expected = ReferenceEvaluator(model).run(None, feeds)
+    result = compile_onnx(model, tmp_path).load().run(feeds)
+    for name, value in zip(("q", "y"), expected, strict=True):
+        np.testing.assert_array_equal(result[name].view(np.uint8), value.view(np.uint8))

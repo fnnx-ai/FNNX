@@ -93,15 +93,10 @@ def _type_tag(elem_type: int) -> str:
     return c_type(elem_type)
 
 
-# QuantizeLinear arrived at 10, gained per-axis quantization at 13, float8 and `saturate` at
-# 19, blocked quantization and the 4-bit types at 21, `precision` and float4 at 23, and more
-# types at 24 and 25. Every revision but 13 is claimed: the reference evaluator is
-# version-faithful for each of those — and the corpus's own tests import 11, which selects
-# 10, and 25 — while nothing can vouch for 13, whose semantics the evaluator does not
-# distinguish and which no corpus test imports. DequantizeLinear's history runs alongside it,
-# vouched for from 19 on.
-_QUANTIZE_VERSIONS = (10, 19, 21, 23, 24, 25)
-_DEQUANTIZE_VERSIONS = (19, 21, 23, 24, 25)
+# Revision 13 lacks a distinct evaluator implementation. Revisions 24, 25 and
+# 28 widen the grid types, with the finite float6 encodings introduced at 28.
+_QUANTIZE_VERSIONS = (10, 19, 21, 23, 24, 25, 28)
+_DEQUANTIZE_VERSIONS = (19, 21, 23, 24, 25, 28)
 
 # QLinearMatMul is claimed at 21, the revision that widened its scales to a type parameter and
 # the one the evaluator distinguishes; the integer products and QLinearConv have had one
@@ -287,7 +282,8 @@ def _quantize_linear(context: NodeContext) -> NodeEmission:
         return NodeEmission(functions=(), statements=())
 
     conversions = Conversions(context.prefix)
-    compute = _division_type(context, source, scale)
+    precision = _division_type(context, source, scale)
+    compute = precision
     numerator = conversions.read(source.elem_type, "in[index]")
     denominator = conversions.read(scale.elem_type, "scale[scale_offset]")
     if compute in BINARY_FORMATS:
@@ -297,10 +293,19 @@ def _quantize_linear(context: NodeContext) -> NodeEmission:
         division = f"({c_type(compute)}){numerator} / ({c_type(compute)}){denominator}"
     if result.elem_type in BINARY_FORMATS:
         # A floating grid rounds directly into its encoding, with no integer step.
+        value = "zero == 0.0 ? quotient : quotient + zero"
+        if BINARY_FORMATS[result.elem_type].bits == 6:
+            # NumPy's float6 addition promotes float16 to float32, but
+            # preserves bfloat16. An explicit +0 also changes a negative zero.
+            if precision == TensorProto.BFLOAT16:
+                shifted = conversions.rounded(precision, "quotient + zero")
+            elif precision == TensorProto.DOUBLE:
+                shifted = "quotient + zero"
+            else:
+                shifted = "(float)(quotient + zero)"
+            value = f"zero_point == NULL ? quotient : {shifted}"
         store = conversions.write(
-            result.elem_type,
-            "zero == 0.0 ? quotient : quotient + zero",
-            saturate=bool(context.attribute("saturate", 1)),
+            result.elem_type, value, saturate=bool(context.attribute("saturate", 1))
         )
     else:
         # Integer quantization rounds before shifting the zero point.

@@ -103,8 +103,8 @@ def _encoder(prefix: str, elem_type: int, saturate: bool) -> CFunction:
         overflow = f"sign | {fmt.largest + 1}u"
     elif fmt.unsigned_zero:
         nan = overflow = f"{sign}u"
-    elif fmt.bits == 4:
-        # E2M1 has no NaN or infinity. Match the reference conversion to signed zero.
+    elif fmt.bits < 8:
+        # Float4 and float6 encode only finite values. NaNs convert to signed zero.
         nan = f"sign ^ {sign}u"
         overflow = f"sign | {fmt.largest}u"
     else:

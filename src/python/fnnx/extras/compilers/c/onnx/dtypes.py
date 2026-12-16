@@ -48,6 +48,8 @@ _FORMATS = {
     "FLOAT8E5M2": BinaryFormat(8, 2, 15, 0x7B, has_infinity=True),
     "FLOAT8E5M2FNUZ": BinaryFormat(8, 2, 16, 0x7F, unsigned_zero=True),
     "FLOAT4E2M1": BinaryFormat(4, 1, 1, 0x7),
+    "FLOAT6E2M3": BinaryFormat(6, 3, 1, 0x1F),
+    "FLOAT6E3M2": BinaryFormat(6, 2, 3, 0x1F),
 }
 BINARY_FORMATS: dict[int, BinaryFormat] = {
     code: fmt
