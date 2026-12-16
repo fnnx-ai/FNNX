@@ -370,7 +370,7 @@
     },
     "OptionalGetElement": {
       "disposition": "folding-or-graph-pass",
-      "note": "The plain tensor form at opset 18 and later is an identity. Optional tensor inputs with fixed payload layouts require a non-null data pointer when read."
+      "note": "The plain tensor form at opset 18 and later is an identity. A nullable tensor or borrowed sequence must be present when read."
     },
     "OptionalHasElement": {
       "disposition": "folding-or-graph-pass",
@@ -525,9 +525,8 @@
       "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
     },
     "SequenceInsert": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "A terminal insertion of an input or initializer splits a borrowed sequence into two spans and the inserted item. The runtime validates the item shapes and insertion position."
     },
     "SequenceLength": {
       "disposition": "unsupported",

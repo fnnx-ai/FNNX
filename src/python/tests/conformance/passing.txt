@@ -800,6 +800,8 @@ test_hardsigmoid_expanded_ver18
 test_hardswish
 test_hardswish_expanded
 test_identity
+test_identity_opt
+test_identity_sequence
 test_if
 test_instancenorm_epsilon
 test_instancenorm_example
@@ -1111,7 +1113,9 @@ test_onehot_negative_indices
 test_onehot_with_axis
 test_onehot_with_negative_axis
 test_onehot_without_axis
+test_optional_get_element_optional_sequence
 test_optional_get_element_optional_tensor
+test_optional_get_element_sequence
 test_optional_get_element_tensor
 test_optional_has_element_empty_no_input_name_optional_input
 test_optional_has_element_empty_no_input_name_tensor_input
@@ -1512,6 +1516,8 @@ test_selu_default_expanded_ver18
 test_selu_example
 test_selu_example_expanded_ver18
 test_selu_expanded_ver18
+test_sequence_insert_at_back
+test_sequence_insert_at_front
 test_shape
 test_shape_clip_end
 test_shape_clip_start
