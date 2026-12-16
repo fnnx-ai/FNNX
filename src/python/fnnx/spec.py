@@ -1,6 +1,6 @@
 # This file is auto generated and must not be modified manually!
 schema = {
-    "version": "0.1.0",
+    "version": "0.2.0",
     "manifest": {
         "$defs": {
             "JSON": {
@@ -19,6 +19,17 @@ schema = {
                         ],
                         "default": None,
                         "title": "Tags",
+                    },
+                    "annotations": {
+                        "anyOf": [
+                            {
+                                "additionalProperties": {"type": "string"},
+                                "type": "object",
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "title": "Annotations",
                     },
                 },
                 "required": ["name", "content_type", "dtype"],
@@ -47,6 +58,17 @@ schema = {
                         "default": None,
                         "title": "Tags",
                     },
+                    "annotations": {
+                        "anyOf": [
+                            {
+                                "additionalProperties": {"type": "string"},
+                                "type": "object",
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "title": "Annotations",
+                    },
                     "shape": {
                         "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
                         "title": "Shape",
@@ -68,6 +90,22 @@ schema = {
                         ],
                         "default": None,
                         "title": "Tags",
+                    },
+                    "annotations": {
+                        "anyOf": [
+                            {
+                                "additionalProperties": {"type": "string"},
+                                "type": "object",
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "title": "Annotations",
+                    },
+                    "default": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "title": "Default",
                     },
                 },
                 "required": ["name", "description"],
@@ -98,6 +136,14 @@ schema = {
                 "items": {"type": "string"},
                 "title": "Producer Tags",
                 "type": "array",
+            },
+            "annotations": {
+                "anyOf": [
+                    {"additionalProperties": {"type": "string"}, "type": "object"},
+                    {"type": "null"},
+                ],
+                "default": None,
+                "title": "Annotations",
             },
             "inputs": {
                 "items": {
@@ -223,6 +269,14 @@ schema = {
                 "items": {"type": "string"},
                 "title": "Producer Tags",
                 "type": "array",
+            },
+            "annotations": {
+                "anyOf": [
+                    {"additionalProperties": {"type": "string"}, "type": "object"},
+                    {"type": "null"},
+                ],
+                "default": None,
+                "title": "Annotations",
             },
             "payload": {
                 "additionalProperties": True,

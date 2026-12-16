@@ -2,7 +2,7 @@
 
 | Key | Added in | Updated in | Classification | Operations | Content types | Schema |
 | --- | --- | --- | --- | --- | --- | --- |
-| `pyfunc` | 0.1.0 | 0.1.0 | Weak portability, Weak execution durability | ALL | `NDJSON`, `JSON` | [`variant_pyfunc.json`](../schemas/variant_pyfunc.json) |
+| `pyfunc` | 0.1.0 | 0.2.0 | Weak portability, Weak execution durability | ALL | `NDJSON`, `JSON` | [`variant_pyfunc.json`](../schemas/variant_pyfunc.json) |
 
 The `pyfunc` variant packages a Python function as an FNNX artifact. A consumer imports the entry module and constructs the class it defines. It then warms the instance up, and calls it with the artifact's declared inputs.
 
@@ -46,7 +46,7 @@ The entry module MUST define a class whose name is the value of `pyfunc_classnam
 The contract has three members.
 
 - `warmup(self)` prepares the function before its first computation: loading weights, opening sessions, importing heavy dependencies. A consumer calls it once, before any computation.
-- `compute(self, inputs, dynamic_attributes)` computes synchronously. `inputs` maps each declared input name to the marshalled input value. `dynamic_attributes` maps each caller-supplied attribute name to its value. The return value maps each declared output name to an output value.
+- `compute(self, inputs, dynamic_attributes)` computes synchronously. `inputs` maps each declared input name to the marshalled input value. `dynamic_attributes` maps attribute names to their values, see [Inputs and outputs](#inputs-and-outputs). The return value maps each declared output name to an output value.
 - `compute_async(self, inputs, dynamic_attributes)` is the asynchronous form of the same computation. It takes the same arguments and returns the same mapping.
 
 All three MUST be implemented. A producer whose model has no asynchronous path implements `compute_async` by delegating to `compute`.
@@ -77,7 +77,7 @@ Beyond that, the variant validates no IO. It takes output values from the return
 
 The computation MUST produce every output declared in the manifest. A returned mapping that omits a declared output is an error. Consumers ignore additional keys that correspond to no declared output.
 
-Dynamic attributes reach the function as the caller supplied them: the variant applies no filtering and no defaults. An op instance invoked through the context applies its own mapping and defaults.
+Dynamic attributes reach the function as the caller supplied them, completed with the defaults declared in the manifest ([`../core.md`](../core.md#default-values)). The variant applies no filtering. An op instance invoked through the context applies its own mapping and defaults.
 
 ## Module loading and isolation
 

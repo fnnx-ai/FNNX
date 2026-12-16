@@ -7,6 +7,7 @@ class ModelIO(BaseModel):
     content_type: str
     dtype: str
     tags: list[str] | None = None
+    annotations: dict[str, str] | None = None
 
 
 class JSON(ModelIO):
@@ -27,6 +28,8 @@ class Var(BaseModel):
     name: str
     description: str
     tags: list[str] | None = None
+    annotations: dict[str, str] | None = None
+    default: str | None = None
 
 
 class Manifest(BaseModel):
@@ -39,6 +42,7 @@ class Manifest(BaseModel):
     producer_name: str
     producer_version: str
     producer_tags: list[str]
+    annotations: dict[str, str] | None = None
 
     inputs: list[NDJSON | JSON]
     outputs: list[NDJSON | JSON]

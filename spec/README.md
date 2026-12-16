@@ -1,6 +1,6 @@
 # FNNX Specification
 
-Version 0.1.0.
+Version 0.2.0.
 
 FNNX is a packaging format for machine learning models. An FNNX artifact carries a model, an explicit statement of how to execute it, and the compatibility expectations that apply to it. FNNX does not serialize every possible model representation. It assigns explicit compatibility expectations to the representations it standardizes.
 
@@ -10,7 +10,7 @@ One artifact is one model. An artifact contains a manifest, a variant, op instan
 
 ## Specification version
 
-This document set is version 0.1.0. The version matches the `SPEC_VERSION` constant used to generate the machine-readable schemas in [`schemas/`](schemas/). It governs the whole document set: the core artifact model, the variants, the operations, the environment kinds, and the generated schemas. A change to any of them advances the specification version.
+This document set is version 0.2.0. The version matches the `SPEC_VERSION` constant used to generate the machine-readable schemas in [`schemas/`](schemas/). It governs the whole document set: the core artifact model, the variants, the operations, the environment kinds, and the generated schemas. A change to any of them advances the specification version.
 
 The specification version is not a compatibility handle for artifacts. Artifacts carry no global specification-version field. Constructs are versioned by name instead. A consumer interprets an artifact through the construct names it carries: the variant name, the op names in its op instance declarations, and the environment kind keys in its environment specification. `ONNX_v1` is a distinct operation from any future `ONNX_v2`, and the two may coexist in one artifact. A consumer that does not recognize a name knows which construct it is missing. A specification-version field would add a second and coarser compatibility axis over these names.
 

@@ -204,8 +204,8 @@ class TestRuntimeDependencies(unittest.TestCase):
 
 
 class TestPyfuncArchive(unittest.TestCase):
-    # The digest of the archive the builder wrote before it shared code with OnnxBuilder.
-    ARCHIVE_SHA256 = "d5c5180ee87e081fa07665a7f005a159b20f8a20292820a3a032331ac62c2561"
+    # Update the digest only when the written format changes on purpose.
+    ARCHIVE_SHA256 = "f3cf19ee677805efd9434a7dcf7ed54a9254ff95ac5b6793a4227cd04c6fe108"
 
     def _build(self, root: Path) -> bytes:
         source = root / "pyfunc_source.py"

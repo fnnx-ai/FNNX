@@ -12,7 +12,7 @@ from pydantic_models.ops.onnx import ONNX_v1
 from pydantic_models.variants.pipeline import PipelineVariant
 from pydantic_models.variants.pyfunc import PyFuncVariant
 
-SPEC_VERSION = "0.1.0"
+SPEC_VERSION = "0.2.0"
 
 manifest_json_schema = Manifest.model_json_schema()
 ops_json_schema = OpInstances.model_json_schema()

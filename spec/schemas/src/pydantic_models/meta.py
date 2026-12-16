@@ -9,4 +9,5 @@ class MetaEntry(BaseModel):
     producer: str
     producer_version: str
     producer_tags: list[str]
+    annotations: dict[str, str] | None = None
     payload: dict
