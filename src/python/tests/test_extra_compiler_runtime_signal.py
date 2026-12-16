@@ -1,3 +1,5 @@
+import shutil
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -7,7 +9,7 @@ pytest.importorskip("onnx")
 
 from onnx import ModelProto, TensorProto, helper, numpy_helper
 
-from fnnx.extras.compilers.c import compile_onnx
+from fnnx.extras.compilers.c import compile_onnx, harness
 from fnnx.extras.compilers.c.errors import CompileError, HarnessError
 
 
@@ -280,3 +282,69 @@ def test_dft_scratch_covers_odd_lengths_below_the_power_of_two_bound(
         np.testing.assert_allclose(
             result, np.stack((expected.real, expected.imag), axis=1), atol=1e-6
         )
+
+
+@pytest.mark.parametrize("components", [1, 2])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_large_dft_impulses_have_exact_quarter_turns(
+    tmp_path: Path, components: int, inverse: bool
+) -> None:
+    model = _dft_model((8, components), (8, 2), onesided=False, inverse=inverse)
+    x = np.zeros((8, components), np.float32)
+    x[1, 0] = 2**64
+    result = (
+        compile_onnx(model, tmp_path).load().run(x=x, axis=np.array(0, np.int64))["y"]
+    )
+    expected = (np.fft.ifft if inverse else np.fft.fft)(x[:, 0])
+    np.testing.assert_array_equal(
+        result[::2], np.stack((expected.real, expected.imag), axis=1)[::2]
+    )
+
+
+def test_stft_large_impulses_have_exact_time_shift_phase(tmp_path: Path) -> None:
+    native = compile_onnx(_stft_model(), tmp_path).load()
+    x = np.zeros((2, 16, 1), np.float32)
+    x[:, 1::5] = 2**64
+    result = native.run(x=x, step=np.array(5, np.int64), length=np.array(4, np.int64))[
+        "y"
+    ]
+    expected = np.fft.rfft(x[:, :4, 0], axis=-1)
+    frame = np.stack((expected.real, expected.imag), axis=-1)
+    np.testing.assert_array_equal(result, np.repeat(frame[:, None], 3, axis=1))
+
+
+def test_signal_phase_recurrence_near_size_limit(tmp_path: Path) -> None:
+    compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not compiler:
+        pytest.skip("requires a C compiler")
+    compile_onnx(_dft_model((8, 1), (8, 2), onesided=False), tmp_path)
+    source = tmp_path / "phase.c"
+    source.write_text(
+        """
+#define TRANSFORM_IMPLEMENTATION
+#include "transform.h"
+int main(void) {
+    size_t phase = 0;
+    for (size_t i = 1; i < 80; ++i) {
+        phase = transform_signal_advance(phase, SIZE_MAX - 2, SIZE_MAX);
+        if (phase != SIZE_MAX - 2 * i) return 1;
+    }
+    return transform_signal_advance(SIZE_MAX - 1, 1, SIZE_MAX) != 0;
+}
+""",
+        encoding="ascii",
+    )
+    binary = tmp_path / "phase"
+    subprocess.run(
+        [
+            compiler,
+            *harness.STRICT_FLAGS,
+            "-pedantic-errors",
+            str(source),
+            "-lm",
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)

@@ -52,6 +52,34 @@ _SIGNAL_COMPONENTS = (1, 2)
 # one however the C compiler parses it.
 _TURN = "6.283185307179586476925286766559"
 
+_ROOT_TEMPLATE = Template("""\
+static void $name(size_t phase, size_t length, double* c, double* s)
+{
+    const size_t folded = phase > length / 2 ? length - phase : phase;
+    /* The axis-aligned roots are exact even at large input amplitudes. */
+    if (!folded || (length % 2 == 0 && folded == length / 2)) {
+        *c = folded ? -1.0 : 1.0;
+        *s = 0.0;
+    } else if (length % 4 == 0 && folded == length / 4) {
+        *c = 0.0;
+        *s = 1.0;
+    } else {
+        const double angle = $turn * (double)folded / (double)length;
+        *c = cos(angle);
+        *s = sin(angle);
+    }
+    if (phase > length / 2) *s = -*s;
+}""")
+
+
+_ADVANCE_TEMPLATE = Template("""\
+static size_t $name(size_t phase, size_t step, size_t length)
+{
+    /* Neither term * bin nor phase + step need fit in size_t. */
+    return phase >= length - step ? phase - (length - step) : phase + step;
+}""")
+
+
 _REVERSE_TEMPLATE = Template("""\
 static size_t $name(size_t index, size_t blocks)
 {
@@ -76,7 +104,6 @@ static void $name(
     int inverse,
     $element* work)
 {
-    const double turn = inverse ? $turn : -$turn;
     const $element scale = inverse ? ($element)1 / ($element)length : ($element)1;
     size_t lead, trail, odd = length;
     while (odd % 2 == 0) odd /= 2;
@@ -102,9 +129,10 @@ static void $name(
                     const size_t base = $reverse(start, blocks) * odd;
                     for (j = 0; j < odd; ++j) {
                         const size_t phase = base + j;
-                        const double angle = turn * (double)phase / (double)span;
-                        const $element c = ($element)cos(angle);
-                        const $element s = ($element)sin(angle);
+                        double cosine, sine;
+                        $root(phase, span, &cosine, &sine);
+                        const $element c = ($element)cosine;
+                        const $element s = ($element)(inverse ? sine : -sine);
                         size_t k;
                         for (k = 0; k < group; ++k) {
                             $element* a = out + to + 2 * (start + k + j * blocks) * inner;
@@ -143,10 +171,11 @@ static void $name(
                     for (k = 1; k <= odd / 2; ++k) {
                         const $element* a = work + 2 * k;
                         const $element* b = work + 2 * (odd - k);
-                        phase = phase >= odd - j ? phase - (odd - j) : phase + j;
-                        const double angle = turn * (double)phase / (double)odd;
-                        const $element c = ($element)cos(angle);
-                        const $element s = ($element)sin(angle);
+                        phase = $advance(phase, j, odd);
+                        double cosine, sine;
+                        $root(phase, odd, &cosine, &sine);
+                        const $element c = ($element)cosine;
+                        const $element s = ($element)(inverse ? sine : -sine);
                         cr += (a[0] + b[0]) * c;
                         ci += (a[1] + b[1]) * c;
                         sr += (a[0] - b[0]) * s;
@@ -175,7 +204,6 @@ static void $name(
     int inverse,
     int mirrored)
 {
-    const double turn = $turn;
     const size_t terms = mirrored ? length : (samples < length ? samples : length);
     size_t lead, trail, bin, term;
     for (lead = 0; lead < outer; ++lead) {
@@ -185,15 +213,15 @@ static void $name(
             for (bin = 0; bin < bins; ++bin) {
                 double real = 0.0;
                 double imaginary = 0.0;
+                size_t phase = 0;
                 for (term = 0; term < terms; ++term) {
                     const int conjugated = mirrored && term > length / 2;
                     const size_t source = conjugated ? length - term : term;
                     if (source < samples) {
                         const size_t at = from + source * inner * components;
-                        const double angle =
-                            turn * (double)(term * bin % length) / (double)length;
-                        const double cosine = cos(angle);
-                        const double sine = inverse ? sin(angle) : -sin(angle);
+                        double cosine, sine;
+                        $root(phase, length, &cosine, &sine);
+                        if (!inverse) sine = -sine;
                         const double re = (double)in[at];
                         double im = components == 2 ? (double)in[at + 1] : 0.0;
                         if (conjugated) {
@@ -202,6 +230,7 @@ static void $name(
                         real += re * cosine - im * sine;
                         imaginary += re * sine + im * cosine;
                     }
+                    phase = $advance(phase, bin, length);
                 }
                 if (inverse) {
                     real /= (double)length;
@@ -229,29 +258,29 @@ static void $name(
     size_t length,
     size_t bins)
 {
-    const double turn = $turn;
     size_t index, frame, bin, term;
     for (index = 0; index < batch; ++index) {
         for (frame = 0; frame < frames; ++frame) {
             for (bin = 0; bin < bins; ++bin) {
                 double real = 0.0;
                 double imaginary = 0.0;
+                size_t phase = 0;
                 for (term = 0; term < length; ++term) {
                     const size_t sample = frame * step + term;
                     if (sample < signal) {
                         const size_t at = (index * signal + sample) * components;
                         const double weight =
                             window != NULL ? (double)window[term] : 1.0;
-                        const double angle =
-                            turn * (double)(term * bin % length) / (double)length;
-                        const double cosine = cos(angle);
-                        const double sine = -sin(angle);
+                        double cosine, sine;
+                        $root(phase, length, &cosine, &sine);
+                        sine = -sine;
                         const double re = weight * (double)in[at];
                         const double im =
                             components == 2 ? weight * (double)in[at + 1] : 0.0;
                         real += re * cosine - im * sine;
                         imaginary += re * sine + im * cosine;
                     }
+                    phase = $advance(phase, bin, length);
                 }
                 out[((index * frames + frame) * bins + bin) * 2] = ($element)real;
                 out[((index * frames + frame) * bins + bin) * 2 + 1] =
@@ -320,6 +349,15 @@ class _Transform:
         ]
 
 
+def _phase_functions(prefix: str) -> tuple[CFunction, CFunction]:
+    root = f"{prefix}_signal_root"
+    advance = f"{prefix}_signal_advance"
+    return (
+        CFunction(root, _ROOT_TEMPLATE.substitute(name=root, turn=_TURN)),
+        CFunction(advance, _ADVANCE_TEMPLATE.substitute(name=advance)),
+    )
+
+
 def _complex_workspace(length: int, variable: bool) -> int:
     # Odd factors are not monotone across a bounded dimension family.
     if variable:
@@ -346,13 +384,22 @@ def _dft(context: NodeContext) -> NodeEmission:
     name = kernel_name(context, "complex" if full_complex else "direct", element)
     template = _COMPLEX_TEMPLATE if full_complex else _DFT_TEMPLATE
     reverse = kernel_name(context, "reverse")
+    root, advance = _phase_functions(context.prefix)
     kernel = CFunction(
         name,
-        template.substitute(name=name, element=element, turn=_TURN, reverse=reverse),
+        template.substitute(
+            name=name,
+            element=element,
+            root=root.name,
+            advance=advance.name,
+            reverse=reverse,
+        ),
     )
-    functions: tuple[CFunction, ...] = (kernel,)
+    functions: tuple[CFunction, ...] = (root, advance, kernel)
     if full_complex:
         functions = (
+            root,
+            advance,
             CFunction(reverse, _REVERSE_TEMPLATE.substitute(name=reverse)),
             kernel,
         )
@@ -433,7 +480,10 @@ def _stft(context: NodeContext) -> NodeEmission:
         return NodeEmission(functions=(), statements=())
     element = c_type(result.elem_type)
     name = kernel_name(context, element)
-    definition = _STFT_TEMPLATE.substitute(name=name, element=element, turn=_TURN)
+    root, advance = _phase_functions(context.prefix)
+    definition = _STFT_TEMPLATE.substitute(
+        name=name, element=element, root=root.name, advance=advance.name
+    )
     runtime_length = context.optional_input(3) if length is None else None
     choices = {}
     for candidate in _lengths(length, runtime_length, bins, onesided):
@@ -463,7 +513,7 @@ def _stft(context: NodeContext) -> NodeEmission:
             f"Node `{context.label}`: no STFT length and step produce the declared shape {list(result.shape)}."
         )
     return NodeEmission(
-        functions=(CFunction(name, definition),),
+        functions=(root, advance, CFunction(name, definition)),
         statements=(_select_length(context, runtime_length, choices),),
     )
 
