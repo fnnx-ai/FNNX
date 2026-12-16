@@ -51,7 +51,7 @@ LAYER_NORM_OPSET = 17
 CENTER_CROP_PAD_OPSET = 18
 # Older than every registered `Add` kernel, and an opset at which ONNX defines no body for
 # the op — so dispatch runs out of options with kernels registered for the op all the same.
-LEGACY_ADD_OPSET = 6
+LEGACY_ADD_OPSET = 5
 
 requires_c_compiler = pytest.mark.skipif(
     not any(shutil.which(name) for name in harness.COMPILER_CANDIDATES),
@@ -212,7 +212,7 @@ def test_a_version_no_kernel_and_no_body_covers_keeps_the_dispatch_guidance(tmp_
     model = _model(
         helper.make_node("Add", ["a", "b"], ["y"], name="adder"),
         [_tensor("a", TensorProto.FLOAT, [2]), _tensor("b", TensorProto.FLOAT, [2])],
-        [helper.make_empty_tensor_value_info("y")],
+        [_tensor("y", TensorProto.FLOAT, [2])],
         opset=LEGACY_ADD_OPSET,
     )
     output_dir = tmp_path / "out"

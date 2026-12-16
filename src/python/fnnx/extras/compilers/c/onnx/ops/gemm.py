@@ -90,7 +90,7 @@ _INTEGER_STORE = Template("""\
 
 # Numpy-style broadcasting of C arrived at opset 7; 9 and 13 widened the types, and 11 made
 # C optional, which the kernel already handles.
-_GEMM_VERSIONS = (7, 9, 11, 13)
+_GEMM_VERSIONS = (6, 7, 9, 11, 13)
 
 
 def _gemm(context: NodeContext) -> NodeEmission:
@@ -110,8 +110,14 @@ def _gemm(context: NodeContext) -> NodeEmission:
             f"Node `{context.label}`: Gemm operands `{left.name}` and `{right.name}` do "
             f"not share an inner dimension ({inner} against {right_inner})."
         )
+    verify_shape(context, result, (rows, columns))
     left_strides = _oriented_strides(left.shape, transpose_left)
     right_strides = _oriented_strides(right.shape, transpose_right)
+    if context.since_version == 6 and not context.int_attribute("broadcast"):
+        if bias is None or bias.shape != (rows, columns):
+            raise CompileError(
+                f"Node `{context.label}`: Gemm bias shape differs with broadcasting disabled."
+            )
     bias_strides: tuple[int, ...]
     if bias is None or beta == 0.0:
         # The reference drops C whenever beta is zero, so `0 * inf` never reaches the sum.
@@ -217,12 +223,8 @@ $parameters)
     }
 }""")
 
-# MatMul's semantics have not changed since opset 1: 9 added the integer families and 13
-# bfloat16. Only 13 is claimed all the same, because it is the only revision anything can
-# vouch for — the reference evaluator is version-faithful there and the corpus's own MatMul
-# tests import it, while nothing checks 1 or 9. A model importing one of those gets the
-# unsupported-version error rather than a kernel no oracle has ever seen.
-_MATMUL_VERSIONS = (13,)
+# Later MatMul revisions widen the supported element types.
+_MATMUL_VERSIONS = (1, 9, 13)
 
 
 @dataclass(frozen=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from string import Template
 
@@ -20,6 +21,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
     NodeEmission,
+    TensorRef,
     copy_tensor,
     register_kernel,
 )
@@ -34,17 +36,17 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
 
 # Numpy-style multidirectional broadcasting arrived at opset 7; 13 and 14 only widened the
 # type constraints.
-_ARITHMETIC_VERSIONS = (7, 13, 14)
+_ARITHMETIC_VERSIONS = (6, 7, 13, 14)
 _ARITHMETIC_OPERATORS = {"Add": "+", "Sub": "-", "Mul": "*", "Div": "/"}
 
 # The variadic families took equal shapes until opset 8 introduced broadcasting; the later
 # revisions widened types. Sum and Mean were never defined for the integer families.
-_EXTREMUM_VERSIONS = (8, 12, 13)
-_ACCUMULATE_VERSIONS = (8, 13)
+_EXTREMUM_VERSIONS = (6, 8, 12, 13)
+_ACCUMULATE_VERSIONS = (6, 8, 13)
 
 # Pow-7 introduced broadcasting, 12 let the exponent carry its own type, and 13 and 15 only
 # widened the type constraints.
-_POW_VERSIONS = (7, 12, 13, 15)
+_POW_VERSIONS = (1, 7, 12, 13, 15)
 _MOD_VERSIONS = (10, 13)
 # Identity has never changed for tensors; every revision listed adds element or container
 # types, and the ones this compiler does not support are rejected before dispatch.
@@ -139,20 +141,52 @@ _UNSIGNED_COUNTERPARTS: dict[int, int] = {
 }
 
 
+def _right_operand(context: NodeContext) -> TensorRef:
+    right = context.require_input(1)
+    if context.since_version >= 7:
+        return right
+    left = context.require_input(0)
+    if left.shape != context.require_output(0).shape:
+        raise CompileError(
+            f"Node `{context.label}`: legacy broadcasting must preserve the left shape."
+        )
+    if not context.int_attribute("broadcast"):
+        if left.shape != right.shape:
+            raise CompileError(
+                f"Node `{context.label}`: unequal shapes with broadcasting disabled."
+            )
+        return right
+    # Legacy axis alignment can leave trailing dimensions to repeat over.
+    spare = len(left.shape) - len(right.shape)
+    axis = int(context.attribute("axis", spare))
+    if not 0 <= axis <= spare:
+        raise CompileError(f"Node `{context.label}`: invalid broadcast axis {axis}.")
+    return replace(right, shape=right.shape + (1,) * (spare - axis))
+
+
+def _variadic_operands(context: NodeContext) -> tuple[TensorRef, ...]:
+    operands = tuple(context.require_input(i) for i in range(len(context.inputs)))
+    if context.since_version < 8 and any(
+        x.shape != context.require_output(0).shape for x in operands
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: expected equal shapes before opset 8."
+        )
+    return operands
+
+
 def _arithmetic(context: NodeContext, *, operator: str) -> NodeEmission:
     return elementwise(
         context,
         expression=f"x0 {operator} x1",
-        operands=(context.require_input(0), context.require_input(1)),
+        operands=(context.require_input(0), _right_operand(context)),
         result=context.require_output(0),
     )
 
 
 def _extremum(context: NodeContext, *, largest: bool) -> NodeEmission:
     """Min or Max over any number of operands, folded left as the reference folds them."""
-    operands = tuple(
-        context.require_input(index) for index in range(len(context.inputs))
-    )
+    operands = _variadic_operands(context)
     result = context.require_output(0)
     expression = "x0"
     helpers: tuple[CFunction, ...] = ()
@@ -179,9 +213,7 @@ def _extremum(context: NodeContext, *, largest: bool) -> NodeEmission:
 
 def _accumulate(context: NodeContext, *, average: bool) -> NodeEmission:
     """Sum or Mean: the operands added in order, and for Mean divided by how many there are."""
-    operands = tuple(
-        context.require_input(index) for index in range(len(context.inputs))
-    )
+    operands = _variadic_operands(context)
     result = context.require_output(0)
     total = " + ".join(f"x{index}" for index in range(len(operands)))
     expression = (
@@ -236,7 +268,7 @@ def _mod(context: NodeContext) -> NodeEmission:
 def _pow(context: NodeContext) -> NodeEmission:
     """Pow, whose exponent carries an element type of its own from opset 12 on."""
     base = context.require_input(0)
-    exponent = context.require_input(1)
+    exponent = _right_operand(context)
     result = context.require_output(0)
     helpers: tuple[CFunction, ...] = ()
     if result.elem_type in FLOAT_TYPES and exponent.elem_type == result.elem_type:

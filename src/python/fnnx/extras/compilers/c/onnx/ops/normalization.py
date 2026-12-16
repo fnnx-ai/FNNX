@@ -55,10 +55,8 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
 
-# BatchNormalization-15 only reworded 14's documentation and spelled out that the statistics
-# of a float16 tensor accumulate in float. The revisions below 14 are a different op — they
-# carry the `spatial` and `is_test` attributes and up to five outputs — and none is claimed.
-_BATCH_VERSIONS = (14, 15)
+# Before revision 14 only spatial inference with supplied statistics is supported.
+_BATCH_VERSIONS = (6, 7, 9, 14, 15)
 _LAYER_VERSIONS = (17,)
 _RMS_VERSIONS = (23,)
 # GroupNormalization-18 took `scale` and `bias` per group rather than per channel and had no
@@ -614,6 +612,16 @@ def _mean_variance_normalization(context: NodeContext) -> NodeEmission:
 
 def _batch_normalization(context: NodeContext) -> NodeEmission:
     """Normalize per channel: by the statistics handed to it, or by the batch's own."""
+    if context.since_version < 14:
+        if (
+            (context.since_version == 6 and not context.int_attribute("is_test"))
+            or (context.since_version <= 7 and not context.int_attribute("spatial"))
+            or any(output is not None for output in context.outputs[1:])
+        ):
+            raise CompileError(
+                f"Node `{context.label}`: legacy BatchNormalization requires spatial inference mode."
+            )
+        return _batch_test(context)
     if context.int_attribute("training_mode"):
         return _batch_training(context)
     for index in (1, 2):

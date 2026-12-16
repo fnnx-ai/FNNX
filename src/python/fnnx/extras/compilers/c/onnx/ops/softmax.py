@@ -1,11 +1,6 @@
 """Softmax, LogSoftmax and Hardmax: the normalizations that run along one axis.
 
-Each writes a group in place of itself — the result carries the operand's shape — so one
-grouping addresses both buffers. ONNX revised all three at opset 13: up to then they
-flattened every axis from `axis` on into a single one, and nothing can vouch for those
-revisions (the reference evaluator applies the current semantics to them, and the backend
-corpus has no test at an older opset), so only the current revision is served and an older
-import gets the standard unsupported-version error.
+Before opset 13 each row covers all dimensions from the named axis onward.
 """
 
 from __future__ import annotations
@@ -33,7 +28,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
 from fnnx.extras.compilers.c.onnx.ops.broadcast import combiner, expand, math_suffix
 from fnnx.extras.compilers.c.onnx.ops.reduce import extremum_test
 
-_VERSIONS = (13,)
+_VERSIONS = (1, 11, 13)
 
 # The group's largest element is subtracted from every exponent, so nothing overflows and
 # the result is unchanged; the reference evaluator normalizes the same way, and LogSoftmax
@@ -102,6 +97,8 @@ def _softmax(context: NodeContext, *, logarithmic: bool) -> NodeEmission:
     offset = offset_helper(context.prefix)
     name = kernel_name(context, numpy_dtype_name(elem_type))
     result = f"log$f({_NORMALIZED})" if logarithmic else _NORMALIZED
+    if logarithmic and context.since_version < 13:
+        result = "(in[position] - largest) - log$f(total)"
     definition = _SOFTMAX_TEMPLATE.substitute(
         name=name,
         element=c_type(elem_type),
@@ -139,7 +136,12 @@ def _emit(
     result = context.require_output(0)
     verify_same_shape(context, source, result)
     axis = normalize_axis(context, context.int_attribute("axis"), len(source.shape))
-    grouping = group_axes(source.shape, (axis,))
+    axes = (
+        (axis,)
+        if context.since_version >= 13
+        else tuple(range(axis, len(source.shape)))
+    )
+    grouping = group_axes(source.shape, axes)
     return NodeEmission(
         functions=(*helpers, kernel),
         statements=(

@@ -4616,33 +4616,9 @@ def test_an_einsum_below_its_supported_revision_names_the_nearest_version(tmp_pa
 # --------------------------------------------------------------------------------------
 
 
-def test_softmax_below_its_supported_revision_names_the_nearest_version(tmp_path):
-    """Up to opset 12 Softmax flattened the axes from `axis` on, which nothing can vouch for.
-
-    The reference evaluator applies the current semantics to those revisions and the backend
-    corpus has no test at one, so no kernel claims them — and dispatch says so rather than
-    serving the current formula under the old op's name.
-    """
-    model = _model(
-        [helper.make_node("Softmax", ["x"], ["y"], name="soft", axis=1)],
-        [_tensor("x", TensorProto.FLOAT, (2, 3))],
-        [helper.make_empty_tensor_value_info("y")],
-        opset=12,
-    )
-
-    with pytest.raises(CompileError) as error:
-        compile_onnx(model, tmp_path)
-
-    message = str(error.value)
-    assert "`soft`" in message
-    assert "opset version 12" in message
-    assert "Nearest supported version: 13" in message
-
-
 @pytest.mark.parametrize(
     ("op_type", "shapes", "opset", "nearest"),
     [
-        ("MatMul", ((2, 3), (3, 4)), 12, 13),
         ("Det", ((2, 2),), 21, 22),
         ("Conv", ((1, 1, 5, 5), (1, 1, 3, 3)), 21, 22),
         ("ConvTranspose", ((1, 1, 5, 5), (1, 1, 3, 3)), 21, 22),

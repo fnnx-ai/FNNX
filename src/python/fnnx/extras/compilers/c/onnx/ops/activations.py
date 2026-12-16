@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from functools import partial
 from string import Template
 
@@ -30,8 +31,8 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
 _RELU_VERSIONS = (6, 13, 14)
 _SIGMOID_VERSIONS = (6, 13)
 _LEAKY_RELU_VERSIONS = (6, 16)
-# PRelu-7 replaced the legacy broadcast attributes with numpy-style broadcasting of `slope`.
-_PRELU_VERSIONS = (7, 9, 16)
+# PRelu-6 uses one slope per channel, later revisions use trailing dimensions.
+_PRELU_VERSIONS = (6, 7, 9, 16)
 _ELU_VERSIONS = (6, 22)
 _SELU_VERSIONS = (6, 22)
 _CELU_VERSIONS = (12,)
@@ -123,10 +124,17 @@ def _attribute_activation(
 
 def _prelu(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
+    source, slope = context.require_input(0), context.require_input(1)
+    if context.since_version == 6 and slope.elem_count != 1:
+        if len(source.shape) < 2 or slope.shape != (source.shape[1],):
+            raise CompileError(
+                f"Node `{context.label}`: expected a scalar or one slope per channel."
+            )
+        slope = replace(slope, shape=slope.shape + (1,) * (len(source.shape) - 2))
     return elementwise(
         context,
         expression=expand("(x0 > $zero) ? x0 : x0 * x1", result.elem_type),
-        operands=(context.require_input(0), context.require_input(1)),
+        operands=(source, slope),
         result=result,
     )
 
