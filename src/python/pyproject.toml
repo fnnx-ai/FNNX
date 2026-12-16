@@ -18,7 +18,10 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-core = ["numpy>=1.0.0,<3.0.0", "onnxruntime>=1.0.0,<2.0.0"]
+# Everything outside `fnnx.extras` works with these.
+standard = ["numpy>=1.0.0,<3.0.0", "onnxruntime>=1.0.0,<2.0.0"]
+# The former name of `standard`. Published artifacts pin `fnnx[core]`, so it has to stay.
+core = ["fnnx[standard]"]
 extras = ["pydantic>=2.0.0,<3.0.0", "pyyaml>=5.1"]
 mlflow = ["mlflow>=3.4"]
 # Ahead-of-time compiler to C (fnnx.extras.compilers.c); the core runtime never

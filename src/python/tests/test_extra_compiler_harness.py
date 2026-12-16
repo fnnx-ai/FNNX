@@ -488,7 +488,7 @@ def test_a_missing_numpy_raises_an_actionable_error(monkeypatch):
     monkeypatch.delitem(sys.modules, module)
 
     with mock.patch("importlib.util.find_spec", return_value=None):
-        with pytest.raises(ModuleNotFoundError, match=r"numpy.*fnnx\[core\]"):
+        with pytest.raises(ModuleNotFoundError, match=r"numpy.*fnnx\[standard\]"):
             importlib.import_module(module)
 
 

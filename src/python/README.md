@@ -14,7 +14,7 @@ The package provides extras for features with additional dependencies.
 
 | Extra | Support |
 | --- | --- |
-| `core` | NumPy arrays and `ONNX_v1` execution with [ONNX Runtime](https://onnxruntime.ai/docs/). |
+| `standard` | Everything outside `fnnx.extras`, including NumPy arrays and `ONNX_v1` execution with [ONNX Runtime](https://onnxruntime.ai/docs/). Formerly named `core`, which still works. |
 | `extras` | `Reader`, `PyfuncBuilder`, and local MLflow model conversion. |
 | `mlflow` | Remote MLflow URI resolution and conversion verification. |
 | `compiler` | Compilation of pipeline artifacts to C99. |
@@ -22,7 +22,7 @@ The package provides extras for features with additional dependencies.
 Combine extras when one application needs several features.
 
 ```console
-uv add "fnnx[core,extras]"
+uv add "fnnx[standard,extras]"
 uv add "fnnx[extras,mlflow]"
 uv add "fnnx[compiler]"
 ```

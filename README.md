@@ -26,7 +26,7 @@ At the moment the format has two variants.
 The `fnnx` package runs, inspects, and creates artifacts.
 
 ```console
-uv add "fnnx[core]"
+uv add "fnnx[standard]"
 ```
 
 ```python

@@ -1044,6 +1044,12 @@ extras = [
 mlflow = [
     { name = "mlflow" },
 ]
+standard = [
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "onnxruntime", version = "1.24.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "onnxruntime", version = "1.27.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+]
 test = [
     { name = "catboost" },
     { name = "jsonschema" },
@@ -1081,6 +1087,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "catboost", marker = "extra == 'test'", specifier = ">=1.2.0" },
+    { name = "fnnx", extras = ["standard"], marker = "extra == 'core'" },
     { name = "fnnx", extras = ["test-essential"], marker = "extra == 'test'" },
     { name = "jsonschema", marker = "extra == 'test-essential'", specifier = ">=4.0.0,<5.0.0" },
     { name = "langchain", marker = "extra == 'test'", specifier = ">=0.3.0" },
@@ -1089,9 +1096,9 @@ requires-dist = [
     { name = "lightgbm", marker = "extra == 'test'", specifier = ">=3.3.0" },
     { name = "mlflow", marker = "extra == 'mlflow'", specifier = ">=3.4" },
     { name = "mlflow", marker = "extra == 'test'", specifier = ">=3.4" },
-    { name = "numpy", marker = "extra == 'core'", specifier = ">=1.0.0,<3.0.0" },
+    { name = "numpy", marker = "extra == 'standard'", specifier = ">=1.0.0,<3.0.0" },
     { name = "onnx", marker = "extra == 'compiler'", specifier = ">=1.16,<2.0" },
-    { name = "onnxruntime", marker = "extra == 'core'", specifier = ">=1.0.0,<2.0.0" },
+    { name = "onnxruntime", marker = "extra == 'standard'", specifier = ">=1.0.0,<2.0.0" },
     { name = "pandas", marker = "extra == 'test'", specifier = ">=1.0.0" },
     { name = "prophet", marker = "extra == 'test'", specifier = ">=1.1.0" },
     { name = "pydantic", marker = "extra == 'extras'", specifier = ">=2.0.0,<3.0.0" },
@@ -1104,7 +1111,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'test'", specifier = ">=2.0.0" },
     { name = "xgboost", marker = "extra == 'test'", specifier = ">=1.7.0" },
 ]
-provides-extras = ["core", "extras", "mlflow", "compiler", "test-essential", "test"]
+provides-extras = ["standard", "core", "extras", "mlflow", "compiler", "test-essential", "test"]
 
 [package.metadata.requires-dev]
 dev = [
