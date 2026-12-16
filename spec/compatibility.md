@@ -8,7 +8,7 @@ A stable FNNX artifact MUST NOT become ambiguous. A future runtime can lose the 
 
 ## Specification maturity
 
-Every named construct carries an explicit maturity state: each variant, each operation and each environment kind. The state determines what the specification guarantees about the construct. The [Base Format](base_format.md) has no maturity state, because an artifact does not refer to it by name. It changes only through compatible additions.
+Every named construct carries an explicit maturity state: each variant, each operation and each environment kind. The state determines what the specification guarantees about the construct. Core has no maturity state, because an artifact does not refer to it by name. Core changes only through compatible additions.
 
 An **Experimental** construct MAY change incompatibly, and MAY be removed. The guarantees that apply to stable constructs do not cover artifacts that depend on experimental semantics. The state lets a new variant, operation or representation change before FNNX commits to permanent semantics.
 

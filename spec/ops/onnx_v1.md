@@ -45,7 +45,7 @@ The number of entries in `inputs` MUST equal the number of graph inputs the mode
 
 ## Declared dtypes and shapes
 
-Each entry in `inputs` and `outputs` declares a `dtype` and a `shape`, using the FNNX data model defined in [`../base_format.md`](../base_format.md). Both MUST be consistent with the ONNX graph. The declared element type MUST correspond to the tensor element type of that graph input or output. The length of the declared shape MUST equal the tensor's rank. Each integer dimension MUST equal the corresponding fixed dimension in the graph. A dimension that is symbolic in the ONNX graph is written as a string in the declared shape.
+Each entry in `inputs` and `outputs` declares a `dtype` and a `shape`, using the FNNX data model defined in [`../core.md`](../core.md). Both MUST be consistent with the ONNX graph. The declared element type MUST correspond to the tensor element type of that graph input or output. The length of the declared shape MUST equal the tensor's rank. Each integer dimension MUST equal the corresponding fixed dimension in the graph. A dimension that is symbolic in the ONNX graph is written as a string in the declared shape.
 
 ## Dynamic attributes
 
@@ -53,7 +53,7 @@ Each entry in `inputs` and `outputs` declares a `dtype` and a `shape`, using the
 
 ## External data
 
-ONNX allows a model to store its tensor data outside the `ModelProto`, in separate files referenced by relative location. When an op instance sets `has_external_data` to `true`, those files sit alongside `model.onnx` under `ops_artifacts/<op_instance_id>/`. A consumer MUST resolve external data locations relative to that directory. Producers MUST NOT reference external data outside the op instance's own directory. Producers MUST NOT use absolute paths or parent-directory segments in the references. [`../base_format.md`](../base_format.md) forbids both in artifact member paths.
+ONNX allows a model to store its tensor data outside the `ModelProto`, in separate files referenced by relative location. When an op instance sets `has_external_data` to `true`, those files sit alongside `model.onnx` under `ops_artifacts/<op_instance_id>/`. A consumer MUST resolve external data locations relative to that directory. Producers MUST NOT reference external data outside the op instance's own directory. Producers MUST NOT use absolute paths or parent-directory segments in the references. [`../core.md`](../core.md) forbids both in artifact member paths.
 
 ## Declaration example
 

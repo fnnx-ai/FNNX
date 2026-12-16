@@ -265,7 +265,7 @@ describe("shared Model core", () => {
         });
     });
 
-    it("reads Base Format declarations of an artifact it cannot execute", () => {
+    it("reads Core-level declarations of an artifact it cannot execute", () => {
         const source = new MemorySource(
             modelDocuments({ "manifest.json": { ...MANIFEST, variant: "pyfunc" } })
         );
