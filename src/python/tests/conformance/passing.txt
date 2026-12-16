@@ -482,6 +482,11 @@ test_clip_outbounds
 test_clip_outbounds_expanded
 test_clip_splitbounds
 test_clip_splitbounds_expanded
+test_col2im
+test_col2im_5d
+test_col2im_dilations
+test_col2im_pads
+test_col2im_strides
 test_concat_1d_axis_0
 test_concat_1d_axis_negative_1
 test_concat_2d_axis_0

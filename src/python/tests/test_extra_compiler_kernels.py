@@ -3778,17 +3778,12 @@ def test_an_affine_grid_the_compiler_cannot_serve_is_rejected(
 def test_an_extent_read_at_run_time_is_rejected_as_a_dynamic_shape(
     tmp_path, op_type, runtime, operand
 ):
-    """The operands that decide these results' shapes have to be fixed by the graph.
-
-    Which is what the corpus's own tests of both ops do not do — every one of them feeds the
-    extents — so the frontend names the operand rather than letting a kernel reach for values
-    that are not there.
-    """
+    """A runtime extent still requires a fixed output contract."""
     model = (
         _affine_grid_model((2, 3, 4, 5), runtime=True)
         if op_type == "AffineGrid"
         else _col2im_model(
-            (1, 5, 5), (5, 5), (1, 5), runtime=runtime, output=(1, 1, 5, 5)
+            (1, 5, 5), (5, 5), (1, 5), runtime=runtime
         )
     )
 

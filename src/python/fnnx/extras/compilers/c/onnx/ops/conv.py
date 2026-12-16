@@ -42,6 +42,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
 )
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     call_kernel,
+    checked_call,
     kernel_name,
     verify_shape,
 )
@@ -397,6 +398,36 @@ static void $name(
 # for. A model importing an older one gets the unsupported-version error. ConvTranspose (1,
 # 11, 22) and DeformConv (19, 22) are claimed at their newest revision for the same reason.
 _VERSIONS = (22,)
+
+_CHECKED_COL2IM = Template("""\
+static int $name(
+    $element* out, const $element* in,
+    const int64_t* image, const int64_t* block,
+    size_t planes, size_t columns, size_t pixels, size_t taps,
+    const size_t* shape, const size_t* padded, const size_t* strides,
+    const size_t* dilations, const ptrdiff_t* pads)
+{
+    size_t sizes[$rank], positions[$rank];
+    size_t remaining_taps = taps, remaining_columns = columns;
+    int i;
+    for (i = 0; i < $rank; ++i) {
+        if (image[i] < 0 || (uint64_t)image[i] != shape[i] ||
+                block[i] <= 0 || (uint64_t)block[i] > remaining_taps) return 1;
+        sizes[i] = (size_t)block[i];
+        if (remaining_taps % sizes[i] != 0 ||
+                sizes[i] - 1 > (padded[i] - 1) / dilations[i]) return 1;
+        remaining_taps /= sizes[i];
+        const size_t span = (sizes[i] - 1) * dilations[i] + 1;
+        positions[i] = (padded[i] - span) / strides[i] + 1;
+        if (remaining_columns % positions[i] != 0) return 1;
+        remaining_columns /= positions[i];
+    }
+    if (remaining_columns != 1 || remaining_taps != 1) return 1;
+    $kernel(out, in, planes, columns, pixels, taps, $rank, shape,
+        sizes, positions, strides, dilations, pads);
+    return 0;
+}""")
+
 
 # Col2Im has had one revision only, the one it arrived at.
 _COL2IM_VERSIONS = (18,)
@@ -879,14 +910,6 @@ def _col2im(context: NodeContext) -> NodeEmission:
     """
     source = context.require_input(0)
     result = context.require_output(0)
-    image_shape = _shape_operand(context, 1, "image_shape")
-    block_shape = _shape_operand(context, 2, "block_shape")
-    rank = len(image_shape)
-    if len(block_shape) != rank:
-        raise CompileError(
-            f"Node `{context.label}`: `Col2Im` was given {len(block_shape)} block extent(s) "
-            f"for a {rank}-dimensional image; ONNX defines one per spatial axis."
-        )
     if len(source.shape) != 3:
         raise CompileError(
             f"Node `{context.label}`: `Col2Im` takes a batch of column stacks — a tensor of "
@@ -900,6 +923,16 @@ def _col2im(context: NodeContext) -> NodeEmission:
             "compiler; summing truth values has no defined result."
         )
 
+    if context.constant_input(1) is None or context.constant_input(2) is None:
+        return _runtime_col2im(context, source, result)
+    image_shape = _shape_operand(context, 1, "image_shape")
+    block_shape = _shape_operand(context, 2, "block_shape")
+    rank = len(image_shape)
+    if len(block_shape) != rank:
+        raise CompileError(
+            f"Node `{context.label}`: `Col2Im` was given {len(block_shape)} block extent(s) "
+            f"for a {rank}-dimensional image; ONNX defines one per spatial axis."
+        )
     window_size = math.prod(block_shape)
     if window_size < 1 or source.shape[1] % window_size != 0:
         raise CompileError(
@@ -952,6 +985,75 @@ def _col2im(context: NodeContext) -> NodeEmission:
         ],
     )
     return NodeEmission(functions=(CFunction(name, definition),), statements=(call,))
+
+
+def _runtime_col2im(
+    context: NodeContext, source: TensorRef, result: TensorRef
+) -> NodeEmission:
+    image, block = context.require_input(1), context.require_input(2)
+    spatial = result.shape[2:]
+    rank = len(spatial)
+    if (
+        not rank
+        or image.shape != (rank,)
+        or block.shape != (rank,)
+        or image.elem_type != TensorProto.INT64
+        or block.elem_type != TensorProto.INT64
+        or source.shape[0] != result.shape[0]
+    ):
+        raise CompileError(f"Node `{context.label}`: incompatible Col2Im geometry.")
+    channels = result.shape[1]
+    if (
+        not channels
+        or not source.shape[1]
+        or source.shape[1] % channels
+        or not source.shape[2]
+    ):
+        raise CompileError(f"Node `{context.label}`: invalid Col2Im column stack.")
+    taps = source.shape[1] // channels
+    dilations = spatial_attribute(context, "dilations", rank, 1)
+    strides = spatial_attribute(context, "strides", rank, 1)
+    begins, ends = declared_pads(context, rank, "NOTSET") or ((0,) * rank, (0,) * rank)
+    padded = [n + lo + hi for n, lo, hi in zip(spatial, begins, ends, strict=True)]
+    if min(*begins, *ends) < 0 or min(padded) < 1:
+        raise CompileError(f"Node `{context.label}`: invalid Col2Im padded shape.")
+    element = c_type(result.elem_type)
+    kernel = f"{context.prefix}_col2im_{element}"
+    name = f"{kernel}_checked_{rank}"
+    functions = (
+        CFunction(
+            kernel,
+            _COL2IM_TEMPLATE.substitute(
+                name=kernel, element=element, zero=scalar_literal(0, result.elem_type)
+            ),
+        ),
+        CFunction(
+            name,
+            _CHECKED_COL2IM.substitute(
+                name=name, element=element, kernel=kernel, rank=rank
+            ),
+        ),
+    )
+    call = checked_call(
+        context,
+        name,
+        [
+            result.expr,
+            source.expr,
+            image.expr,
+            block.expr,
+            f"{source.shape[0] * channels}u",
+            f"{source.shape[2]}u",
+            f"{math.prod(spatial)}u",
+            f"{taps}u",
+            extents(spatial),
+            extents(padded),
+            extents(strides),
+            extents(dilations),
+            offsets(begins),
+        ],
+    )
+    return NodeEmission(functions=functions, statements=(call,))
 
 
 def _shape_operand(context: NodeContext, index: int, role: str) -> tuple[int, ...]:

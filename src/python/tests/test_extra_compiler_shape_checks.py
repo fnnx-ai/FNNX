@@ -213,3 +213,37 @@ def test_grid_checks_spatial_extents_and_allows_any_channels(tmp_path: Path) -> 
         np.testing.assert_allclose(result["y"][0, 0, :, 0], np.linspace(-1, 1, 5))
     with pytest.raises(HarnessError, match="status 1"):
         native.run(theta=theta, size=np.array([1, 1, 5, 3], np.int64))
+
+
+def test_col2im_runtime_block_geometry(tmp_path: Path) -> None:
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Col2Im", ["x", "image", "block"], ["y"])],
+            "images",
+            [
+                _tensor("x", (1, 4, 20)),
+                _tensor("image", (2,), TensorProto.INT64),
+                _tensor("block", (2,), TensorProto.INT64),
+            ],
+            [_tensor("y", (1, 2, 5, 5))],
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    native = compile_onnx(model, tmp_path).load()
+    x = np.arange(80, dtype=np.float32).reshape(1, 4, 20)
+    image = np.array([5, 5], np.int64)
+    for height, width in [(1, 2), (2, 1)]:
+        expected = np.zeros((1, 2, 5, 5), np.float32)
+        columns = x.reshape(1, 2, height, width, 6 - height, 6 - width)
+        for i in range(height):
+            for j in range(width):
+                expected[:, :, i : i + 6 - height, j : j + 6 - width] += columns[
+                    :, :, i, j
+                ]
+        got = native.run(x=x, image=image, block=np.array([height, width], np.int64))
+        np.testing.assert_array_equal(got["y"], expected)
+    for invalid in [(0, 2), (-1, 2), (2, 2), (2**62, 1)]:
+        with pytest.raises(HarnessError, match="status 1"):
+            native.run(x=x, image=image, block=np.array(invalid, np.int64))
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(x=x, image=image + 1, block=np.array([1, 2], np.int64))

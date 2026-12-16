@@ -138,6 +138,25 @@ SHAPE_DEFINING_INPUTS: Mapping[str, tuple[int, ...]] = {
 }
 
 
+_CHECKED_LAYOUTS = frozenset(
+    {
+        *REDUCTIONS,
+        "Slice",
+        "Pad",
+        "Reshape",
+        "Squeeze",
+        "Unsqueeze",
+        "Split",
+        "Expand",
+        "Tile",
+        "TopK",
+        "OneHot",
+        "AffineGrid",
+        "Col2Im",
+    }
+)
+
+
 def runtime_shape_operand(
     node: NodeProto,
     constants: Container[str],
@@ -150,29 +169,13 @@ def runtime_shape_operand(
     """
     if normalize_domain(node.domain) != STANDARD_DOMAIN:
         return None
-    # These kernels validate every output extent before accessing the tensor.
-    if (
-        (node.op_type in REDUCTIONS or node.op_type in {"Slice", "Pad"})
-        and node.output
-        and static_shape(types.get(node.output[0])) is not None
-    ):
-        return None
     indices = _shape_defining_inputs(node)
     if indices is None:
         return None
-    # These generators check the runtime operand against the complete fixed
-    # output layout before accessing the corresponding buffers.
-    if node.op_type in {
-        "Reshape",
-        "Squeeze",
-        "Unsqueeze",
-        "Split",
-        "Expand",
-        "Tile",
-        "TopK",
-        "OneHot",
-        "AffineGrid",
-    } and all(static_shape(types.get(name)) is not None for name in node.output):
+    # These kernels check every runtime layout against fixed output extents.
+    if node.op_type in _CHECKED_LAYOUTS and all(
+        static_shape(types.get(name)) is not None for name in node.output
+    ):
         return None
     for index in indices:
         name = node.input[index] if index < len(node.input) else ""
