@@ -296,6 +296,31 @@ def plan_memory(program: Program) -> Program:
     if not aliases:
         return program
 
+    return _remap_buffers(
+        replace(
+            program,
+            scratch=tuple(
+                arenas.get(b.symbol, b)
+                for b in program.scratch
+                if b.symbol not in aliases
+            ),
+            buffer_uses=(),
+            inplace_pairs=(),
+        ),
+        aliases,
+    )
+
+
+def bind_workspace(program: Program) -> Program:
+    """Qualify the final planned buffers, including offsets and kernel arguments."""
+    if not program.scratch:
+        return program
+    return _remap_buffers(
+        program, {b.symbol: f"workspace->{b.symbol}" for b in program.scratch}
+    )
+
+
+def _remap_buffers(program: Program, aliases: dict[str, str]) -> Program:
     def remap(body: tuple[str, ...]) -> tuple[str, ...]:
         return tuple(
             _TOKEN.sub(lambda m: aliases.get(m[0], m[0]), statement)
@@ -304,13 +329,8 @@ def plan_memory(program: Program) -> Program:
 
     return replace(
         program,
-        scratch=tuple(
-            arenas.get(b.symbol, b) for b in program.scratch if b.symbol not in aliases
-        ),
         body=remap(program.body),
         nodes=tuple(replace(node, body=remap(node.body)) for node in program.nodes),
-        buffer_uses=(),
-        inplace_pairs=(),
     )
 
 

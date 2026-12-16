@@ -29,7 +29,7 @@ from fnnx.extras.compilers.c.onnx.codegen import (
     Program,
     StaticBuffer,
     build_program,
-    reserve_dim_parameters,
+    reserve_entry_parameters,
 )
 from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES, STORAGE_TYPES, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.emit import UniqueNames, sanitize_identifier
@@ -565,7 +565,7 @@ class _PipelineBuilder:
         )
         self.prefix = sanitize_identifier(source, fallback=DEFAULT_PREFIX)
         self.scope = ArtifactScope(self.prefix, self.names)
-        reserve_dim_parameters(self.names, self.runtime_dims)
+        reserve_entry_parameters(self.scope, self.runtime_dims)
 
     def build(self) -> Program:
         # Handed out before any node is compiled, so that the pipeline entrypoint's
@@ -776,7 +776,9 @@ class _PipelineBuilder:
             owners.append("")
         for node in ordered:
             arguments = ", ".join(
-                dims + [edges[name].expr for name in (*node.inputs, *node.outputs)]
+                dims
+                + [edges[name].expr for name in (*node.inputs, *node.outputs)]
+                + ["workspace"]
             )
             body.append(f"status = {symbols[node.instance.id]}({arguments});")
             body.append(
@@ -904,7 +906,7 @@ def _merged_buffers(
     """Every static buffer the nodes reserved, each once, sized for the largest claim.
 
     Only kernel scratch is ever claimed twice — its symbol is shared between the nodes that
-    call the kernel — and sharing it stays safe under the artifact's one-call-at-a-time
+    call the kernel — and sharing it stays safe under the workspace's one-call-at-a-time
     contract, exactly as it is between the nodes of a single graph.
     """
     merged: dict[str, StaticBuffer] = {}

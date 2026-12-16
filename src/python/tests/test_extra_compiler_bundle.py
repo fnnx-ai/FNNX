@@ -555,7 +555,7 @@ def test_kernel_scratch_two_nodes_share_is_sized_for_the_larger(tmp_path):
     result = compile_bundle(bundle, tmp_path / "out")
 
     scratch = re.findall(
-        r"static float \w+_work\[(\d+)\];", result.header_path.read_text()
+        r"    float \w+_work\[(\d+)\];", result.header_path.read_text()
     )
     assert scratch == ["25"]
     _assert_matches(result.load().run(feeds), _runtime_outputs(bundle, feeds))

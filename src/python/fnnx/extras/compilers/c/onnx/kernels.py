@@ -145,7 +145,7 @@ class ScratchBuffer:
     — and the artifact allocates nothing, so the space is reserved at compile time and counted
     in the reported footprint like every other buffer. `symbol` is what it is deduplicated by:
     the nodes that share a kernel share its buffer, sized for the largest of them, which is
-    safe under the artifact's one-call-at-a-time contract.
+    safe because each simultaneous call receives a separate workspace.
     """
 
     symbol: str

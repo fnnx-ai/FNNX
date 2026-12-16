@@ -29,10 +29,12 @@ from fnnx.extras.compilers.c.onnx.emit import (
     string_literal,
 )
 from fnnx.extras.compilers.c.onnx.loader import display_domain
+from fnnx.extras.compilers.c.onnx.memory import bind_workspace
 
 
 def render_header(program: Program) -> str:
     """The complete `<prefix>.h` text: declarations, then a guarded implementation."""
+    program = bind_workspace(program)
     upper = program.prefix.upper()
     lines: list[str] = [
         *_preamble(program),
@@ -74,7 +76,6 @@ def render_header(program: Program) -> str:
         "",
         *_label_definitions(program),
         *_weight_definitions(program),
-        *_scratch_definitions(program),
         *_kernel_definitions(program),
         *_entry_definitions(program),
         "#ifdef __cplusplus",
@@ -270,23 +271,25 @@ def _preamble(program: Program) -> list[str]:
             else []
         ),
         " *",
-        " * Not reentrant: the implementation owns static scratch buffers, so at most one",
-        " * call per compiled model may be in flight at a time.",
+        f" * Pass a non-null `{program.prefix}_workspace_t*` last. No initialization is needed.",
+        " * Reuse it for sequential calls. Concurrent calls need separate workspaces",
+        " * and disjoint writable buffers. Keep workspace storage separate from all I/O.",
+        f" * {upper}_WORKSPACE_BYTES includes alignment padding and any reserved byte.",
         " *",
         *(
             [
-                " * Static memory includes target-sized tables. See the footprint macros below."
+                " * The payload includes target-sized tables. See the footprint macros below."
             ]
             if program.default_item_count or program.index_tables
             else [
-                " * Static memory includes string views. See the target-sized footprint macros."
+                " * The payload includes string views. See the target-sized footprint macros."
             ]
             if any(
                 b.elem_type == TensorProto.STRING
                 for b in (*program.scratch, *program.weights)
             )
             else [
-                f" * Static memory: {weights + arena} bytes ({weights} of weights, {arena} of scratch)"
+                f" * Buffer payload: {weights + arena} bytes ({weights} of weights, {arena} in workspace)"
             ]
         ),
         f" * Opset imports: {opsets}",
@@ -347,12 +350,13 @@ def _footprint_macros(program: Program) -> list[str]:
         for dtype, count in largest.items()
     ]
     return [
-        "/* Static memory footprint, in bytes: constant data, scratch space, and the sum. */",
+        "/* Buffer payload in bytes. ARENA is inside the workspace. STATIC excludes padding and the empty-workspace byte. */",
         f"#define {upper}_WEIGHTS_BYTES {_footprint_value(program.weights, program)}",
         f"#define {upper}_ARENA_BYTES {_footprint_value(program.scratch)}",
         f"#define {upper}_STATIC_BYTES {_footprint_value(program.weights + program.scratch, program)}",
         *checks,
         "",
+        *_workspace_declaration(program),
     ]
 
 
@@ -573,6 +577,7 @@ def _entry_definition(
     lines = [f"int {symbol}({_signature(program, inputs, outputs)})", "{"]
     storage = [t.string_buffer for t in outputs if t.string_buffer]
     status = f"{program.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+    lines.append(f"    if (workspace == NULL) return {status};")
     if storage:
         first = storage[0]
         for i, name in enumerate(storage):
@@ -664,7 +669,8 @@ def _signature(
         for tensor in outputs
         if tensor.string_buffer
     ]
-    return ", ".join(parameters) if parameters else "void"
+    parameters.append(f"{program.prefix}_workspace_t* workspace")
+    return ", ".join(parameters)
 
 
 def _weight_definitions(program: Program) -> list[str]:
@@ -690,15 +696,41 @@ def _weight_definitions(program: Program) -> list[str]:
     return lines
 
 
-def _scratch_definitions(program: Program) -> list[str]:
-    lines: list[str] = []
-    for buffer in program.scratch:
-        lines.append(_buffer_comment("Intermediate", buffer))
+def workspace_fields(program: Program) -> list[StaticBuffer]:
+    # Group wide elements first to limit padding, with host-independent ordering.
+    return sorted(
+        program.scratch,
+        key=lambda b: (
+            16 if b.elem_type == TensorProto.STRING else element_size(b.elem_type)
+        ),
+        reverse=True,
+    )
+
+
+def _workspace_declaration(program: Program) -> list[str]:
+    prefix = program.prefix
+    upper = prefix.upper()
+    lines = [
+        "/* Caller-owned scratch for one in-flight invocation. */",
+        "typedef struct {",
+    ]
+    if not program.scratch:
+        lines.append("    unsigned char reserved;")
+    for buffer in workspace_fields(program):
+        lines.append(f"    {_buffer_comment('Intermediate', buffer)}")
         lines.append(
-            f"static {c_type(buffer.elem_type)} "
-            f"{buffer.symbol}[{buffer.declared_count}];"
+            f"    {c_type(buffer.elem_type)} {buffer.symbol}[{buffer.declared_count}];"
         )
-        lines.append("")
+    lines.extend(
+        [
+            f"}} {prefix}_workspace_t;",
+            f"#define {upper}_WORKSPACE_BYTES sizeof({prefix}_workspace_t)",
+            f"struct {prefix}_workspace_probe {{ unsigned char pad; {prefix}_workspace_t value; }};",
+            f"#define {upper}_WORKSPACE_ALIGNMENT offsetof(struct {prefix}_workspace_probe, value)",
+            f"#define {upper}_TOTAL_BYTES ({upper}_WEIGHTS_BYTES + {upper}_WORKSPACE_BYTES)",
+            "",
+        ]
+    )
     return lines
 
 

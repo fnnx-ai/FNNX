@@ -102,7 +102,7 @@ class IOTensor:
 
 @dataclass(frozen=True)
 class StaticBuffer:
-    """A `static` array the implementation owns: an embedded weight, or scratch space."""
+    """A fixed-size array for an embedded weight or a workspace field."""
 
     name: str
     symbol: str
@@ -223,13 +223,25 @@ def build_program(
     return _ProgramBuilder(prepared, prefix, scope, runtime_dims, scan_time).build()
 
 
-def reserve_dim_parameters(
-    names: UniqueNames, runtime_dims: Sequence[RuntimeDim]
+def reserve_entry_parameters(
+    scope: ArtifactScope, runtime_dims: Sequence[RuntimeDim]
 ) -> None:
-    """Claim the entrypoint parameters the runtime dimensions take, before any tensor does."""
+    """Reserve shared ABI names before assigning tensor and pipeline identifiers."""
+    names = scope.symbols
+    names.assign("workspace", fallback="workspace")
+    for suffix in (
+        "workspace_t",
+        "workspace_bytes",
+        "workspace_alignment",
+        "total_bytes",
+    ):
+        names.assign(f"{scope.prefix}_{suffix}", fallback=suffix)
     for dim in runtime_dims:
         taken = names.assign(dim.c_name, fallback=dim.c_name)
-        assert taken == dim.c_name
+        if taken != dim.c_name:
+            raise CompileError(
+                f"Runtime dimension `{dim.name}` collides with the workspace ABI. Choose a different prefix."
+            )
 
 
 @dataclass
@@ -323,7 +335,7 @@ class _ProgramBuilder:
             self.scope = self.requested_scope
         else:
             self.scope = ArtifactScope(self.prefix, UniqueNames())
-            reserve_dim_parameters(self.scope.symbols, self.runtime_dims)
+            reserve_entry_parameters(self.scope, self.runtime_dims)
         self.types = tensor_types(graph)
         self.constants = _initializers(graph)
         self.string_parts = _string_parts(graph, self.types)

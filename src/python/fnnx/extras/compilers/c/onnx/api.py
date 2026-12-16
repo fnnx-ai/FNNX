@@ -13,9 +13,13 @@ from onnx import ModelProto, TensorProto
 
 from fnnx import __version__
 from fnnx.extras.compilers.c.onnx.codegen import IOTensor, Program, build_program
-from fnnx.extras.compilers.c.onnx.dtypes import element_size, numpy_dtype_name
+from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_size, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model
-from fnnx.extras.compilers.c.onnx.header import buffer_bytes, render_header
+from fnnx.extras.compilers.c.onnx.header import (
+    buffer_bytes,
+    render_header,
+    workspace_fields,
+)
 from fnnx.extras.compilers.c.onnx.loader import display_domain, load_model
 from fnnx.extras.compilers.c.onnx.memory import (
     forward_state_copies,
@@ -32,6 +36,8 @@ from fnnx.extras.compilers.c.sequence_view import (
     SequenceView,
     TensorView,
 )
+
+from fnnx.extras.compilers.c.string_view import StringView
 
 COMPILER = "fnnx.extras.compilers.c"
 
@@ -188,6 +194,7 @@ def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]
             for table in program.labels
         ],
         "memory": memory,
+        "workspace": _workspace_report(program, weights_bytes, arena_bytes),
         "entrypoint": {
             "symbol": f"{program.prefix}_run",
             "inputs": [_tensor_report(tensor) for tensor in program.inputs],
@@ -202,6 +209,38 @@ def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]
             }
             for node in program.nodes
         ],
+    }
+
+
+def _workspace_report(program: Program, weights: int, payload: int) -> dict[str, Any]:
+    """Estimate the host layout without allocating an array for a large model."""
+    reserved = int(not program.scratch)
+    offset = reserved
+    alignment = 1
+    for field in workspace_fields(program):
+        dtype = c_type(field.elem_type)
+        native = (
+            StringView
+            if dtype == "fnnx_string_view"
+            else getattr(ctypes, "c_" + dtype.removesuffix("_t"))
+        )
+        step = ctypes.alignment(native)
+        alignment = max(alignment, step)
+        offset += -offset % step + field.declared_count * ctypes.sizeof(native)
+    size = offset + -offset % alignment
+    upper = program.prefix.upper()
+    return {
+        "c_type": f"{program.prefix}_workspace_t",
+        "parameter": "workspace",
+        "bytes_macro": f"{upper}_WORKSPACE_BYTES",
+        "alignment_macro": f"{upper}_WORKSPACE_ALIGNMENT",
+        "host_bytes": size,
+        "host_alignment": alignment,
+        "host_total_bytes": weights + size,
+        "payload_bytes": payload,
+        "padding_bytes": size - payload - reserved,
+        "reserved_bytes": reserved,
+        "mutable_static_bytes": 0,
     }
 
 

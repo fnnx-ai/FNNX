@@ -1071,8 +1071,8 @@ def test_determinants_share_one_working_matrix_sized_for_the_largest(tmp_path):
     report, header = _compile(model, tmp_path)
 
     (kernel,) = _kernels(report, "det")
-    assert f"static float {kernel}_work[16];" in header
-    assert header.count(f"{kernel}_work,") == 2
+    assert f"    float {kernel}_work[16];" in header
+    assert header.count(f"workspace->{kernel}_work,") == 2
     assert report["memory"]["arena_bytes"] == 16 * 4
 
 
@@ -1093,8 +1093,8 @@ def test_a_determinant_of_another_element_type_gets_its_own_working_matrix(tmp_p
     report, header = _compile(model, tmp_path)
 
     prefix = report["prefix"]
-    assert f"static float {prefix}_det_float_work[4];" in header
-    assert f"static double {prefix}_det_double_work[4];" in header
+    assert f"    float {prefix}_det_float_work[4];" in header
+    assert f"    double {prefix}_det_double_work[4];" in header
     assert report["memory"]["arena_bytes"] == 4 * 4 + 4 * 8
 
 
@@ -2163,8 +2163,8 @@ def test_recurrent_nodes_of_one_element_type_share_a_kernel(tmp_path, op):
     assert header.count(f"if ({kernel}(") == 2
     # The wider node's state decides the shared scratch; the narrower one reuses it.
     symbol = f"{report['prefix']}_{op.lower()}"
-    assert f"static float {symbol}_hidden_float[3];" in header
-    assert f"static float {symbol}_gates_float[{3 * rows}];" in header
+    assert f"    float {symbol}_hidden_float[3];" in header
+    assert f"    float {symbol}_gates_float[{3 * rows}];" in header
 
 
 @pytest.mark.parametrize(
@@ -2941,7 +2941,7 @@ def test_the_working_buffers_are_static_and_sized_for_the_widest_pass(tmp_path):
 
     widest = 1 * 2 * 12 * 10
     for role in ("work", "spare"):
-        assert f"static double {report['prefix']}_resize_{role}[{widest}];" in header
+        assert f"    double {report['prefix']}_resize_{role}[{widest}];" in header
     # The two buffers, plus the results of the two nodes and the embedded scales.
     assert report["memory"]["arena_bytes"] >= 2 * widest * 8
 
@@ -6402,7 +6402,7 @@ def test_the_running_state_is_the_present_state_buffer(tmp_path):
         "present_state",
         "query",
     ]
-    assert f"static float {report['prefix']}_linearattention" not in header
+    assert f"    float {report['prefix']}_linearattention" not in header
 
 
 @pytest.mark.parametrize(
@@ -6742,9 +6742,7 @@ def test_the_row_of_scores_is_one_buffer_sized_for_the_longest_row(tmp_path):
 
     report, header = _compile(model, tmp_path)
 
-    assert (
-        header.count(f"static double {report['prefix']}_attention_scores_double[") == 1
-    )
+    assert header.count(f"    double {report['prefix']}_attention_scores_double[") == 1
     assert f"{report['prefix']}_attention_scores_double[7];" in header
 
 

@@ -181,7 +181,11 @@ def test_the_summary_reports_footprint_kernels_opsets_and_bindings(tmp_path, cap
     )
     assert fields["dimensions"] == "batch=2"
     assert fields["kernels"] == str(len(report["kernels"]))
-    assert fields["static memory"] == (
+    assert fields["workspace (host)"] == (
+        f"{report['workspace']['host_bytes']} bytes including arena, "
+        f"alignment {report['workspace']['host_alignment']}"
+    )
+    assert fields["buffer payload"] == (
         f"{memory['static_bytes']} bytes "
         f"(weights {memory['weights_bytes']}, arena {memory['arena_bytes']})"
     )
