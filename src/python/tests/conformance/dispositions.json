@@ -370,11 +370,11 @@
     },
     "OptionalGetElement": {
       "disposition": "folding-or-graph-pass",
-      "note": "The plain tensor form at opset 18 and later is an identity. Optional and sequence inputs remain unsupported."
+      "note": "The plain tensor form at opset 18 and later is an identity. Optional tensor inputs with fixed payload layouts require a non-null data pointer when read."
     },
     "OptionalHasElement": {
       "disposition": "folding-or-graph-pass",
-      "note": "Whether an optional value is present is a compile-time property here: the node ONNX writes with no operand at all folds to `false`, and an operand of optional type is refused by the type check as non-tensor I/O."
+      "note": "The compiler resolves statically known presence and tests optional tensor input pointers for null at runtime."
     },
     "Or": {
       "disposition": "native-kernel"
