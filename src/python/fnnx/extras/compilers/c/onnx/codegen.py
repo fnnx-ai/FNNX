@@ -298,6 +298,7 @@ class _ProgramBuilder:
     prechecks: list[str] = field(default_factory=list, init=False)
     lengths: dict[str, str] = field(default_factory=dict, init=False)
     slots: dict[str, _Slot] = field(default_factory=dict, init=False)
+    local_buffers: set[str] = field(default_factory=set, init=False)
     depth: int = field(default=0, init=False)
     referenced: set[str] = field(default_factory=set, init=False)
     weights: list[StaticBuffer] = field(default_factory=list, init=False)
@@ -1107,8 +1108,13 @@ class _ProgramBuilder:
             )
             + tuple(work.symbol for work in emission.scratch if work.call_local)
         )
-        if not self.depth:
-            self.inplace_pairs.extend(emission.inplace_pairs)
+        # A subgraph's inputs, captures and results belong to its caller.
+        # Only temporaries created in this scope can trade storage here.
+        self.inplace_pairs.extend(
+            (source, target)
+            for source, target in emission.inplace_pairs
+            if source in self.local_buffers and target in self.local_buffers
+        )
         self._mark_emitted(context, emission.statements)
         statements = emission.statements
         # A C99 compound literal lives until its enclosing block ends. End
@@ -1180,11 +1186,13 @@ class _ProgramBuilder:
         caller's buffers shared: the body writes its outputs straight into them.
         """
         outer = (self.prepared, self.types, self.constants, self.slots)
+        outer_buffers = self.local_buffers
         graph = expansion.prepared.model.graph
         self.prepared = expansion.prepared
         self.types = tensor_types(graph)
         self.constants = _initializers(graph)
         self.slots = {}
+        self.local_buffers = set()
         self.depth += 1
         try:
             for name, index in expansion.inputs:
@@ -1200,6 +1208,7 @@ class _ProgramBuilder:
                 self._copy_body_output(name, _bound(outputs[index]), label)
         finally:
             self.prepared, self.types, self.constants, self.slots = outer
+            self.local_buffers = outer_buffers
             self.depth -= 1
 
     def _bind_body_output(
@@ -1294,6 +1303,7 @@ class _ProgramBuilder:
         if slot is None:
             elem_type, shape = self._tensor_type(name, f"tensor `{name}`")
             symbol = self._storage_symbol("t", name)
+            self.local_buffers.add(symbol)
             slot = _Slot(symbol, elem_type, shape)
             self.slots[name] = slot
             storage_shape = (*shape, parts) if parts > 1 else shape
