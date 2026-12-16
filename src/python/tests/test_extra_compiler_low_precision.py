@@ -846,3 +846,38 @@ def test_constant_and_runtime_subbyte_casts_use_finite_modulo(
     model.graph.initializer[0].CopyFrom(numpy_helper.from_array(invalid, "w"))
     with pytest.raises(HarnessError, match="status 1"):
         compile_onnx(model, tmp_path / "nonfinite").load().run(x=values)
+
+
+@pytest.mark.parametrize(
+    "elem_type", sorted(t for t in STORAGE_TYPES if element_bits(t) < 8)
+)
+@pytest.mark.parametrize("use_raw", [True, False])
+def test_packed_initializers_and_unpacked_runtime_io(
+    elem_type: int, use_raw: bool, tmp_path: Path
+) -> None:
+    bits = element_bits(elem_type)
+    codes = [v & ((1 << bits) - 1) for v in [63, 1, 21, 15, 32, 0, 42]]
+    size = len(codes)
+    packed = sum(code << (bits * i) for i, code in enumerate(codes))
+    payload = packed.to_bytes((bits * size + 7) // 8, "little")
+    model = _model([], elem_type, {"w": elem_type, "x": elem_type}, size)
+    weight = model.graph.initializer.add(name="w", data_type=elem_type, dims=[size])
+    if use_raw:
+        weight.raw_data = payload
+    else:
+        weight.int32_data.extend(codes if bits == 6 else list(payload))
+    artifact = compile_onnx(model, tmp_path / "valid")
+    assert artifact.report["memory"]["weights_bytes"] == size
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    x = np.array(codes[::-1], dtype=np.uint8).view(dtype)
+    outputs = artifact.load().run(x=x)
+    for name, expected in (("x", codes[::-1]), ("w", codes)):
+        assert outputs[name].dtype == dtype
+        np.testing.assert_array_equal(outputs[name].view(np.uint8), expected)
+
+    if use_raw:
+        weight.raw_data = payload[:-1]
+    else:
+        del weight.int32_data[-1]
+    with pytest.raises(CompileError, match="Packed tensor `w`"):
+        compile_onnx(model, tmp_path / "invalid")

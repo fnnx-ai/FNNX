@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from onnx.external_data_helper import (
 )
 
 from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.onnx.dtypes import STORAGE_TYPES, element_bits
 
 STANDARD_DOMAIN = ""
 ML_DOMAIN = "ai.onnx.ml"
@@ -105,6 +107,7 @@ def load_model(
             "upgrade `onnx` to compile this model."
         )
     _embed_external_data(model, data_dir)
+    _validate_packed_tensors(model)
     model = _inline_preview_attention(model)
     if any(i.domain == OPTIMIZER_DOMAIN for i in model.opset_import):
         from fnnx.extras.compilers.c.onnx.gradients import lower_gradients
@@ -280,3 +283,25 @@ def _embed_external_data(model: ModelProto, data_dir: Path | None) -> None:
         raise CompileError(
             f"Failed to load external tensor data from `{data_dir}`: {exc}"
         ) from exc
+
+
+def _validate_packed_tensors(model: ModelProto) -> None:
+    for tensor in _get_all_tensors(model):
+        if tensor.data_type not in STORAGE_TYPES:
+            continue
+        width = element_bits(tensor.data_type)
+        if width >= 8:
+            continue
+        elements = math.prod(tensor.dims)
+        packed_bytes = (elements * width + 7) // 8
+        if tensor.HasField("raw_data"):
+            valid = len(tensor.raw_data) >= packed_bytes
+        elif width == 6:
+            # ONNX stores one FP6 value per int32, but INT2/4 use packed bytes.
+            valid = len(tensor.int32_data) == elements
+        else:
+            valid = len(tensor.int32_data) >= packed_bytes
+        if not valid or any(dim < 0 for dim in tensor.dims):
+            raise CompileError(
+                f"Packed tensor `{tensor.name}` has invalid storage for its shape."
+            )
