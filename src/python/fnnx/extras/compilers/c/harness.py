@@ -99,6 +99,7 @@ class TensorSpec:
     shape: tuple[int, ...]
     axes: tuple[tuple[str | None, int], ...] = ()
     length_axis: int | None = None
+    string_parts: int = 1
     nullable: bool = False
     sequence_axis: int | None = None
     sequence_keepdims: bool = True
@@ -246,7 +247,9 @@ class _Entrypoint:
             for array in arguments
         )
         results = {
-            spec.name: numpy.zeros(spec.shape_at(sizes), dtype=StringView)
+            spec.name: numpy.zeros(
+                (*spec.shape_at(sizes), spec.string_parts), dtype=StringView
+            )
             if spec.dtype.hasobject
             else numpy.empty(spec.shape_at(sizes), dtype=spec.dtype)
             for spec in self.outputs
@@ -442,6 +445,7 @@ def _tensor_specs(
             nullable=description.get("nullable", False),
             sequence_axis=description.get("sequence_axis"),
             sequence_keepdims=description.get("sequence_keepdims", True),
+            string_parts=description.get("string_parts", 1),
         )
         for description in descriptions
     )

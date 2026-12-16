@@ -101,6 +101,22 @@ def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]
     """Machine-readable description of the artifact, for tooling and for the harness."""
     weights_bytes = buffer_bytes(program.weights)
     arena_bytes = buffer_bytes(program.scratch)
+    string_views = {
+        role: sum(
+            b.declared_count for b in buffers if b.elem_type == TensorProto.STRING
+        )
+        for role, buffers in (("weights", program.weights), ("arena", program.scratch))
+    }
+    memory: dict[str, Any] = {
+        "weights_bytes": weights_bytes,
+        "arena_bytes": arena_bytes,
+        "static_bytes": weights_bytes + arena_bytes,
+    }
+    if any(string_views.values()):
+        memory["string_views"] = {
+            **string_views,
+            "host_view_bytes": element_size(TensorProto.STRING),
+        }
     return {
         "fnnx_version": __version__,
         "compiler": COMPILER,
@@ -133,11 +149,7 @@ def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]
             }
             for table in program.labels
         ],
-        "memory": {
-            "weights_bytes": weights_bytes,
-            "arena_bytes": arena_bytes,
-            "static_bytes": weights_bytes + arena_bytes,
-        },
+        "memory": memory,
         "entrypoint": {
             "symbol": f"{program.prefix}_run",
             "inputs": [_tensor_report(tensor) for tensor in program.inputs],
@@ -170,7 +182,9 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
         "c_type": c_type(tensor.elem_type),
         "shape": list(tensor.shape),
         "elem_count": tensor.elem_count,
-        "bytes": tensor.elem_count * element_size(tensor.elem_type),
+        "bytes": tensor.elem_count
+        * tensor.string_parts
+        * element_size(tensor.elem_type),
     }
     if tensor.nullable:
         report["nullable"] = True
@@ -179,6 +193,9 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
         report["sequence_keepdims"] = tensor.sequence_keepdims
         report["length_parameter"] = tensor.length_name
         report["length_count"] = tensor.shape[tensor.sequence_axis] + 1
+    if tensor.elem_type == TensorProto.STRING:
+        report["string_parts"] = tensor.string_parts
+        report["view_count"] = tensor.elem_count * tensor.string_parts
     if tensor.length_axis is not None:
         report["length_axis"] = tensor.length_axis
         report["length_parameter"] = tensor.length_name

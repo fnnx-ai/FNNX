@@ -242,3 +242,105 @@ def test_string_constant_folding_preserves_trailing_nul(tmp_path: Path) -> None:
     )
     out = compile_onnx(model, tmp_path).load().run({})["same"]
     np.testing.assert_array_equal(out, [False, True, False])
+
+
+def test_concat_chain_flattens_borrowed_segments(tmp_path: Path) -> None:
+    model = _model(
+        [
+            helper.make_node("StringConcat", ["x", "y"], ["first"]),
+            helper.make_node("StringConcat", ["first", "suffix"], ["second"]),
+            helper.make_node("StringConcat", ["second", "first"], ["joined"]),
+        ],
+        {"x": (T.STRING, ["batch", 1]), "y": (T.STRING, [3])},
+        {"joined": (T.STRING, ["batch", 3])},
+        (numpy_helper.from_array(np.array("☀\x00", object), "suffix"),),
+    )
+    artifact = compile_onnx(model, tmp_path, runtime_dims={"batch": 5})
+    spec = artifact.report["entrypoint"]["outputs"][0]
+    assert spec["string_parts"] == 5
+    assert spec["view_count"] == 75
+    assert spec["bytes"] == 75 * ctypes.sizeof(StringView)
+    memory = artifact.report["memory"]
+    assert memory["string_views"]["arena"] == 75
+    assert memory["string_views"]["weights"] == 1
+    assert memory["weights_bytes"] == ctypes.sizeof(StringView) + len("☀\x00".encode())
+    native = artifact.load()
+    y = np.array(["α", "", "long" * 3000], object)
+    for count in (1, 5, 3):
+        x = np.array([["a\x00"], [""], ["🐍"], ["a,b"], ["é"]], object)[:count]
+        actual = native.run(x=x, y=y)["joined"]
+        expected = np.array(
+            [[a + b + "☀\x00" + a + b for b in y] for a in x[:, 0]], object
+        )
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_concat_controls_memory_size_before_emission(tmp_path: Path) -> None:
+    value = "x"
+    nodes = []
+    for number in range(65):
+        output = f"x{number}"
+        nodes.append(helper.make_node("StringConcat", [value, value], [output]))
+        value = output
+    model = _model(nodes, {"x": (T.STRING, [])}, {value: (T.STRING, [])})
+    with pytest.raises(CompileError, match="view buffer"):
+        compile_onnx(model, tmp_path)
+
+
+def test_concat_rejects_nonsegment_aware_consumer(tmp_path: Path) -> None:
+    model = _model(
+        [
+            helper.make_node("StringConcat", ["x", "x"], ["joined"]),
+            helper.make_node("Gather", ["joined", "i"], ["y"]),
+        ],
+        {"x": (T.STRING, [3]), "i": (T.INT64, [1])},
+        {"y": (T.STRING, [1])},
+    )
+    with pytest.raises(CompileError, match="segmented"):
+        compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("compiler", [c for c in ("clang", "gcc") if shutil.which(c)])
+def test_string_concat_returns_caller_owned_slices(
+    tmp_path: Path, compiler: str
+) -> None:
+    model = _model(
+        [helper.make_node("StringConcat", ["x", "y"], ["z"])],
+        {"x": (T.STRING, [2]), "y": (T.STRING, [])},
+        {"z": (T.STRING, [2])},
+    )
+    artifact = compile_onnx(model, tmp_path)
+    macro = artifact.report["entrypoint"]["outputs"][0]["macro"]
+    source = tmp_path / "join.c"
+    source.write_text(
+        """
+#define WORDS_IMPLEMENTATION
+#include "words.h"
+int main(void) {
+    const unsigned char a[] = {'a',0,'b'}, b[] = {0, 3};
+    fnnx_string_view x[] = {{a, sizeof(a)}, {NULL, 0}};
+    fnnx_string_view y = {b, sizeof(b)};
+    fnnx_string_view result[OUTPUT_COUNT];
+    if (OUTPUT_COUNT != 4 || OUTPUT_STRING_PARTS != 2) return 1;
+    if (words_run(x, &y, result)) return 2;
+    if (result[0].data != a || result[0].length != sizeof(a)) return 3;
+    if (result[1].data != b || result[1].length != sizeof(b)) return 4;
+    if (result[2].length || result[3].data != b) return 5;
+    return 0;
+}
+""".replace("OUTPUT", macro),
+        encoding="ascii",
+    )
+    binary = tmp_path / "join"
+    subprocess.run(
+        [
+            compiler,
+            *harness.STRICT_FLAGS,
+            "-pedantic-errors",
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)

@@ -188,8 +188,18 @@ def _preamble(program: Program) -> list[str]:
         " * Not reentrant: the implementation owns static scratch buffers, so at most one",
         " * call per compiled model may be in flight at a time.",
         " *",
-        f" * Static memory: {weights + arena} bytes "
-        f"({weights} of weights, {arena} of scratch)",
+        *(
+            [
+                " * Static memory includes string views. See the target-sized footprint macros."
+            ]
+            if any(
+                b.elem_type == TensorProto.STRING
+                for b in (*program.scratch, *program.weights)
+            )
+            else [
+                f" * Static memory: {weights + arena} bytes ({weights} of weights, {arena} of scratch)"
+            ]
+        ),
         f" * Opset imports: {opsets}",
         f" * Dimension bindings: {bindings}",
         *_runtime_dim_summary(program),
@@ -279,7 +289,16 @@ def _tensor_macros(
                 f"#define {tensor.macro}_DIM_{axis} {size}"
                 for axis, size in enumerate(tensor.shape)
             )
-            lines.append(f"#define {tensor.macro}_COUNT {tensor.elem_count}")
+            lines.append(
+                f"#define {tensor.macro}_COUNT {tensor.elem_count * tensor.string_parts}"
+            )
+            if tensor.string_parts > 1:
+                lines.append(
+                    "/* COUNT gives the view count. Each logical string uses consecutive views. */"
+                )
+                lines.append(
+                    f"#define {tensor.macro}_STRING_PARTS {tensor.string_parts}"
+                )
             if tensor.nullable:
                 lines.append(
                     f"#define {tensor.macro}_NULLABLE 1 /* NULL means absent. */"

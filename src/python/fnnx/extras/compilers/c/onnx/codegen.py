@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from onnx import GraphProto, NodeProto, TensorProto, TypeProto, helper
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import element_type_name
+from fnnx.extras.compilers.c.onnx.dtypes import element_size, element_type_name
 from fnnx.extras.compilers.c.onnx.emit import (
     INVALID_ARGUMENT_STATUS,
     UniqueNames,
@@ -63,6 +64,7 @@ class IOTensor:
     nullable: bool = False
     sequence_axis: int | None = None
     sequence_keepdims: bool = True
+    string_parts: int = 1
 
     @property
     def elem_count(self) -> int:
@@ -206,6 +208,30 @@ def _bound(ref: TensorRef | None) -> TensorRef:
     return ref
 
 
+def _string_parts(graph: GraphProto, types: dict[str, TypeProto]) -> dict[str, int]:
+    """One view per leaf, independent of how many UTF-8 bytes that leaf carries."""
+    parts: dict[str, int] = {}
+    for node in graph.node:
+        if normalize_domain(node.domain) == "" and node.op_type == "StringConcat":
+            if len(node.input) != 2 or len(node.output) != 1:
+                raise CompileError("StringConcat requires two inputs and one output.")
+            name = node.output[0]
+            count = sum(parts.get(key, 1) for key in node.input)
+            shape = static_shape(types.get(name))
+            if shape is None or count * max(
+                1, math.prod(shape)
+            ) > sys.maxsize // element_size(TensorProto.STRING):
+                raise CompileError(
+                    f"StringConcat cannot size the view buffer for `{name}`."
+                )
+            parts[name] = count
+        elif parts and any(
+            key in parts for key in (*node.input, *outer_scope_names(node))
+        ):
+            raise CompileError(f"`{node.op_type}` cannot consume segmented strings.")
+    return parts
+
+
 @dataclass
 class _ProgramBuilder:
     prepared: PreparedModel
@@ -217,6 +243,7 @@ class _ProgramBuilder:
     scope: ArtifactScope = field(init=False)
     types: dict[str, TypeProto] = field(init=False)
     constants: dict[str, TensorProto] = field(init=False)
+    string_parts: dict[str, int] = field(init=False)
     lengths: dict[str, str] = field(default_factory=dict, init=False)
     slots: dict[str, _Slot] = field(default_factory=dict, init=False)
     depth: int = field(default=0, init=False)
@@ -243,6 +270,7 @@ class _ProgramBuilder:
             reserve_dim_parameters(self.scope.symbols, self.runtime_dims)
         self.types = tensor_types(graph)
         self.constants = _initializers(graph)
+        self.string_parts = _string_parts(graph, self.types)
 
     @property
     def graph(self) -> GraphProto:
@@ -755,18 +783,29 @@ class _ProgramBuilder:
             )
         value = self.types.get(name)
         nullable = value is not None and value.HasField("optional_type")
-        return TensorRef(name, slot.elem_type, slot.shape, slot.expr, nullable=nullable)
+        return TensorRef(
+            name,
+            slot.elem_type,
+            slot.shape,
+            slot.expr,
+            nullable=nullable,
+            string_parts=self.string_parts.get(name, 1) if self.depth == 0 else 1,
+        )
 
     def _write_ref(self, name: str) -> TensorRef | None:
         if not name:
             return None
+        parts = self.string_parts.get(name, 1) if self.depth == 0 else 1
         slot = self.slots.get(name)
         if slot is None:
             elem_type, shape = self._tensor_type(name, f"tensor `{name}`")
             symbol = self._storage_symbol("t", name)
             slot = _Slot(symbol, elem_type, shape)
             self.slots[name] = slot
-            self.scratch.append(StaticBuffer(name, symbol, elem_type, shape, None))
+            storage_shape = (*shape, parts) if parts > 1 else shape
+            self.scratch.append(
+                StaticBuffer(name, symbol, elem_type, storage_shape, None)
+            )
         sequence = self.prepared.sequences.get(name)
         return TensorRef(
             name,
@@ -775,6 +814,7 @@ class _ProgramBuilder:
             slot.expr,
             self.lengths.get(slot.expr),
             sequence_width=sequence.width if sequence else None,
+            string_parts=parts,
         )
 
     def _add_function(self, function: CFunction) -> None:
@@ -905,6 +945,7 @@ class _ProgramBuilder:
             nullable=role == "INPUT" and self.types[name].HasField("optional_type"),
             sequence_axis=sequence_axis,
             sequence_keepdims=sequence.keepdims if sequence else True,
+            string_parts=self.string_parts.get(name, 1),
         )
 
     def _storage_symbol(self, kind: str, name: str) -> str:

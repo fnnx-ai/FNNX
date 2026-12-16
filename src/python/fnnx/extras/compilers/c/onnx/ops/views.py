@@ -22,6 +22,8 @@ from dataclasses import replace
 from functools import partial
 from string import Template
 
+from onnx import TensorProto
+
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import c_type
 from fnnx.extras.compilers.c.onnx.kernels import (
@@ -247,6 +249,37 @@ def _transpose(context: NodeContext) -> NodeEmission:
         shape=result.shape,
         source_strides=[strides[axis] for axis in perm],
     )
+
+
+def _string_concat(context: NodeContext) -> NodeEmission:
+    result = context.require_output(0)
+    operands = (context.require_input(0), context.require_input(1))
+    if any(
+        t.elem_type != TensorProto.STRING for t in (*operands, result)
+    ) or result.string_parts != sum(t.string_parts for t in operands):
+        raise CompileError(
+            f"Node `{context.label}`: StringConcat requires statically sized string views."
+        )
+    # Each logical result appends whole descriptors without copying their bytes.
+    strides = row_major_strides((*result.shape, result.string_parts))
+    emissions = []
+    base = 0
+    for operand in operands:
+        parts = operand.string_parts
+        source = broadcast_strides(operand, result.shape, node_label=context.label)
+        emissions.append(
+            copy_elements(
+                context,
+                source=operand,
+                result=result,
+                shape=(*result.shape, parts),
+                source_strides=(*(stride * parts for stride in source), 1),
+                result_strides=strides,
+                result_base=base,
+            )
+        )
+        base += parts
+    return _combined(emissions)
 
 
 def _concat(context: NodeContext) -> NodeEmission:
@@ -676,6 +709,7 @@ register_kernel("", "Flatten", _FLATTEN_VERSIONS, _relabel)
 register_kernel("", "Squeeze", _SQUEEZE_VERSIONS, _relabel)
 register_kernel("", "Unsqueeze", _UNSQUEEZE_VERSIONS, _relabel)
 register_kernel("", "Transpose", _TRANSPOSE_VERSIONS, _transpose)
+register_kernel("", "StringConcat", (20,), _string_concat)
 register_kernel("", "Concat", _CONCAT_VERSIONS, _concat)
 register_kernel("", "Split", _SPLIT_VERSIONS, _split)
 register_kernel(

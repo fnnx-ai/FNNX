@@ -31,6 +31,7 @@ class TensorRef:
     length_expr: str | None = None
     nullable: bool = False
     sequence_width: int | None = None
+    string_parts: int = 1
 
     @property
     def elem_count(self) -> int:

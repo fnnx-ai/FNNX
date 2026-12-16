@@ -2284,6 +2284,14 @@ _TRANSPOSE_VARIANTS = _typed_at(
     "perm_2_0_1",
 )
 
+
+def _string_concat_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    # np.char.add returns a NumPy Unicode scalar for two rank-zero operands.
+    # Preserve its value and shape in the object storage declared by ONNX.
+    (output,) = ReferenceEvaluator(model).run(None, dict(feeds))
+    return [np.asarray(output, dtype=object)]
+
+
 _CONCAT_VARIANTS = _typed_at(
     (
         Variant("wide", ((4, 8), (4, 8), (4, 8)), {"axis": 0}),
@@ -5868,7 +5876,13 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     # Comparisons and boolean logic: nothing they compute can leave a dtype's range, so
     # every operand sweeps its extremes.
     **{
-        ("", op_type): Sweep(Kind.POINTWISE, _BROADCAST_VARIANTS)
+        ("", op_type): Sweep(
+            Kind.POINTWISE,
+            _BROADCAST_VARIANTS,
+            storage_types=frozenset({TensorProto.STRING})
+            if op_type == "Equal"
+            else frozenset(),
+        )
         for op_type in (
             "And",
             "BitwiseAnd",
@@ -6152,6 +6166,12 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     # goes in and has to come back out unchanged, signed zeros included.
     ("", "Transpose"): Sweep(Kind.POINTWISE, _TRANSPOSE_VARIANTS),
     ("", "Concat"): Sweep(Kind.POINTWISE, _CONCAT_VARIANTS),
+    ("", "StringConcat"): Sweep(
+        Kind.POINTWISE,
+        _BROADCAST_VARIANTS,
+        storage_types=frozenset({TensorProto.STRING}),
+        oracle=_string_concat_outputs,
+    ),
     ("", "Flatten"): Sweep(Kind.POINTWISE, _FLATTEN_VARIANTS),
     # The operand describing the result's shape is carried in the model as an initializer:
     # one a graph computes at run time makes the result's shape depend on input data, which
@@ -6659,6 +6679,9 @@ def _values(
     generator = np.random.default_rng([SEED, operand])
     dtype = np.dtype(numpy_dtype_name(elem_type))
     size = math.prod(shape)
+    if elem_type == TensorProto.STRING:
+        words = np.array(["", "a", "Café", "1.25", "🦊", "a\x00b", "ß"], dtype=object)
+        return generator.choice(words, size=shape)
     specials = generator.permutation(_special_values(dtype, kind))[:size]
     filler = _random_values(generator, size - len(specials), dtype, kind)
     values = np.concatenate([specials, filler]).astype(dtype)

@@ -46,4 +46,9 @@ def unpack_strings(packed: np.ndarray) -> np.ndarray:
         result.flat[index] = (
             ctypes.string_at(data, size).decode("utf-8") if size else ""
         )
-    return result
+    if packed.shape[-1] == 1:
+        return result[..., 0]
+    joined = np.empty(packed.shape[:-1], dtype=object)
+    for index, row in enumerate(result.reshape(-1, packed.shape[-1])):
+        joined.flat[index] = "".join(row)
+    return joined
