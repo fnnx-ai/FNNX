@@ -104,7 +104,8 @@ def _verify_node(
         raise CompileError(
             f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
             "op `Scan`, which requires opset 9 or later, equal nonempty static scan lengths "
-            "and a deterministic body without subgraphs. Unrolling is limited to "
+            "and a deterministic body with valid captures and no subgraphs. "
+            "Unrolling per graph is limited to "
             f"{MAX_SCAN_NODES} generated nodes and {MAX_SCAN_BODY_BYTES} bytes of copied body nodes."
         )
     if node.op_type in CONTROL_FLOW_OPS:

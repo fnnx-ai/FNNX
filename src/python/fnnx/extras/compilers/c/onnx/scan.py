@@ -17,13 +17,21 @@ from onnx import (
 )
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.folding import NONDETERMINISTIC_OPS
+from fnnx.extras.compilers.c.onnx.folding import NONDETERMINISTIC_OPS, outer_scope_names
 from fnnx.extras.compilers.c.onnx.loader import STANDARD_DOMAIN, normalize_domain
 from fnnx.extras.compilers.c.onnx.shapes import infer_shapes, static_shape, tensor_types
 
 # Bound the graph duplication before copying any part of the body.
 MAX_SCAN_NODES = 1024
 MAX_SCAN_BODY_BYTES = 16 * 1024 * 1024
+
+
+@dataclass
+class ScanBudget:
+    """Total generated work across scans and repeated inference passes in one graph."""
+
+    nodes: int = 0
+    body_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -37,7 +45,9 @@ class _Plan:
     output_directions: tuple[int, ...]
 
 
-def _plan(node: NodeProto, types: Mapping[str, TypeProto], opset: int) -> _Plan | None:
+def _plan(
+    node: NodeProto, types: Mapping[str, TypeProto], opset: int, budget: ScanBudget
+) -> _Plan | None:
     attrs = {a.name: a for a in node.attribute}
     if "num_scan_inputs" not in attrs or "body" not in attrs:
         return None
@@ -89,10 +99,15 @@ def _plan(node: NodeProto, types: Mapping[str, TypeProto], opset: int) -> _Plan 
     if len(lengths) != 1 or 0 in lengths:
         return None
     length = lengths.pop()
-    if length * (scans + len(body.node) + outputs) + states + outputs > MAX_SCAN_NODES:
+    nodes = length * (scans + len(body.node) + outputs) + states + outputs
+    body_bytes = length * sum(n.ByteSize() for n in body.node)
+    if (
+        budget.nodes + nodes > MAX_SCAN_NODES
+        or budget.body_bytes + body_bytes > MAX_SCAN_BODY_BYTES
+    ):
         return None
-    if length * sum(n.ByteSize() for n in body.node) > MAX_SCAN_BODY_BYTES:
-        return None
+    budget.nodes += nodes
+    budget.body_bytes += body_bytes
     return _Plan(
         body,
         states,
@@ -225,31 +240,43 @@ def _check_shapes(model: ModelProto, checks: list[tuple[str, str]]) -> None:
             )
 
 
-def unroll_scans(model: ModelProto, opsets: Mapping[str, int]) -> bool:
+def unroll_scans(
+    model: ModelProto, opsets: Mapping[str, int], budget: ScanBudget | None = None
+) -> bool:
     """Replace each eligible Scan-9+ in the outer graph, leaving others for verification."""
     opset = opsets.get(STANDARD_DOMAIN, 0)
     graph = model.graph
     if opset < 9 or not any(n.op_type == "Scan" for n in graph.node):
         return False
 
+    if budget is None:
+        budget = ScanBudget()
     types = tensor_types(graph)
+    in_scope = {v.name for v in (*graph.input, *graph.initializer)}
     used = set(types)
     for node in graph.node:
         used.update(node.input)
         used.update(node.output)
+        used.update(outer_scope_names(node))
         used.add(node.name)
     names = (f"scan_{i}" for i in count() if f"scan_{i}" not in used)
     rebuilt: list[NodeProto] = []
     checks: list[tuple[str, str]] = []
     for node in graph.node:
-        if node.op_type == "Scan" and normalize_domain(node.domain) == STANDARD_DOMAIN:
-            plan = _plan(node, types, opset)
-            if plan is not None:
-                lowered, comparisons = _unroll(node, plan, graph, names, opset)
-                rebuilt.extend(lowered)
-                checks.extend(comparisons)
-                continue
-        rebuilt.append(node)
+        plan = None
+        if (
+            node.op_type == "Scan"
+            and normalize_domain(node.domain) == STANDARD_DOMAIN
+            and outer_scope_names(node) <= in_scope
+        ):
+            plan = _plan(node, types, opset, budget)
+        if plan is None:
+            rebuilt.append(node)
+        else:
+            lowered, comparisons = _unroll(node, plan, graph, names, opset)
+            rebuilt.extend(lowered)
+            checks.extend(comparisons)
+        in_scope.update(node.output)
     if not checks:
         return False
     del graph.node[:]

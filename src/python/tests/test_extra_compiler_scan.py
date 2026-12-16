@@ -194,3 +194,58 @@ def test_scan_without_state_stacks_in_reverse(tmp_path: Path) -> None:
     offset = np.array([3, -6], dtype=np.float32)
     result = compile_onnx(model, tmp_path).load().run({"x": x, "offset": offset})
     np.testing.assert_array_equal(result["y"], (x[::-1] - offset).T)
+
+
+def test_constant_scan_with_mixed_axes_uses_the_declared_axes(tmp_path: Path) -> None:
+    model = _paired_scan(2, 25)
+    attrs = {a.name: a for a in model.graph.node[0].attribute}
+    for key in ("scan_input_directions", "scan_output_directions"):
+        attrs[key].ints[:] = [0, 0]
+    feeds = {
+        "scan_0": np.ones(2, dtype=np.float32),
+        "seed": np.zeros(2, dtype=np.float32),
+        "x": np.arange(1, 5, dtype=np.float32).reshape(2, 2),
+        "z": np.ones((2, 2), dtype=np.float32),
+        "bias": np.ones(2, dtype=np.float32),
+    }
+    for name, value in feeds.items():
+        model.graph.initializer.append(numpy_helper.from_array(value, name))
+    del model.graph.input[:]
+    outputs = compile_onnx(model, tmp_path).load().run({})
+    expected = feeds["scan_0"][:, None] + np.cumsum(feeds["x"], axis=1)
+    np.testing.assert_array_equal(outputs["left"], expected[:, -1])
+    np.testing.assert_array_equal(outputs["ys"], expected + feeds["bias"][:, None])
+
+
+def test_scan_temporary_cannot_fill_in_for_a_missing_capture(tmp_path: Path) -> None:
+    model = _scalar_scan(3)
+    body = next(a.g for a in model.graph.node[0].attribute if a.name == "body")
+    body.node[0].input[1] = "scan_0"
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("cap", ["MAX_SCAN_NODES", "MAX_SCAN_BODY_BYTES"])
+def test_scans_share_one_expansion_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap: str
+) -> None:
+    from fnnx.extras.compilers.c.onnx import scan
+
+    model = _scalar_scan(3)
+    second = model.graph.node.add()
+    second.CopyFrom(model.graph.node[0])
+    second.input[0] = "y"
+    second.output[0] = "z"
+    model.graph.output.append(_float("z"))
+    body = next(a.g for a in second.attribute if a.name == "body")
+    cost = 7 if cap == "MAX_SCAN_NODES" else 3 * body.node[0].ByteSize()
+    monkeypatch.setattr(scan, cap, 2 * cost - 1)
+    with pytest.raises(CompileError, match="Scan"):
+        compile_onnx(model, tmp_path / "over")
+    monkeypatch.setattr(scan, cap, 2 * cost)
+    compiled = compile_onnx(model, tmp_path / "exact").load()
+    inputs = {
+        "init": np.array(3, dtype=np.float32),
+        "x": np.arange(3, dtype=np.float32),
+    }
+    np.testing.assert_array_equal(compiled.run(inputs)["z"], inputs["init"])

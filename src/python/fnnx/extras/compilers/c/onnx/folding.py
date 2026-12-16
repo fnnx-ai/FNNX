@@ -158,7 +158,7 @@ def _constant_inputs(
 ) -> list[TensorProto] | None:
     """Constant tensors the node reads, or None when it cannot be folded."""
     domain = normalize_domain(node.domain)
-    if _draws_at_random(node):
+    if _unsafe_to_evaluate(node):
         return None
     opset_version = opsets.get(domain)
     if opset_version is None or not evaluator_is_version_faithful(
@@ -167,7 +167,7 @@ def _constant_inputs(
         return None
 
     inputs: dict[str, TensorProto] = {}
-    for name in (*node.input, *sorted(_outer_scope_names(node))):
+    for name in (*node.input, *sorted(outer_scope_names(node))):
         if not name or name in inputs:
             continue
         constant = constants.get(name)
@@ -177,15 +177,20 @@ def _constant_inputs(
     return list(inputs.values())
 
 
-def _draws_at_random(node: NodeProto) -> bool:
-    """Whether the node — or any node its subgraphs would run — samples a distribution."""
-    if (
-        normalize_domain(node.domain) == STANDARD_DOMAIN
-        and node.op_type in NONDETERMINISTIC_OPS
-    ):
-        return True
+def _unsafe_to_evaluate(node: NodeProto) -> bool:
+    """Reject random draws and operations the evaluator cannot execute faithfully."""
+    if normalize_domain(node.domain) == STANDARD_DOMAIN:
+        if node.op_type in NONDETERMINISTIC_OPS:
+            return True
+        # The evaluator slices and stacks on axis zero even when a mix of
+        # negative and zero axes passes its validation. Use explicit unrolling.
+        if node.op_type == "Scan" and any(
+            a.name in {"scan_input_axes", "scan_output_axes"} and any(a.ints)
+            for a in node.attribute
+        ):
+            return True
     return any(
-        _draws_at_random(inner) for graph in _subgraphs(node) for inner in graph.node
+        _unsafe_to_evaluate(inner) for graph in _subgraphs(node) for inner in graph.node
     )
 
 
@@ -324,7 +329,7 @@ def _evaluate(
     return folded
 
 
-def _outer_scope_names(node: NodeProto) -> set[str]:
+def outer_scope_names(node: NodeProto) -> set[str]:
     """Names a node's subgraphs read from the enclosing graph."""
     names: set[str] = set()
     for subgraph in _subgraphs(node):
@@ -339,8 +344,9 @@ def _free_names(graph: GraphProto) -> set[str]:
     free: set[str] = set()
     for node in graph.node:
         free |= {name for name in node.input if name and name not in bound}
-        free |= {name for name in _outer_scope_names(node) if name not in bound}
+        free |= {name for name in outer_scope_names(node) if name not in bound}
         bound |= {name for name in node.output if name}
+    free.update(entry.name for entry in graph.output if entry.name not in bound)
     return free
 
 
@@ -348,7 +354,7 @@ def _referenced_names(graph: GraphProto) -> set[str]:
     names = {entry.name for entry in graph.output}
     for node in graph.node:
         names |= {name for name in node.input if name}
-        names |= _outer_scope_names(node)
+        names |= outer_scope_names(node)
     return names
 
 

@@ -122,3 +122,13 @@ def test_integer_range_declines_inexact_float_trip_count() -> None:
     model = _range_model(0, 2**24 + 1, 2**24)
     prepared = prepare_model(load_model(model))
     assert [node.op_type for node in prepared.model.graph.node] == ["Range"]
+
+
+def test_integer_range_preserves_endpoints_outside_exact_float_precision(
+    tmp_path: Path,
+) -> None:
+    start = 2**62
+    native = compile_onnx(_range_model(start, start + 7, 2), tmp_path).load()
+    np.testing.assert_array_equal(
+        native.run({})["y"], [start, start + 2, start + 4, start + 6]
+    )
