@@ -14,6 +14,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
     supports_storage,
 )
 from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
+from fnnx.extras.compilers.c.onnx.scan import MAX_SCAN_BODY_BYTES, MAX_SCAN_NODES
 from fnnx.extras.compilers.c.onnx.shapes import (
     graph_label,
     runtime_shape_operand,
@@ -98,6 +99,13 @@ def _verify_node(
             f"its `{node.op_type}` output from `{operand}`, which no initializer or "
             "constant folding fixes; that shape then depends on input data, which the C "
             "compiler requires to be known at compile time."
+        )
+    if node.op_type == "Scan":
+        raise CompileError(
+            f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
+            "op `Scan`, which requires opset 9 or later, equal nonempty static scan lengths "
+            "and a deterministic body without subgraphs. Unrolling is limited to "
+            f"{MAX_SCAN_NODES} generated nodes and {MAX_SCAN_BODY_BYTES} bytes of copied body nodes."
         )
     if node.op_type in CONTROL_FLOW_OPS:
         raise CompileError(
