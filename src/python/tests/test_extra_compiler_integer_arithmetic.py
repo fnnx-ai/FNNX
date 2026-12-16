@@ -238,6 +238,72 @@ def test_integer_singleton_mean_preserves_extrema(tmp_path: Path, name: str) -> 
     np.testing.assert_array_equal(native.run(x=x)["y"], x)
 
 
+@pytest.mark.parametrize("op", ["ReduceL2", "ReduceLogSum", "ReduceLogSumExp"])
+@pytest.mark.parametrize("runtime_axis", [False, True])
+def test_integer_reductions_guard_invalid_results(
+    tmp_path: Path, op: str, runtime_axis: bool
+) -> None:
+    maximum = 2**31 - 1
+    bad, good, expected = {
+        "ReduceL2": ([50000, 0, 0], [3, 0, 4], 5),
+        "ReduceLogSum": ([maximum, 1, 0], [4, 3, 1], 2),
+        "ReduceLogSumExp": ([maximum] * 3, [-3] * 3, -1),
+    }[op]
+    x = np.array(bad, np.int32)
+    inputs: dict[str, np.ndarray] = {"x": x}
+    if runtime_axis:
+        inputs["axes"] = np.array([0], np.int64)
+    node = helper.make_node(op, list(inputs), ["out"])
+    compiled = _compile(tmp_path, [node], inputs, {"out": T.INT32}, (1,))
+    with pytest.raises(HarnessError, match="status 1"):
+        compiled.run(inputs)
+    x[:] = good
+    np.testing.assert_array_equal(compiled.run(inputs)["out"], [expected])
+    if op == "ReduceLogSum":
+        x[:] = 0
+        with pytest.raises(HarnessError, match="status 1"):
+            compiled.run(inputs)
+
+
+@pytest.mark.parametrize("name", ["int32", "uint32", "int64", "uint64"])
+def test_integer_log_sum_exp_uses_the_full_width_difference(
+    tmp_path: Path, name: str
+) -> None:
+    dtype = np.dtype(name)
+    limits = np.iinfo(dtype)
+    x = np.array([limits.min, limits.max, limits.max - 1], dtype)
+    inputs = {"x": x}
+    node = helper.make_node("ReduceLogSumExp", ["x"], ["out"])
+    kind = helper.np_dtype_to_tensor_dtype(dtype)
+    compiled = _compile(tmp_path, [node], inputs, {"out": kind}, (1,))
+    np.testing.assert_array_equal(
+        compiled.run(inputs)["out"], np.array([limits.max], dtype)
+    )
+    x[:] = limits.max
+    with pytest.raises(HarnessError, match="status 1"):
+        compiled.run(inputs)
+
+
+@pytest.mark.parametrize(("opset", "expected"), [(13, 8192), (18, 8193)])
+def test_integer_euclidean_norm_respects_sqrt_precision(
+    tmp_path: Path, opset: int, expected: int
+) -> None:
+    # The sum of squares is 8193² - 1. ReduceL2-18 takes the root in float32.
+    inputs = {"x": np.array([8192, 128], np.int32)}
+    node = helper.make_node("ReduceL2", ["x"], ["out"])
+    compiled = _compile(tmp_path, [node], inputs, {"out": T.INT32}, (1,), opset)
+    np.testing.assert_array_equal(compiled.run(inputs)["out"], [expected])
+
+
+@pytest.mark.parametrize("op", ["ReduceLogSum", "ReduceLogSumExp"])
+def test_integer_empty_logarithmic_group_is_undefined(tmp_path: Path, op: str) -> None:
+    inputs = {"x": np.empty(0, np.uint32)}
+    node = helper.make_node(op, ["x"], ["out"])
+    compiled = _compile(tmp_path, [node], inputs, {"out": T.UINT32}, (1,))
+    with pytest.raises(HarnessError, match="status 1"):
+        compiled.run(inputs)
+
+
 _SANITIZE = "-fsanitize=undefined,float-cast-overflow"
 
 
@@ -285,3 +351,9 @@ if __name__ == "__main__":
             test_integer_reductions_preserve_element_width(directory, dtype_name)
         for dtype_name in ("int64", "uint64"):
             test_integer_singleton_mean_preserves_extrema(directory, dtype_name)
+        for op in ("ReduceL2", "ReduceLogSum", "ReduceLogSumExp"):
+            test_integer_reductions_guard_invalid_results(directory, op, True)
+        for dtype_name in ("int32", "uint32", "int64", "uint64"):
+            test_integer_log_sum_exp_uses_the_full_width_difference(
+                directory, dtype_name
+            )

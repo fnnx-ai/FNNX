@@ -24,6 +24,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
     HALF_TYPES,
     UNSIGNED_TYPES,
     c_type,
+    element_bits,
     numpy_dtype_name,
 )
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
@@ -71,7 +72,7 @@ _EXTREMUM_INPUT_VERSIONS = (18, 20)
 _ARG_VERSIONS = (1, 11, 12, 13)
 
 _REDUCE_TEMPLATE = Template("""\
-static void $name(
+static $returns $name(
     $element* out,
     const $element* in,
 $parameters)
@@ -85,15 +86,15 @@ $parameters)
                 + $offset(index, reduced_rank, reduced_shape, reduced_strides)];
             total = ($element)($combine);
         }
-        out[group] = $result;
-    }
+$check        out[group] = $result;
+    }$finish
 }""")
 
 # LogSumExp is the one reduction that reads its group twice: the largest element is
 # subtracted from every exponent so that no term overflows, and added back afterwards, which
 # is how the reference evaluator computes it too.
 _LOG_SUM_EXP_TEMPLATE = Template("""\
-static void $name(
+static $returns $name(
     $element* out,
     const $element* in,
 $parameters)
@@ -111,10 +112,10 @@ $infinite_limit
         for (index = 0; index < group_size; ++index) {
             const $element x = in[base
                 + $offset(index, reduced_rank, reduced_shape, reduced_strides)];
-            total += exp$suffix(($accumulator)(x - largest));
+            total += exp$suffix($difference);
         }
-        out[group] = ($element)(log$suffix(total) + ($accumulator)largest);
-    }
+$store
+    }$finish
 }""")
 
 _RUNTIME_AXES_TEMPLATE = Template("""\
@@ -158,9 +159,8 @@ static int $name(
         strides[pos] = stride;
         stride *= shape[i];
     }
-    $kernel(out, in, groups, group_size, kept_rank, sizes, strides,
-        count, sizes + kept_rank, strides + kept_rank);
-    return 0;
+    $prefix$kernel(out, in, groups, group_size, kept_rank, sizes, strides,
+        count, sizes + kept_rank, strides + kept_rank);$finish
 }""")
 
 _ARG_TEMPLATE = Template("""\
@@ -250,13 +250,11 @@ def _square_sum_fold(context: NodeContext) -> Fold:
 
 
 def _euclidean_fold(context: NodeContext) -> Fold:
-    return Fold(
-        identity="$zero", combine="total + x * x", result=_libm(context, "sqrt")
-    )
+    return arithmetic_fold(context, term="x * x", result=_libm(context, "sqrt"))
 
 
 def _log_sum_fold(context: NodeContext) -> Fold:
-    return Fold(identity="$zero", combine="total + x", result=_libm(context, "log"))
+    return arithmetic_fold(context, result=_libm(context, "log"))
 
 
 def _extremum_fold(context: NodeContext, *, largest: bool) -> Fold:
@@ -300,15 +298,20 @@ def _absolute(context: NodeContext) -> str:
     return "((x < $zero) ? 0u - (uintmax_t)x : (uintmax_t)x)"
 
 
-def _libm(context: NodeContext, function: str) -> str:
-    """A libm call on the accumulator, taken in double for the integer families.
+def _checked_math(context: NodeContext) -> bool:
+    return (
+        context.node.op_type in {"ReduceL2", "ReduceLogSum", "ReduceLogSumExp"}
+        and context.require_output(0).elem_type not in FLOAT_TYPES
+    )
 
-    numpy evaluates these in floating point whatever the tensor holds and casts the result
-    back, so an integer reduction rounds once, on the way out.
-    """
+
+def _libm(context: NodeContext, function: str) -> str:
     elem_type = context.require_output(0).elem_type
     if elem_type in FLOAT_TYPES:
         return f"{function}{math_suffix(elem_type)}(total)"
+    # The ReduceL2-18 function casts the sum of squares to FLOAT before Sqrt.
+    if function == "sqrt" and context.since_version >= 18:
+        return "($element)sqrtf((float)total)"
     return f"($element){function}((double)total)"
 
 
@@ -330,8 +333,20 @@ def _fold_kernel(context: NodeContext, *, recipe: Recipe) -> Kernel:
     fold = recipe(context)
     offset = offset_helper(context.prefix)
     name = kernel_name(context, numpy_dtype_name(result.elem_type))
+    checked = _checked_math(context)
+    check = ""
+    if checked:
+        # Nonnegative sqrt and positive log both fit the original 32/64-bit
+        # type. A negative wrapped sum of squares has no integer square root.
+        if context.node.op_type == "ReduceLogSum":
+            check = "        if (total <= 0) return 1;\n"
+        elif result.elem_type not in UNSIGNED_TYPES:
+            check = "        if (total < 0) return 1;\n"
     definition = _REDUCE_TEMPLATE.substitute(
         name=name,
+        returns="int" if checked else "void",
+        check=check,
+        finish="\n    return 0;" if checked else "",
         element=c_type(result.elem_type),
         parameters=GROUP_PARAMETERS,
         offset=offset.name,
@@ -349,8 +364,32 @@ def _log_sum_exp_kernel(context: NodeContext) -> Kernel:
     largest = combiner(context, elem_type, largest=True)
     offset = offset_helper(context.prefix)
     name = kernel_name(context, numpy_dtype_name(elem_type))
+    suffix = math_suffix(elem_type) if floating else ""
+    difference = f"({accumulator})(x - largest)"
+    store = f"        out[group] = ({accumulator})(log{suffix}(total) + ({accumulator})largest);"
+    if not floating:
+        # The exact gap can span the full unsigned width. Add only the
+        # integral correction to largest, preserving even INT64_MAX.
+        difference = "-(double)((uintmax_t)largest - (uintmax_t)x)"
+        signed = elem_type not in UNSIGNED_TYPES
+        maximum = f"{'' if signed else 'U'}INT{element_bits(elem_type)}_MAX"
+        adjustment = (
+            "        if (largest < -increment && delta > increment) ++increment;\n"
+            if signed
+            else ""
+        )
+        store = f"""        if (!group_size) return 1;
+        const double delta = log(total);
+        if (!(delta >= 0.0 && delta < INT32_MAX)) return 1;
+        int32_t increment = (int32_t)delta;
+{adjustment}        if (largest > {maximum} - increment) return 1;
+        out[group] = largest + increment;"""
     definition = _LOG_SUM_EXP_TEMPLATE.substitute(
         name=name,
+        returns="void" if floating else "int",
+        finish="" if floating else "\n    return 0;",
+        difference=difference,
+        store=store,
         element=c_type(elem_type),
         parameters=GROUP_PARAMETERS,
         offset=offset.name,
@@ -360,7 +399,7 @@ def _log_sum_exp_kernel(context: NodeContext) -> Kernel:
         accumulator_zero=scalar_literal(
             0, elem_type if floating else TensorProto.DOUBLE
         ),
-        suffix=math_suffix(elem_type) if floating else "",
+        suffix=suffix,
         infinite_limit=(
             "        if (isinf(largest)) { out[group] = largest; continue; }"
             if floating
@@ -438,8 +477,14 @@ def _runtime_axes(context: NodeContext, build: KernelBuilder) -> NodeEmission:
 
     kernel, helpers = build(context)
     name = f"{kernel.name}_axes_{rank}"
+    checked = _checked_math(context)
     definition = _RUNTIME_AXES_TEMPLATE.substitute(
-        name=name, element=c_type(result.elem_type), rank=rank, kernel=kernel.name
+        name=name,
+        element=c_type(result.elem_type),
+        rank=rank,
+        kernel=kernel.name,
+        prefix="return " if checked else "",
+        finish="" if checked else "\n    return 0;",
     )
     arguments = [
         result.expr,
@@ -476,12 +521,13 @@ def _reduce(
     verify_shape(context, result, expected)
 
     kernel, helpers = build(context)
-    return NodeEmission(
-        functions=(*helpers, kernel),
-        statements=(
-            call_kernel(kernel.name, [result.expr, source.expr, *grouping.arguments]),
-        ),
+    args = [result.expr, source.expr, *grouping.arguments]
+    call = (
+        checked_call(context, kernel.name, args)
+        if _checked_math(context)
+        else call_kernel(kernel.name, args)
     )
+    return NodeEmission(functions=(*helpers, kernel), statements=(call,))
 
 
 def _arg_extremum(context: NodeContext, *, largest: bool) -> NodeEmission:

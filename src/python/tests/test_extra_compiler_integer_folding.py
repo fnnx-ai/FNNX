@@ -131,3 +131,19 @@ def test_constant_singleton_mean_preserves_low_bits(tmp_path: Path, name: str) -
         tmp_path, "ReduceMean", [x], helper.np_dtype_to_tensor_dtype(dtype)
     )
     np.testing.assert_array_equal(model.run()["out"], x)
+
+
+@pytest.mark.parametrize(
+    ("op", "values"),
+    [
+        ("ReduceL2", [50000, 0]),
+        ("ReduceLogSum", [0, 0]),
+        ("ReduceLogSumExp", [2**31 - 1] * 3),
+    ],
+)
+def test_constant_integer_reductions_preserve_failure(
+    tmp_path: Path, op: str, values: list[int]
+) -> None:
+    model = _constant(tmp_path, op, [np.array(values, np.int32)], T.INT32)
+    with pytest.raises(HarnessError, match="status 1"):
+        model.run()

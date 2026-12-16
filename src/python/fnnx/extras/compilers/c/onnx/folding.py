@@ -655,10 +655,24 @@ def _evaluate(
         if (
             normalize_domain(node.domain) == STANDARD_DOMAIN
             and node.op_type
-            in {"Div", "Pow", "Gemm", "ConvInteger", "QLinearConv", "ReduceMean"}
+            in {
+                "Div",
+                "Pow",
+                "Gemm",
+                "ConvInteger",
+                "QLinearConv",
+                "ReduceMean",
+                "ReduceL2",
+                "ReduceLogSum",
+                "ReduceLogSumExp",
+            }
             and inputs
             and helper.tensor_dtype_to_np_dtype(inputs[0].data_type).kind in "iu"
         ):
+            if node.op_type in {"ReduceL2", "ReduceLogSum", "ReduceLogSumExp"}:
+                # The evaluator can silently cast NaN or infinity to an
+                # integer. Keep the native domain and narrowing checks.
+                return None
             if node.op_type == "Div":
                 # Some evaluators divide in float first. Correct floor division
                 # toward zero without losing any low bits of the quotient.
