@@ -1101,8 +1101,7 @@ class StaticVerificationTest(unittest.TestCase):
 
     def test_unsupported_element_types_name_the_tensor_and_type(self):
         for elem_type in (
-            TensorProto.FLOAT16,
-            TensorProto.BFLOAT16,
+            TensorProto.COMPLEX128,
             TensorProto.STRING,
             TensorProto.COMPLEX64,
         ):
@@ -1129,7 +1128,7 @@ class StaticVerificationTest(unittest.TestCase):
             [_tensor("x", TensorProto.FLOAT, [2, 2])],
             [_unshaped("y")],
             initializer=[
-                onnx.numpy_helper.from_array(np.ones((2, 2), dtype=np.float16), "w")
+                onnx.numpy_helper.from_array(np.full((2, 2), "1", dtype=object), "w")
             ],
         )
 
@@ -1138,7 +1137,7 @@ class StaticVerificationTest(unittest.TestCase):
 
         message = str(ctx.exception)
         self.assertIn("initializer `w`", message)
-        self.assertIn("FLOAT16", message)
+        self.assertIn("STRING", message)
 
     def test_non_tensor_io_is_rejected(self):
         sequence = helper.make_value_info(
@@ -1392,10 +1391,10 @@ class ElementTypeTest(unittest.TestCase):
             self.assertEqual(dtypes.c_type(elem_type), c_type)
 
     def test_unsupported_type_raises_and_names_the_type(self):
-        self.assertFalse(dtypes.is_supported(TensorProto.FLOAT16))
+        self.assertFalse(dtypes.is_supported(TensorProto.COMPLEX128))
         with self.assertRaises(CompileError) as ctx:
-            dtypes.c_type(TensorProto.FLOAT16)
-        self.assertIn("FLOAT16", str(ctx.exception))
+            dtypes.c_type(TensorProto.COMPLEX128)
+        self.assertIn("COMPLEX128", str(ctx.exception))
 
 
 if __name__ == "__main__":

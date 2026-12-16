@@ -7,7 +7,12 @@ from collections.abc import Container, Mapping
 from onnx import GraphProto, ModelProto, NodeProto, TypeProto
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import element_type_name, is_supported
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    STORAGE_TYPES,
+    element_type_name,
+    is_supported,
+    supports_storage,
+)
 from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
 from fnnx.extras.compilers.c.onnx.shapes import (
     graph_label,
@@ -71,6 +76,18 @@ def _verify_node(
     constants: Container[str],
     types: Mapping[str, TypeProto],
 ) -> None:
+    if not supports_storage(node, types):
+        name = next(
+            name
+            for name in (*node.input, *node.output)
+            if name in types and types[name].tensor_type.elem_type in STORAGE_TYPES
+        )
+        dtype = element_type_name(types[name].tensor_type.elem_type)
+        raise CompileError(
+            f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` cannot apply "
+            f"`{node.op_type}` to tensor `{name}` of element type `{dtype}`; "
+            "the C compiler only supports storage and conversion for that type."
+        )
     domain = normalize_domain(node.domain)
     if domain != "":
         return

@@ -776,9 +776,9 @@ def test_manifest_dynamic_attributes_do_not_gate_compilation(tmp_path):
             id="runtime-strings",
         ),
         pytest.param(
-            _manifest_tensor("x") | {"dtype": "Array[float16]"},
-            "element type `float16`.*does not support",
-            id="float16",
+            _manifest_tensor("x") | {"dtype": "Array[complex64]"},
+            "element type `complex64`.*does not support",
+            id="complex64",
         ),
     ],
 )

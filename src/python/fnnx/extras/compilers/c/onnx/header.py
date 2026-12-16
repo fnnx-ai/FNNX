@@ -14,7 +14,12 @@ from fnnx.extras.compilers.c.onnx.codegen import (
     Program,
     StaticBuffer,
 )
-from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_size, numpy_dtype_name
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    STORAGE_TYPES,
+    c_type,
+    element_size,
+    numpy_dtype_name,
+)
 from fnnx.extras.compilers.c.onnx.emit import (
     INVALID_ARGUMENT_STATUS,
     comment_safe,
@@ -411,8 +416,11 @@ def _kernel_definitions(program: Program) -> list[str]:
 
 def _literals(buffer: StaticBuffer) -> Iterator[str]:
     assert buffer.tensor is not None
-    values = to_array(buffer.tensor).reshape(-1).tolist()
-    return (scalar_literal(value, buffer.elem_type) for value in values)
+    values = to_array(buffer.tensor).reshape(-1)
+    if buffer.elem_type in STORAGE_TYPES:
+        bits = values.view(f"u{values.itemsize}")
+        return (f"{int(value)}u" for value in bits)
+    return (scalar_literal(value, buffer.elem_type) for value in values.tolist())
 
 
 def _buffer_comment(role: str, buffer: StaticBuffer) -> str:

@@ -31,7 +31,7 @@ from fnnx.extras.compilers.c.onnx.codegen import (
     build_program,
     reserve_dim_parameters,
 )
-from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES, numpy_dtype_name
+from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES, STORAGE_TYPES, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.emit import UniqueNames, sanitize_identifier
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model
 from fnnx.extras.compilers.c.onnx.kernels import CFunction
@@ -63,9 +63,9 @@ NDJSON_CONTENT_TYPE = "NDJSON"
 
 _ARRAY_DTYPE = re.compile(r"^Array\[(.+)\]$")
 
-# The FNNX element names the artifact has a C type for. An `Array[...]` of anything else —
-# a float16, a runtime string — is a compile error naming the entry that asks for it.
-ELEMENT_TYPES = {numpy_dtype_name(elem_type): elem_type for elem_type in C_TYPES}
+ELEMENT_TYPES = {
+    numpy_dtype_name(elem_type): elem_type for elem_type in (*C_TYPES, *STORAGE_TYPES)
+}
 
 
 def compile_bundle(

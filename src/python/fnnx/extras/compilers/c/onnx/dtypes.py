@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from onnx import TensorProto, helper
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from onnx import NodeProto, TensorProto, TypeProto, helper
 
 from fnnx.extras.compilers.c.errors import CompileError
 
@@ -21,6 +24,86 @@ C_TYPES: dict[int, str] = {
     TensorProto.UINT64: "uint64_t",
     TensorProto.BOOL: "uint8_t",
 }
+
+
+@dataclass(frozen=True)
+class BinaryFormat:
+    bits: int
+    fraction: int
+    bias: int
+    largest: int
+    has_infinity: bool = False
+    unsigned_zero: bool = False
+
+
+# Earlier ONNX releases either lack the type or expose a different numpy
+# representation. Only register types whose raw storage round-trips by dtype name.
+_FORMATS = {
+    "FLOAT16": BinaryFormat(16, 10, 15, 0x7BFF, has_infinity=True),
+    "BFLOAT16": BinaryFormat(16, 7, 127, 0x7F7F, has_infinity=True),
+    "FLOAT8E4M3FN": BinaryFormat(8, 3, 7, 0x7E),
+    "FLOAT8E4M3FNUZ": BinaryFormat(8, 3, 8, 0x7F, unsigned_zero=True),
+    "FLOAT8E5M2": BinaryFormat(8, 2, 15, 0x7B, has_infinity=True),
+    "FLOAT8E5M2FNUZ": BinaryFormat(8, 2, 16, 0x7F, unsigned_zero=True),
+    "FLOAT4E2M1": BinaryFormat(4, 1, 1, 0x7),
+}
+BINARY_FORMATS: dict[int, BinaryFormat] = {
+    code: fmt
+    for name, fmt in _FORMATS.items()
+    if (code := getattr(TensorProto, name, None)) is not None
+    and helper.tensor_dtype_to_np_dtype(code).name.startswith(("float", "bfloat"))
+    and helper.tensor_dtype_to_np_dtype(code).itemsize == (fmt.bits + 7) // 8
+}
+
+# Sub-byte elements use a byte each in memory, like numpy_helper.to_array.
+SUBBYTE_INTS: dict[int, tuple[int, bool]] = {
+    code: (width, signed)
+    for width in (2, 4)
+    for signed in (True, False)
+    if (code := getattr(TensorProto, f"{'' if signed else 'U'}INT{width}", None))
+    is not None
+    and helper.tensor_dtype_to_np_dtype(code).name.endswith(str(width))
+}
+
+# These C types carry the encoding only. Using them directly for arithmetic
+# would silently treat a floating-point operand as an unsigned integer.
+STORAGE_TYPES = {
+    code: "uint16_t" if fmt.bits == 16 else "uint8_t"
+    for code, fmt in BINARY_FORMATS.items()
+} | dict.fromkeys(SUBBYTE_INTS, "uint8_t")
+_STORAGE_OPS = frozenset(
+    {
+        "BitCast",
+        "Cast",
+        "CastLike",
+        "Concat",
+        "Expand",
+        "Flatten",
+        "Gather",
+        "GatherElements",
+        "Identity",
+        "Reshape",
+        "Shape",
+        "Size",
+        "Slice",
+        "Split",
+        "Squeeze",
+        "Tile",
+        "Transpose",
+        "Unsqueeze",
+        "Where",
+    }
+)
+
+
+def supports_storage(node: NodeProto, types: Mapping[str, TypeProto]) -> bool:
+    if node.domain in ("", "ai.onnx") and node.op_type in _STORAGE_OPS:
+        return True
+    return not any(
+        name in types and types[name].tensor_type.elem_type in STORAGE_TYPES
+        for name in (*node.input, *node.output)
+    )
+
 
 # The floating-point element types: the ones whose kernels have to reckon with NaN and
 # signed zero, and whose arithmetic differs from the integer families'.
@@ -41,13 +124,13 @@ UNSIGNED_TYPES = frozenset(
 
 def element_type_name(elem_type: int) -> str:
     try:
-        return TensorProto.DataType.Name(elem_type)
+        return str(TensorProto.DataType.Name(elem_type))
     except ValueError:
         return f"UNKNOWN({elem_type})"
 
 
 def is_supported(elem_type: int) -> bool:
-    return elem_type in C_TYPES
+    return elem_type in C_TYPES or elem_type in STORAGE_TYPES
 
 
 def numpy_dtype_name(elem_type: int) -> str:
@@ -59,12 +142,23 @@ def element_size(elem_type: int) -> int:
     return helper.tensor_dtype_to_np_dtype(elem_type).itemsize
 
 
+def element_bits(elem_type: int) -> int:
+    """The ONNX bit width, which can be smaller than its byte-aligned storage."""
+    if elem_type in SUBBYTE_INTS:
+        return SUBBYTE_INTS[elem_type][0]
+    if elem_type in BINARY_FORMATS:
+        return BINARY_FORMATS[elem_type].bits
+    return 8 * element_size(elem_type)
+
+
 def c_type(elem_type: int) -> str:
+    if elem_type in STORAGE_TYPES:
+        return STORAGE_TYPES[elem_type]
     try:
         return C_TYPES[elem_type]
     except KeyError:
         raise CompileError(
             f"Element type `{element_type_name(elem_type)}` is not supported by the C "
             f"compiler; supported types are "
-            f"{', '.join(sorted(element_type_name(t) for t in C_TYPES))}."
+            f"{', '.join(sorted(element_type_name(t) for t in (*C_TYPES, *STORAGE_TYPES)))}."
         ) from None

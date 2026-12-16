@@ -16,6 +16,7 @@ import tempfile
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from importlib import import_module
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
@@ -297,7 +298,7 @@ class _Entrypoint:
                         f"axis {axis}, which is not {factor} times a size of runtime "
                         f"dimension `{dim.name}`."
                     )
-                return size
+                return int(size)
         raise HarnessError(
             f"{self.label}: no input's shape depends on runtime dimension "
             f"`{dim.name}`, so its size has to be passed as `dims={{'{dim.name}': ...}}`."
@@ -321,13 +322,26 @@ class _Entrypoint:
         return numpy.ascontiguousarray(array)
 
 
+def _numpy_dtype(name: str) -> numpy.dtype[Any]:
+    try:
+        return numpy.dtype(name)
+    except TypeError:
+        # Imported by ONNX during export, but an artifact can be loaded standalone.
+        if find_spec("ml_dtypes") is not None:
+            import_module("ml_dtypes")
+            return numpy.dtype(name)
+        raise HarnessError(
+            f"Unknown numpy dtype `{name}`. Reduced precision artifacts require ml_dtypes."
+        ) from None
+
+
 def _tensor_specs(
     descriptions: Sequence[Mapping[str, Any]],
 ) -> tuple[TensorSpec, ...]:
     return tuple(
         TensorSpec(
             name=description["name"],
-            dtype=numpy.dtype(description["dtype"]),
+            dtype=_numpy_dtype(description["dtype"]),
             shape=tuple(description["shape"]),
             axes=_axes(description.get("runtime_shape")),
         )
