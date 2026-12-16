@@ -15,6 +15,7 @@ from fnnx.extras.compilers.c.onnx.ops import (  # noqa: F401
     linear_attention,
     logic,
     loss,
+    mel,
     ml,
     nms,
     normalization,

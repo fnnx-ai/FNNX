@@ -5930,6 +5930,23 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         operand_types={1: TensorProto.INT64, 2: TensorProto.INT64},
         constant_operands=(1, 2),
     ),
+    ("", "MelWeightMatrix"): Sweep(
+        Kind.ACCUMULATING,
+        (
+            Variant(
+                "even", ((),) * 5, values={0: 12, 1: 128, 2: 16000, 3: 50, 4: 7600}
+            ),
+            Variant(
+                "odd",
+                ((),) * 5,
+                {"output_datatype": TensorProto.DOUBLE},
+                values={0: 7, 1: 65, 2: 22050, 3: 200, 4: 11000},
+                operand_types={3: TensorProto.DOUBLE, 4: TensorProto.DOUBLE},
+            ),
+        ),
+        operand_types={3: TensorProto.FLOAT, 4: TensorProto.FLOAT},
+        constant_operands=(0, 1),
+    ),
     ("", "STFT"): Sweep(
         Kind.ACCUMULATING,
         _STFT_VARIANTS,

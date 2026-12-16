@@ -881,7 +881,7 @@ class StaticVerificationTest(unittest.TestCase):
             (
                 "MelWeightMatrix",
                 ["n", "n", "n", "f", "f"],
-                [_tensor("y", TensorProto.FLOAT, [5, 8])],
+                [_tensor("y", TensorProto.FLOAT, [None, 8])],
                 {},
             ),
             (

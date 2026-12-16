@@ -190,6 +190,7 @@ _CHECKED_LAYOUTS = frozenset(
         "Range",
         "AffineGrid",
         "Col2Im",
+        "MelWeightMatrix",
         "DFT",
         "STFT",
     }
