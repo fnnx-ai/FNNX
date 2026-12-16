@@ -6664,12 +6664,17 @@ def test_a_narrowed_softmax_precision_emits_a_scorer_of_its_own(tmp_path):
     ]
 
 
-def test_a_boolean_mask_emits_a_bias_of_its_own(tmp_path):
+@requires_c_compiler
+def test_a_boolean_mask_emits_a_bias_of_its_own(tmp_path: Path) -> None:
     """The two mask forms are different expressions over a differently typed operand."""
     model = _model(
         [
-            helper.make_node("Attention", ["q", "k", "v", "f"], ["y"], name="additive"),
-            helper.make_node("Attention", ["q", "k", "v", "b"], ["z"], name="boolean"),
+            helper.make_node(
+                "Attention", ["q", "k", "v", "f"], ["y"], name="additive", is_causal=1
+            ),
+            helper.make_node(
+                "Attention", ["q", "k", "v", "b"], ["z"], name="boolean", is_causal=1
+            ),
         ],
         [
             _tensor("q", TensorProto.FLOAT, (1, 2, 2, 4)),
@@ -6682,13 +6687,22 @@ def test_a_boolean_mask_emits_a_bias_of_its_own(tmp_path):
         opset=_TRANSFORMER_OPSET,
     )
 
-    report, header = _compile(model, tmp_path)
-
-    assert len(_attention_kernels(report)) == 2
-    assert len(_attention_kernels(report, "bias")) == 2
-    # The NaN a boolean mask turns an entry that does take part into under `is_causal`;
-    # the additive form has no such value anywhere in it.
-    assert header.count("(causal ? (double)NAN : 0.0) : -INFINITY;") == 1
+    artifact = compile_onnx(model, tmp_path)
+    assert len(_attention_kernels(artifact.report)) == 2
+    assert len(_attention_kernels(artifact.report, "bias")) == 2
+    mask = np.array([[True, True, True], [False, False, False]])
+    values = np.arange(24, dtype=np.float32).reshape(1, 2, 3, 4)
+    result = artifact.load().run(
+        q=np.zeros((1, 2, 2, 4), dtype=np.float32),
+        k=np.zeros_like(values),
+        v=values,
+        f=np.where(mask, 0, -np.inf).astype(np.float32),
+        b=mask,
+    )
+    expected = values[:, :, :2].copy()
+    expected[:, :, 1] = 0
+    for name in ("y", "z"):
+        np.testing.assert_array_equal(result[name], expected)
 
 
 def test_the_caches_are_written_only_where_the_node_asks_for_them(tmp_path):
@@ -6869,12 +6883,14 @@ def test_a_position_the_cache_has_no_row_for_is_reported(tmp_path):
             {},
             "reads `attn_mask` along 4 key position(s), but the node attends 3",
         ),
-        # The reference takes the triangle's extent from the mask's own query axis, so a
-        # mask with no such axis is a node it cannot evaluate at all.
         (
-            {"attn_mask": (TensorProto.FLOAT, (3,))},
+            {
+                "nonpad_kv_seqlen": (TensorProto.INT64, (1,)),
+                "past_key": (TensorProto.FLOAT, (1, 2, 1, 4)),
+                "past_value": (TensorProto.FLOAT, (1, 2, 1, 4)),
+            },
             {"is_causal": 1},
-            "the triangle's extent from the mask's own query axis",
+            "nonpad_kv_seqlen cannot accompany cache tensors",
         ),
     ],
 )

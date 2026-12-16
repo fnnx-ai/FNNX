@@ -4089,9 +4089,46 @@ _ATTENTION_ATTRIBUTE_VARIANTS = (
     ),
 )
 
+
+def _attention_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    """Apply ONNX 1.23 masking errata independently of older evaluators."""
+    node = model.graph.node[0]
+    q, k, v = (feeds[name] for name in node.input[:3])
+    mask = feeds.get(node.input[3]) if len(node.input) > 3 else None
+    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    causal = bool(attrs.get("is_causal"))
+    if mask is None or not (
+        causal or mask.dtype == np.bool_ or np.isneginf(mask).any()
+    ):
+        return list(ReferenceEvaluator(model).run(None, dict(feeds)))
+
+    # These variants isolate mask composition on rank-4 inputs.
+    assert q.ndim == 4 and len(node.output) == 1 and set(attrs) <= {"is_causal"}
+    past = 0
+    if len(node.input) > 4 and node.input[4]:
+        past = feeds[node.input[4]].shape[2]
+        k = np.concatenate((feeds[node.input[4]], k), axis=2)
+        v = np.concatenate((feeds[node.input[5]], v), axis=2)
+    query_rows = np.arange(q.shape[2])[:, None]
+    keys = np.arange(k.shape[2])
+    bias = np.where(mask, 0.0, -np.inf) if mask.dtype == np.bool_ else mask
+    frontier = query_rows + past
+    if len(node.input) > 6 and node.input[6]:
+        valid = feeds[node.input[6]][:, None, None, None]
+        bias = np.where(keys < valid, bias, -np.inf)
+        frontier = query_rows + valid - q.shape[2]
+    if causal:
+        bias = np.where(keys <= frontier, bias, -np.inf)
+    scores = q @ k.swapaxes(-1, -2) / np.sqrt(q.shape[3]) + bias
+    empty = np.all(np.isneginf(bias), axis=-1, keepdims=True)
+    scores = np.where(empty, 0.0, scores)
+    exps = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    weights = np.where(empty, 0.0, exps / exps.sum(axis=-1, keepdims=True))
+    return [(weights @ v).astype(q.dtype)]
+
+
 # The mask families. A mask shorter than the key axis is padded out with -inf rather than
-# broadcast, and every axis before that one broadcasts; a boolean mask is a different
-# expression again, and a different one under `is_causal` than without it.
+# broadcast, and every axis before that one broadcasts. Boolean True allows an entry.
 _ATTENTION_MASK_VARIANTS = (
     Variant("mask_2d", (*_attention_4d(), (_ATTENTION_Q, _ATTENTION_KV))),
     Variant("mask_padded", (*_attention_4d(), (_ATTENTION_Q, 2))),
@@ -4129,18 +4166,13 @@ _ATTENTION_MASK_VARIANTS = (
         ),
         operand_types={3: TensorProto.BOOL},
     ),
-    # A True entry becomes `0 * -inf` here, which is the NaN that poisons its whole row.
     Variant(
         "mask_bool_causal",
         (*_attention_4d(), (_ATTENTION_Q, _ATTENTION_KV)),
         {"is_causal": 1},
         operand_types={3: TensorProto.BOOL},
     ),
-    # The reference adds the causal triangle *into* the mask before broadcasting it, so a
-    # mask carrying one row on the query axis — the padding mask a decoder passes alongside
-    # `is_causal` — takes the triangle's first row for every query position rather than one
-    # row each. Every rank that can carry a singleton there is swept, since which axis the
-    # 1 sits on is what the addressing has to read it off.
+    # Broadcasting a single mask row must not collapse the causal frontier.
     Variant(
         "mask_causal_one_row_2d",
         (*_attention_4d(), (1, _ATTENTION_KV)),
@@ -6534,6 +6566,7 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         Kind.ACCUMULATING,
         _ATTENTION_VARIANTS,
         operand_types={6: TensorProto.INT64},
+        oracle=_attention_outputs,
     ),
     # RotaryEmbedding computes two products and one sum per rotated pair, in the order the
     # reference writes them, so the float edges are compared rather than left out: arithmetic,

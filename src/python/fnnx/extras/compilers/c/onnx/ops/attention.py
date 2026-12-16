@@ -36,10 +36,6 @@ RotaryEmbedding rotates `rotary_embedding_dim / 2` coordinate pairs per (batch i
 position, head) and copies the tail beyond them through unchanged. Which two lanes a pair
 is, and where the rotated pair is written back, is the whole of what `interleaved` changes,
 so that too is an argument rather than a second kernel.
-
-Where the reference evaluator and the schema prose disagree, the reference is what is
-compiled — both test suites take their expected values from it — and every place that
-happens is commented below.
 """
 
 from __future__ import annotations
@@ -96,12 +92,9 @@ _OUTPUT_MODES = (0, 1, 2, 3)
 # Attention
 # --------------------------------------------------------------------------------------
 
-# The bias added to one score. `attn_mask`'s last axis is the key positions, and ONNX pads it
-# out to the total key length rather than broadcasting it, so it is addressed here while
-# every axis before it arrives as a broadcast stride. The causal offset is the strict upper
-# triangle of the columns from `past_seq` on, which is where the reference's `np.triu(..., 1)`
-# lands, and `nonpad_kv_seqlen` masks off every column at or past a batch item's own length.
-# `causal_stride` is which row of that triangle a query row reads: see `_causal_row_stride`.
+# Attention-23/24 errata in ONNX 1.23 apply the causal frontier independently
+# of the broadcast mask. For an external cache, j <= i + (valid - q_seq)
+# is written as q_seq - i <= valid - j to handle negative offsets safely.
 _BIAS_TEMPLATE = Template("""\
 static double $name(
     const $mask* mask,
@@ -114,7 +107,7 @@ static double $name(
     size_t column,
     size_t past_seq,
     int causal,
-    size_t causal_stride)
+    size_t q_seq)
 {
     double bias = 0.0;
     if (mask != NULL) {
@@ -122,11 +115,12 @@ static double $name(
             item * strides[0] + head * strides[1] + row * strides[2];
 $read
     }
-    if (causal && column >= past_seq
-        && column - past_seq > row * causal_stride) {
-        bias += -INFINITY;
-    }
-    if (nonpad != NULL && (int64_t)column >= nonpad[item]) {
+    if (nonpad != NULL) {
+        if (nonpad[item] <= 0 || column >= (uint64_t)nonpad[item]
+            || (causal && q_seq - row > (uint64_t)nonpad[item] - column)) {
+            bias += -INFINITY;
+        }
+    } else if (causal && column >= past_seq && column - past_seq > row) {
         bias += -INFINITY;
     }
     return bias;
@@ -137,14 +131,9 @@ $read
 _ADDITIVE_MASK = Template("""\
         bias = column < mask_len ? (double)$value : -INFINITY;""")
 
-# A boolean mask marks the entries that take part. The reference evaluator writes the two
-# cases as different expressions — `(1 - mask) * -inf` under `is_causal`, `(1 - mask)` with
-# its ones replaced by -inf otherwise — and the first turns an entry that *does* take part
-# into `0 * -inf`, which is a NaN that then poisons its whole softmax row. That asymmetry is
-# not in the prose; it is what the oracle computes, so it is what is compiled.
 _BOOLEAN_MASK = """\
         const int taken = column < mask_len && mask[base + column] != 0;
-        bias = taken ? (causal ? (double)NAN : 0.0) : -INFINITY;"""
+        bias = taken ? 0.0 : -INFINITY;"""
 
 # One query row against every key position: the scaled dot products, the softcap, the bias,
 # the softmax, and the value rows read back through it. `scale` is already the square root
@@ -180,7 +169,6 @@ static void $name(
     double scale,
     double softcap,
     int causal,
-    size_t causal_stride,
     int mode)
 {
     const size_t total = past_seq + kv_seq;
@@ -199,6 +187,7 @@ static void $name(
                 const $element* q_row = q_head + row * q_strides[2];
                 const size_t reported =
                     ((item * q_heads + head) * q_seq + row) * total;
+                int masked = 1;
                 $soft largest = -INFINITY;
                 $soft weight = $soft_zero;
                 for (column = 0; column < total; ++column) {
@@ -216,17 +205,29 @@ static void $name(
                     if (qk_out != NULL && mode <= 1) {
                         qk_out[reported + column] = $stored_score;
                     }
-                    score += $bias(mask, mask_strides, mask_len, nonpad,
-                        item, head, row, column, past_seq, causal, causal_stride);
+                    const double bias = $bias(mask, mask_strides, mask_len, nonpad,
+                        item, head, row, column, past_seq, causal, q_seq);
+                    if (bias != -INFINITY) masked = 0;
+                    score += bias;
                     if (qk_out != NULL && mode == 2) {
                         qk_out[reported + column] = $stored_score;
                     }
                     scores[column] = ($soft)score;
                 }
-                /* Max-subtracted, as the reference's softmax is: a row that is entirely
-                   -inf therefore leaves `-inf - -inf`, and comes out NaN. */
                 for (column = 0; column < total; ++column) {
                     largest = $maximum(largest, scores[column]);
+                }
+                /* Decide by bias even if a masked score is NaN. */
+                if (masked || largest == -INFINITY) {
+                    if (qk_out != NULL && mode == 3) {
+                        for (column = 0; column < total; ++column) {
+                            qk_out[reported + column] = 0;
+                        }
+                    }
+                    for (lane = 0; lane < v_head_size; ++lane) {
+                        y_head[row * y_strides[2] + lane] = 0;
+                    }
+                    continue;
                 }
                 for (column = 0; column < total; ++column) {
                     scores[column] = exp$soft_suffix(scores[column] - largest);
@@ -526,7 +527,6 @@ def _scoring_arguments(
         scalar_literal(_scale(context, geometry.head_size), TensorProto.DOUBLE),
         scalar_literal(context.float_attribute("softcap"), TensorProto.DOUBLE),
         str(causal),
-        f"{_causal_row_stride(context, mask, causal)}u",
         str(mode),
     ]
 
@@ -719,7 +719,17 @@ def _past_length(
 
 def _verify_nonpad(context: NodeContext, batch: int) -> None:
     nonpad = context.optional_input(_NONPAD_INPUT)
-    if nonpad is not None and nonpad.shape != (batch,):
+    if nonpad is None:
+        return
+    if nonpad.elem_type != TensorProto.INT64 or context.since_version < 24:
+        raise CompileError(
+            f"Node `{context.label}`: nonpad_kv_seqlen requires int64 and Attention-24."
+        )
+    if context.optional_input(_PAST_KEY_INPUT) is not None or any(context.outputs[1:3]):
+        raise CompileError(
+            f"Node `{context.label}`: nonpad_kv_seqlen cannot accompany cache tensors."
+        )
+    if nonpad.shape != (batch,):
         raise CompileError(
             f"Node `{context.label}`: `Attention` reads `{nonpad.name}` as one key length "
             f"per batch item — a tensor of shape [{batch}] — but it has shape "
@@ -861,31 +871,6 @@ def _mask_strides(
     # `broadcast_strides` reads the strides off the shape it is given, which is the mask
     # without its key axis; the real ones carry that axis' extent as a factor.
     return tuple(stride * mask.shape[-1] for stride in stretched)
-
-
-def _causal_row_stride(
-    context: NodeContext, mask: TensorRef | None, causal: int
-) -> int:
-    """Whether the causal triangle advances with the query row, or one row serves them all.
-
-    The reference evaluator adds the triangle *into the mask* — `np.triu` over the extents it
-    reads off `attn_mask.shape[-2:]` — and only then broadcasts the sum onto the scores. So a
-    mask carrying one row on the query axis, which is the `(batch, 1, 1, total)` padding mask
-    a decoder passes alongside `is_causal`, gets the triangle's first row and masks every
-    query position alike rather than by its own place in the sequence. The schema's prose
-    describes the other reading; the oracle both suites compare against computes this one.
-    """
-    if not causal or mask is None:
-        return 1
-    if len(mask.shape) < 2:
-        raise CompileError(
-            f"Node `{context.label}`: `Attention` reads `{mask.name}` of shape "
-            f"{list(mask.shape)} under `is_causal`, where the reference evaluator takes the "
-            "triangle's extent from the mask's own query axis — a mask of rank 1 has none, "
-            "and the reference refuses such a node outright, so nothing vouches for what "
-            "this one would compute."
-        )
-    return 0 if mask.shape[-2] == 1 else 1
 
 
 # --------------------------------------------------------------------------------------
