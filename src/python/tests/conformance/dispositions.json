@@ -251,9 +251,7 @@
       "note": "The graph emitter evaluates the selected branch with its captured tensors and requires fixed output layouts."
     },
     "ImageDecoder": {
-      "disposition": "unsupported",
-      "reason": "external-codec",
-      "note": "Decodes an encoded image, which needs an image codec; the generated artifact depends on libm at most, and the extent of the decoded image is a function of the bytes it is handed."
+      "disposition": "native-kernel"
     },
     "InstanceNormalization": {
       "disposition": "native-kernel"
