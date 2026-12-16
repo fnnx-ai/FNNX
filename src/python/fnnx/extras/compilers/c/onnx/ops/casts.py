@@ -74,7 +74,7 @@ def _checked_integer_cast(context: NodeContext) -> NodeEmission:
     decoded = conversions.read(source.elem_type, "in[i]")
     target = c_type(result.elem_type)
     name = (
-        f"{context.prefix}_checked_cast_{element_type_name(source.elem_type).lower()}"
+        f"{context.prefix}_cast_checked_{element_type_name(source.elem_type).lower()}"
         f"_{element_type_name(result.elem_type).lower()}"
     )
     width = element_bits(result.elem_type)

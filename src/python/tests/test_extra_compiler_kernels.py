@@ -211,7 +211,7 @@ def test_a_cast_kernel_is_emitted_per_target_type(tmp_path):
 
     report, header = _compile(model, tmp_path)
 
-    narrow, wide = _kernels(report, "checked_cast")
+    narrow, wide = _kernels(report, "cast")
     assert narrow != wide
     assert header.count(f"if ({narrow}(") == 1
     assert header.count(f"if ({wide}(") == 2
