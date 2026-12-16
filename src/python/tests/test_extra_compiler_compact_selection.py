@@ -185,3 +185,38 @@ def test_block_shuffle_half_round_trip(tmp_path: Path, mode: str) -> None:
             blocksize=3,
             mode="bad",
         )
+
+
+def test_circular_scatter_keeps_all_heads_and_samples_distinct(tmp_path: Path) -> None:
+    cache = np.full((4, 5, 3, 2), -1, np.float32)
+    update = np.arange(80, dtype=np.float32).reshape(4, 5, 2, 2)
+    offsets = np.array([-(2**63), -5, 2, 2**63 - 1], dtype=np.int64)
+    feeds: dict[str, np.ndarray] = {
+        "cache": cache,
+        "update": update,
+        "offsets": offsets,
+    }
+    result = _run(
+        tmp_path,
+        24,
+        T.FLOAT,
+        "TensorScatter",
+        feeds,
+        list(cache.shape),
+        mode="circular",
+    )
+    expected = cache.copy()
+    for i, index in enumerate(offsets):
+        for j in range(2):
+            expected[i, :, (int(index) + j) % 3] = update[i, :, j]
+    np.testing.assert_array_equal(result, expected)
+    with pytest.raises(HarnessError, match="status 1"):
+        _run(
+            tmp_path,
+            24,
+            T.FLOAT,
+            "TensorScatter",
+            feeds,
+            list(cache.shape),
+            mode="linear",
+        )

@@ -146,9 +146,6 @@ static int $name(
     return 0;
 }""")
 
-# The write index is validated once per sample rather than per step: with it inside the axis,
-# no `written_at + step` the loop forms can leave `ptrdiff_t`, and running off the end of the
-# axis part-way through the update is what the per-step check catches.
 _TENSOR_SCATTER_LINEAR_TEMPLATE = Template("""\
 static int $name(
     $element* out,
@@ -160,15 +157,12 @@ static int $name(
 {
     size_t prefix, step;
     for (prefix = 0; prefix < prefix_count; ++prefix) {
-        const ptrdiff_t written_at = $written_at;
-        if (written_at < 0 || written_at >= (ptrdiff_t)max_sequence_length) {
+        const $index_type written_at = $written_at;
+        if (written_at < 0 || (uint64_t)written_at > max_sequence_length - sequence_length) {
             return 1;
         }
         for (step = 0; step < sequence_length; ++step) {
             const size_t position = (size_t)written_at + step;
-            if (position >= max_sequence_length) {
-                return 1;
-            }
             memcpy(
                 out + (prefix * max_sequence_length + position) * block,
                 update + (prefix * sequence_length + step) * block,
@@ -178,12 +172,8 @@ static int $name(
     return 0;
 }""")
 
-# ONNX defines the circular mode by taking the whole cache coordinate modulo the sequence
-# capacity — `np.mod(np.asarray(cache_idx), max_sequence_length)` in the op's own pseudocode,
-# which is what its reference implementation runs — so the coordinates before the sequence
-# axis wrap along with the write index. Hence the destination is recomposed from the wrapped
-# coordinates rather than being the sample's own base offset. Wrapping only ever lowers a
-# coordinate, so it always lands inside the axis it addresses and nothing is checked here.
+# TensorScatter-24 erratum: only the sequence coordinate wraps. Neither
+# the batch nor the attention head can cross over into another cache.
 _TENSOR_SCATTER_CIRCULAR_TEMPLATE = Template("""\
 static void $name(
     $element* out,
@@ -191,29 +181,19 @@ static void $name(
     size_t prefix_count,
     size_t sequence_length,
     size_t max_sequence_length,
-    size_t block,
-    int prefix_rank,
-    const size_t* prefix_shape,
-    const size_t* prefix_strides)
+    size_t block)
 {
     size_t prefix, step;
     for (prefix = 0; prefix < prefix_count; ++prefix) {
-        const ptrdiff_t written_at = $written_at;
-        const ptrdiff_t capacity = (ptrdiff_t)max_sequence_length;
-        const size_t start = (size_t)(((written_at % capacity) + capacity) % capacity);
-        size_t remainder = prefix;
-        size_t base = 0;
-        int walked;
-        for (walked = prefix_rank - 1; walked >= 0; --walked) {
-            const size_t coordinate = remainder % prefix_shape[walked];
-            remainder /= prefix_shape[walked];
-            base += (coordinate % max_sequence_length) * prefix_strides[walked];
-        }
+        const int64_t capacity = (int64_t)max_sequence_length;
+        const int64_t offset = $written_at % capacity;
+        size_t position = (size_t)(offset < 0 ? offset + capacity : offset);
         for (step = 0; step < sequence_length; ++step) {
             memcpy(
-                out + base + ((start + step) % max_sequence_length) * block,
+                out + (prefix * max_sequence_length + position) * block,
                 update + (prefix * sequence_length + step) * block,
                 block * sizeof(*out));
+            if (++position == max_sequence_length) position = 0;
         }
     }
 }""")
@@ -425,12 +405,6 @@ def _tensor_scatter(context: NodeContext) -> NodeEmission:
         f"{cache.shape[axis]}u",
         f"{block}u",
     ]
-    if circular:
-        arguments += [
-            str(axis),
-            extents(prefix_shape),
-            extents(row_major_strides(cache.shape)[:axis]),
-        ]
     name = kernel_name(
         context,
         "circular" if circular else "linear",
@@ -451,9 +425,8 @@ def _tensor_scatter(context: NodeContext) -> NodeEmission:
             if written_at is not None
             else ""
         ),
-        written_at=(
-            "(ptrdiff_t)write_indices[prefix / batch_stride]" if indexed else "0"
-        ),
+        index_type="int64_t" if indexed else "ptrdiff_t",
+        written_at="write_indices[prefix / batch_stride]" if indexed else "0",
     )
     statements.append(
         call_kernel(name, arguments)

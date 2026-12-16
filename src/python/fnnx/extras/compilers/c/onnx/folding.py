@@ -403,6 +403,11 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
             "SplitToSequence",
         }:
             return True
+        # Older ONNX evaluators wrap every coordinate in circular mode.
+        if node.op_type == "TensorScatter" and any(
+            a.name == "mode" and a.s == b"circular" for a in node.attribute
+        ):
+            return True
         # The evaluator slices and stacks on axis zero even when a mix of
         # negative and zero axes passes its validation. Use explicit unrolling.
         if node.op_type == "Scan" and any(

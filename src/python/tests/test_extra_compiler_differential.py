@@ -3967,9 +3967,7 @@ _TENSOR_SCATTER_VARIANTS = _typed_at(
             (_TENSOR_SCATTER_CACHE, (2, 1, 1, 5), (2,)),
             values={2: (3, 0)},
         ),
-        # A batch wider than the axis the mode wraps against: ONNX takes the whole cache
-        # coordinate modulo the capacity, so the sample being written wraps along with the
-        # position inside it.
+        # A batch wider than the axis must still keep all samples distinct.
         Variant(
             "batch_wraps",
             ((5, 3, 1), (5, 1, 1), (5,)),
@@ -3980,6 +3978,29 @@ _TENSOR_SCATTER_VARIANTS = _typed_at(
     ),
     "wide",
 )
+
+
+def _tensor_scatter_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    node = model.graph.node[0]
+    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    cache, update = (feeds[n] for n in node.input[:2])
+    axis = int(attrs.get("axis", -2)) % cache.ndim
+    capacity = cache.shape[axis]
+    if attrs.get("mode") != b"circular" or max(cache.shape[:axis]) <= capacity:
+        return list(ReferenceEvaluator(model).run(None, dict(feeds)))
+    # ONNX 1.22 wraps every coordinate. The corrected definition only wraps sequence positions.
+    result = cache.copy()
+    writes = (
+        feeds[node.input[2]]
+        if len(node.input) > 2 and node.input[2]
+        else np.zeros(cache.shape[0])
+    )
+    for i, offset in enumerate(writes):
+        positions = (int(offset) + np.arange(update.shape[axis])) % capacity
+        np.moveaxis(result[i], axis - 1, 0)[positions] = np.moveaxis(
+            update[i], axis - 1, 0
+        )
+    return [result]
 
 
 def _with_attributes(
@@ -6448,6 +6469,7 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         Kind.POINTWISE,
         _TENSOR_SCATTER_VARIANTS,
         operand_types={2: TensorProto.INT64},
+        oracle=_tensor_scatter_outputs,
     ),
     ("", "Pad"): Sweep(
         Kind.POINTWISE,
