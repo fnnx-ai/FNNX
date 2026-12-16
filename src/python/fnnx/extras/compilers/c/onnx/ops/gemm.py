@@ -134,9 +134,6 @@ def _gemm(context: NodeContext) -> NodeEmission:
             bias, (rows, columns), node_label=context.label
         )
 
-        if bias.uniform:
-            bias_strides = (0, 0)
-
     element = c_type(result.elem_type)
     scales_in_element_type = result.elem_type in FLOAT_TYPES
     scalar_type = result.elem_type if scales_in_element_type else TensorProto.DOUBLE

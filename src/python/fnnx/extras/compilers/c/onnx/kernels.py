@@ -252,7 +252,7 @@ def broadcast_strides(
         raise _broadcast_error(source, shape, node_label)
     padded = (1,) * (len(shape) - len(source.shape)) + source.shape
     strides = []
-    stride = 1
+    stride = 0 if source.uniform else 1
     for size, target in zip(reversed(padded), reversed(shape)):
         if size == target:
             strides.append(stride)

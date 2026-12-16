@@ -106,11 +106,22 @@ def evaluator_is_version_faithful(
 
 
 # Only these operands are addressed by kernels that accept zero strides.
-_SCALAR_WEIGHTS = {"Conv": (1, 2), "ConvTranspose": (1, 2), "Gemm": (0, 1, 2)}
-_MIN_WEIGHT_ELEMENTS = 256
+_SCALAR_WEIGHTS = {
+    "Conv": (1, 2),
+    "ConvTranspose": (1, 2),
+    "Gemm": (0, 1, 2),
+    "BatchNormalization": (1, 2, 3, 4),
+    "Add": (0, 1),
+    "Sub": (0, 1),
+    "Mul": (0, 1),
+    "Div": (0, 1),
+}
 
 
-def _scalar_operands(graph: GraphProto) -> set[str]:
+def _scalar_operands(graph: GraphProto, version: int) -> set[str]:
+    # Kernel registration imports this module while loading the operator set.
+    from fnnx.extras.compilers.c.onnx.kernels import KERNELS
+
     runtime = {entry.name for entry in graph.input}
     allowed: set[str] = set()
     blocked = {entry.name for entry in graph.output}
@@ -125,6 +136,13 @@ def _scalar_operands(graph: GraphProto) -> set[str]:
         positions = (
             _SCALAR_WEIGHTS.get(node.op_type, ()) if dynamic and standard else ()
         )
+        if positions and KERNELS.select(STANDARD_DOMAIN, node.op_type, version) is None:
+            positions = ()
+        if node.op_type == "BatchNormalization" and (
+            any(node.output[1:])
+            or any(attr.name == "training_mode" and attr.i for attr in node.attribute)
+        ):
+            positions = ()
         for index, name in enumerate(node.input):
             if name:
                 (allowed if index in positions else blocked).add(name)
@@ -144,7 +162,7 @@ def _scalar_fill(
     shape = tuple(int(d) for d in to_array(dims))
     if (
         min(shape, default=0) < 1
-        or math.prod(shape) < _MIN_WEIGHT_ELEMENTS
+        or math.prod(shape) <= 1
         or shape != static_shape(output)
     ):
         return None
@@ -172,7 +190,8 @@ def uniform_weights(
     graph: GraphProto, opsets: Mapping[str, int], *, include_initializers: bool
 ) -> dict[str, TensorProto]:
     """Scalar storage for repeated coefficients, keeping ONNX's full logical shape."""
-    allowed = _scalar_operands(graph)
+    version = opsets.get(STANDARD_DOMAIN, 0)
+    allowed = _scalar_operands(graph, version)
     if not allowed:
         return {}
     weights: dict[str, TensorProto] = {}
@@ -182,15 +201,14 @@ def uniform_weights(
             value = constants[name]
             if (
                 value.data_type not in (TensorProto.FLOAT, TensorProto.DOUBLE)
-                or math.prod(value.dims) < _MIN_WEIGHT_ELEMENTS
+                or math.prod(value.dims) <= 1
             ):
                 continue
             data = to_array(value).reshape(-1)
             # Signed zeros must remain distinct.
             bits = data.view(np.uint32 if data.itemsize == 4 else np.uint64)
-            if np.all(bits == bits[0]):
+            if bits.min() == bits.max():
                 weights[name] = from_array(data[:1], name)
-    version = opsets.get(STANDARD_DOMAIN, 0)
     if _schema_revision(STANDARD_DOMAIN, "ConstantOfShape", version) not in (
         9,
         20,

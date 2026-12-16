@@ -126,15 +126,19 @@ static void $name(
     size_t count,
     size_t inner,
     size_t channels,
+    size_t scale_stride,
+    size_t bias_stride,
+    size_t mean_stride,
+    size_t variance_stride,
     $stash epsilon)
 {
     size_t index;
     for (index = 0; index < count; ++index) {
         const size_t channel = (index / inner) % channels;
-        out[index] = ($element)(($stash)scale[channel]
-            * (($stash)in[index] - ($stash)mean[channel])
-            / sqrt$f(($stash)variance[channel] + epsilon)
-            + ($stash)bias[channel]);
+        out[index] = ($element)(($stash)scale[channel * scale_stride]
+            * (($stash)in[index] - ($stash)mean[channel * mean_stride])
+            / sqrt$f(($stash)variance[channel * variance_stride] + epsilon)
+            + ($stash)bias[channel * bias_stride]);
     }
 }""")
 
@@ -667,6 +671,7 @@ def _batch_test(context: NodeContext) -> NodeEmission:
         f"{result.elem_count}u",
         f"{math.prod(data.shape[2:])}u",
         f"{channels}u",
+        *("0u" if ref.uniform else "1u" for ref in (scale, bias, mean, variance)),
         scalar_literal(context.float_attribute("epsilon"), stash),
     ]
     return NodeEmission(

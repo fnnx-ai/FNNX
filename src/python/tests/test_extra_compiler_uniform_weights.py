@@ -210,3 +210,103 @@ def test_constant_expressions_still_fold() -> None:
         numpy_helper.to_array(prepared.model.graph.initializer[0]),
         np.full((2, 16), -32),
     )
+
+
+@pytest.mark.parametrize("op", ["Add", "Sub", "Mul", "Div"])
+@pytest.mark.parametrize("equal_shape", [False, True])
+def test_uniform_weights_on_both_sides_of_arithmetic(
+    tmp_path: Path, op: str, equal_shape: bool
+) -> None:
+    shape = (3, 5, 4)
+    coefficient = np.full(shape if equal_shape else (5, 1), 2.0, dtype=np.float32)
+    dense = np.arange(60, dtype=np.float32).reshape(shape) + 1
+    model = _model(
+        [
+            helper.make_node(op, ["w", "x"], ["a"]),
+            helper.make_node(op, ["a", "w"], ["b"]),
+            helper.make_node(op, ["b", "dense"], ["y"]),
+        ],
+        [
+            numpy_helper.from_array(coefficient, "w"),
+            numpy_helper.from_array(dense, "dense"),
+        ],
+        list(shape),
+    )
+    x = np.arange(60, dtype=np.float32).reshape(shape) + 2
+    operation = {
+        "Add": np.add,
+        "Sub": np.subtract,
+        "Mul": np.multiply,
+        "Div": np.divide,
+    }[op]
+    expected = operation(operation(operation(coefficient, x), coefficient), dense)
+    result = compile_onnx(model, tmp_path)
+    assert result.report["memory"]["weights_bytes"] == 4 + dense.nbytes
+    np.testing.assert_array_equal(result.load().run(x=x)["y"], expected)
+
+
+@pytest.mark.parametrize("opset", [9, 15])
+@pytest.mark.parametrize("uniform", ["scale", "bias", "mean", "variance", "all"])
+def test_normalization_accepts_independent_channel_strides(
+    tmp_path: Path, opset: int, uniform: str
+) -> None:
+    names = ["scale", "bias", "mean", "variance"]
+    coefficients = [
+        np.full(7, i + 1, dtype=np.float32)
+        if uniform in ("all", key)
+        else np.arange(7, dtype=np.float32) + i + 1
+        for i, key in enumerate(names)
+    ]
+    model = _model(
+        [helper.make_node("BatchNormalization", ["x", *names], ["y"], epsilon=0.25)],
+        [numpy_helper.from_array(a, name) for a, name in zip(coefficients, names)],
+        [2, 7, 3],
+        opset=opset,
+    )
+    x = np.arange(42, dtype=np.float32).reshape(2, 7, 3) - 5
+    scale, bias, mean, variance = (v[:, None] for v in coefficients)
+    expected = scale * (x - mean) / np.sqrt(variance + 0.25) + bias
+    result = compile_onnx(model, tmp_path)
+    assert result.report["memory"]["weights_bytes"] == (
+        16 if uniform == "all" else 4 + 3 * 28
+    )
+    np.testing.assert_allclose(result.load().run(x=x)["y"], expected, rtol=1e-6)
+
+
+def test_training_normalization_uses_full_parameter_storage(tmp_path: Path) -> None:
+    names = ["scale", "bias", "mean", "variance"]
+    values = [np.full(5, i + 1, dtype=np.float32) for i in range(4)]
+    model = _model(
+        [
+            helper.make_node(
+                "BatchNormalization",
+                ["x", *names],
+                ["y", "mu", "var"],
+                training_mode=1,
+                epsilon=0.25,
+            )
+        ],
+        [numpy_helper.from_array(a, name) for a, name in zip(values, names)],
+        [2, 5, 3],
+    )
+    x = np.arange(30, dtype=np.float32).reshape(2, 5, 3)
+    mean = x.mean(axis=(0, 2), keepdims=True)
+    variance = x.var(axis=(0, 2), keepdims=True)
+    result = compile_onnx(model, tmp_path)
+    assert result.report["memory"]["weights_bytes"] == sum(a.nbytes for a in values)
+    np.testing.assert_allclose(
+        result.load().run(x=x)["y"],
+        (x - mean) / np.sqrt(variance + 0.25) + 2,
+        rtol=1e-6,
+    )
+
+
+def test_unregistered_revisions_keep_full_operands() -> None:
+    model = _model(
+        [helper.make_node("Add", ["x", "w"], ["y"])],
+        [numpy_helper.from_array(np.ones(4, dtype=np.float32), "w")],
+        [4],
+        opset=5,
+    )
+    model.graph.output[0].type.tensor_type.shape.dim.add(dim_value=4)
+    assert not prepare_model(load_model(model)).scalar_weights

@@ -121,6 +121,10 @@ def elementwise(
         if result.elem_type in BINARY_FORMATS:
             expression = conversions.write(result.elem_type, expression)
     aligned = all(operand.shape == result.shape for operand in operands)
+    if aligned and any(operand.uniform for operand in operands):
+        variant += "_uniform_" + "_".join(
+            str(i) for i, operand in enumerate(operands) if operand.uniform
+        )
     name = _kernel_name(context, operands, result, variant, aligned)
     parameters = [f"    {c_type(result.elem_type)}* out"]
     parameters += [
@@ -137,7 +141,11 @@ def elementwise(
         definition = _POINTWISE_TEMPLATE.substitute(
             name=name,
             parameters=",\n".join(parameters),
-            reads=_reads(operands, lambda index: "index", conversions),
+            reads=_reads(
+                operands,
+                lambda index: "0" if operands[index].uniform else "index",
+                conversions,
+            ),
             expression=expression,
         )
         call = _call(name, [*arguments, f"{result.elem_count}u"])
