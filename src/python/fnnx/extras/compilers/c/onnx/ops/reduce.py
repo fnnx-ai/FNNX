@@ -56,6 +56,7 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
 # 20 the boolean ones — which leaves the emitted code unchanged.
 _ATTRIBUTE_VERSIONS = (1, 11, 13)
 _INPUT_VERSIONS = (18,)
+_LOG_INPUT_VERSIONS = (18, 28)
 _SUM_ATTRIBUTE_VERSIONS = (1, 11)
 _SUM_INPUT_VERSIONS = (13,)
 _EXTREMUM_ATTRIBUTE_VERSIONS = (1, 11, 12, 13)
@@ -102,6 +103,7 @@ $parameters)
             largest = ($element)$maximum(largest, in[base
                 + $offset(index, reduced_rank, reduced_shape, reduced_strides)]);
         }
+$infinite_limit
         for (index = 0; index < group_size; ++index) {
             const $element x = in[base
                 + $offset(index, reduced_rank, reduced_shape, reduced_strides)];
@@ -329,6 +331,11 @@ def _log_sum_exp_kernel(context: NodeContext) -> Kernel:
             0, elem_type if floating else TensorProto.DOUBLE
         ),
         suffix=math_suffix(elem_type) if floating else "",
+        infinite_limit=(
+            "        if (isinf(largest)) { out[group] = largest; continue; }"
+            if floating
+            else ""
+        ),
     )
     return CFunction(name, definition), (offset, largest)
 
@@ -346,6 +353,14 @@ def _from_input(context: NodeContext, *, build: KernelBuilder) -> NodeEmission:
     Reducing none is not the identity: every element becomes a group of its own and still
     goes through the fold, so ReduceL1 over no axes is an absolute value.
     """
+    if (
+        context.since_version >= 28
+        and context.node.op_type in {"ReduceLogSum", "ReduceLogSumExp"}
+        and context.require_input(0).elem_type not in FLOAT_TYPES
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: {context.node.op_type}-28 requires floating-point data."
+        )
     operand = context.optional_input(1)
     if operand is None or operand.elem_count == 0:
         axes = () if context.int_attribute("noop_with_empty_axes") else None
@@ -507,7 +522,7 @@ _REDUCTIONS: tuple[tuple[str, Recipe, tuple[int, ...], tuple[int, ...]], ...] = 
     ("ReduceProd", _product_fold, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS),
     ("ReduceL1", _absolute_sum_fold, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS),
     ("ReduceL2", _euclidean_fold, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS),
-    ("ReduceLogSum", _log_sum_fold, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS),
+    ("ReduceLogSum", _log_sum_fold, _ATTRIBUTE_VERSIONS, _LOG_INPUT_VERSIONS),
     ("ReduceSumSquare", _square_sum_fold, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS),
     (
         "ReduceMax",
@@ -531,7 +546,7 @@ for _op_type, _recipe, _attribute_versions, _input_versions in _REDUCTIONS:
         _input_versions,
     )
 _register_reduction(
-    "ReduceLogSumExp", _log_sum_exp_kernel, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS
+    "ReduceLogSumExp", _log_sum_exp_kernel, _ATTRIBUTE_VERSIONS, _LOG_INPUT_VERSIONS
 )
 register_kernel("", "ArgMax", _ARG_VERSIONS, partial(_arg_extremum, largest=True))
 register_kernel("", "ArgMin", _ARG_VERSIONS, partial(_arg_extremum, largest=False))
