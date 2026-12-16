@@ -193,6 +193,7 @@ class SequenceLayout:
     axis: int
     keepdims: bool
     width: int | None
+    vector_count: int | None
 
 
 def _item_width(
@@ -223,7 +224,7 @@ def _item_width(
             continue
         if size is None:
             width = dim.dim_value
-            if width <= 0 or shape[axis] % width:
+            if width < 0 or (shape[axis] and (not width or shape[axis] % width)):
                 raise CompileError("SplitToSequence has incompatible item width.")
         elif size != dim.dim_value:
             raise CompileError("SplitToSequence has incompatible output shape.")
@@ -262,6 +263,9 @@ def pack_sequences(graph: GraphProto) -> dict[str, SequenceLayout]:
         split = len(node.input) > 1 and bool(node.input[1])
         keep = split or bool(attrs.get("keepdims", 1))
         width = _item_width(types.get(name), dtype, shape, axis, split, keep)
-        layouts[name] = SequenceLayout(axis, keep, width)
+        split_shape = static_shape(types.get(node.input[1])) if split else None
+        # A vector may contain zero widths, even more entries than the input axis.
+        count = split_shape[0] if split_shape and len(split_shape) == 1 else None
+        layouts[name] = SequenceLayout(axis, keep, width, count)
         _set_tensor_type(graph, name, helper.make_tensor_type_proto(dtype, list(shape)))
     return layouts

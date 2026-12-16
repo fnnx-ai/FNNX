@@ -225,7 +225,7 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
         report["sequence_axis"] = tensor.sequence_axis
         report["sequence_keepdims"] = tensor.sequence_keepdims
         report["length_parameter"] = tensor.length_name
-        report["length_count"] = tensor.shape[tensor.sequence_axis] + 1
+        report["length_count"] = tensor.length_count
     if tensor.elem_type == TensorProto.STRING:
         report["string_parts"] = tensor.string_parts
         report["view_count"] = tensor.elem_count * tensor.string_parts

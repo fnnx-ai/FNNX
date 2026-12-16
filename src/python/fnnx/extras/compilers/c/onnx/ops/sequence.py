@@ -32,7 +32,8 @@ static int $name($element* out, const $element* data, const $integer* split,
     if (vector) {
         size_t remaining = width;
         for (i = 0; i < parts; ++i) {
-            if (split[i] <= 0 || (uint64_t)split[i] > remaining) return 1;
+            if (split[i] < 0 || (uint64_t)split[i] > remaining) return 1;
+            if (required_width && required_width != (size_t)split[i]) return 1;
             remaining -= (size_t)split[i];
         }
         if (remaining != 0) return 1;
@@ -41,12 +42,13 @@ static int $name($element* out, const $element* data, const $integer* split,
         stride = (uint64_t)split[0];
     }
     i = 0;
-    while (offset < width) {
+    while (vector ? i < parts : offset < width) {
         size_t chunk = width - offset;
         if (vector) chunk = (size_t)split[i];
         else if (stride < chunk) chunk = (size_t)stride;
         if (required_width && required_width != chunk) return 1;
         lengths[++i] = chunk;
+        if (!chunk) continue;
         for (group = 0; group < outer && inner; ++group) {
             memcpy(out + index, data + (group * width + offset) * inner,
                    chunk * inner * sizeof(*out));

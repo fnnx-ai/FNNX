@@ -1,7 +1,9 @@
+import ctypes
 from pathlib import Path
 
 import numpy as np
 import pytest
+from numpy.typing import NDArray
 
 pytest.importorskip("onnx")
 
@@ -75,10 +77,10 @@ def test_vector_lengths_are_checked_before_packing(tmp_path: Path) -> None:
     native = compile_onnx(
         _model(x.shape, -2, (3,), index_type=TensorProto.INT32), tmp_path
     ).load()
-    for invalid in ([2, 3, 1], [9, 1, 2], [-1, 4, 4], [0, 2, 5], [2**31 - 1, 2, 3]):
+    for invalid in ([2, 3, 1], [9, 1, 2], [-1, 4, 4], [0, 2, 6], [2**31 - 1, 2, 3]):
         with pytest.raises(HarnessError, match="status 1"):
             native.run(x=x, split=np.array(invalid, dtype=np.int32))
-    for widths in ([3, 2, 2], [1, 1, 5], [2, 4, 1]):
+    for widths in ([3, 2, 2], [1, 1, 5], [2, 4, 1], [0, 2, 5]):
         expected = np.split(x, np.cumsum(widths)[:-1], axis=1)
         output = native.run(x=x, split=np.array(widths, dtype=np.int32))
         for actual, desired in zip(output["items"], expected, strict=True):
@@ -127,3 +129,59 @@ def test_explicit_sequence_item_shapes_are_enforced(tmp_path: Path) -> None:
     )
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("widths", [[], [0], [0, 0, 0], [0, 1, 0, 2, 0], [4, 0, 3]])
+@pytest.mark.parametrize("constant", [True, False])
+def test_vector_split_includes_empty_items_and_counts_exactly(
+    tmp_path: Path, widths: list[int], constant: bool
+) -> None:
+    x = np.arange(6 * sum(widths), dtype=np.float32).reshape(2, sum(widths), 3)
+    split = np.asarray(widths, dtype=np.int64)
+    model = _model(x.shape, -2, split.shape)
+    feeds: dict[str, NDArray[np.float32] | NDArray[np.int64]] = {"x": x}
+    if constant:
+        model.graph.initializer.append(numpy_helper.from_array(split, "split"))
+        if not widths:
+            # ONNX shape inference rejects an empty split initializer.
+            with pytest.raises(CompileError):
+                compile_onnx(model, tmp_path)
+            return
+    else:
+        feeds["split"] = split
+    artifact = compile_onnx(model, tmp_path)
+    spec = artifact.report["entrypoint"]["outputs"][0]
+    assert spec["length_count"] == len(widths) + 1
+    assert (
+        f"#define {spec['macro']}_LENGTH_COUNT {len(widths) + 1}"
+        in artifact.header_path.read_text()
+    )
+    compiled = artifact.load()
+    result = compiled.run(feeds)
+    expected = np.split(x, np.cumsum(widths)[:-1], axis=1) if widths else []
+    for actual, item in zip(result["items"], expected, strict=True):
+        np.testing.assert_array_equal(actual, item)
+    np.testing.assert_array_equal(result["nonzero"], np.asarray(np.nonzero(x)))
+
+
+def test_zero_width_split_capacity_guard(tmp_path: Path) -> None:
+    x = np.arange(6, dtype=np.float32).reshape(2, 3)
+    split = np.array([0, 1, 0, 2, 0], dtype=np.int64)
+    model = _model(x.shape, 1, split.shape)
+    del model.graph.node[1]
+    del model.graph.output[1]
+    artifact = compile_onnx(model, tmp_path)
+    compiled = artifact.load()
+    call = getattr(compiled._library, artifact.report["entrypoint"]["symbol"])
+    destination = np.full(x.size + 1, -1.0, np.float32)
+    lengths = (ctypes.c_size_t * 7)(*([91] * 7))
+    args = (x.ctypes.data, split.ctypes.data, destination.ctypes.data, lengths)
+    for invalid in (-1, 0, 3):
+        split[1] = invalid
+        assert call(*args) == 1
+        assert list(lengths) == [91] * 7
+        np.testing.assert_array_equal(destination, -np.ones(7))
+    split[1] = 1
+    assert call(*args) == 0
+    assert list(lengths) == [5, 0, 1, 0, 2, 0, 91]
+    np.testing.assert_array_equal(destination, [0, 3, 1, 2, 4, 5, -1])

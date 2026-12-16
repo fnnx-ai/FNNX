@@ -409,7 +409,9 @@ def _tensor_macros(
                         " * the item count followed by each item width on SEQUENCE_AXIS. */",
                         f"#define {tensor.macro}_SEQUENCE_AXIS {tensor.sequence_axis}",
                         f"#define {tensor.macro}_KEEPDIMS {int(tensor.sequence_keepdims)}",
-                        f"#define {tensor.macro}_LENGTH_COUNT {tensor.shape[tensor.sequence_axis] + 1}",
+                        f"#define {tensor.macro}_LENGTH_COUNT {tensor.length_count}",
+                        f"typedef char {tensor.macro}_lengths_fit_size_t["
+                        f"{tensor.macro}_LENGTH_COUNT <= SIZE_MAX / sizeof(size_t) ? 1 : -1];",
                     ]
                 )
             if tensor.length_axis is not None:

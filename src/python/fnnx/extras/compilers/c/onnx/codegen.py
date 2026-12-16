@@ -72,10 +72,19 @@ class IOTensor:
     nullable: bool = False
     sequence_axis: int | None = None
     sequence_keepdims: bool = True
+    sequence_count: int | None = None
     string_parts: int = 1
     string_buffer: str | None = None
     string_buffer_source: str | None = None
     view: SequenceViewSpec | None = None
+
+    @property
+    def length_count(self) -> int:
+        if self.sequence_count is not None:
+            return self.sequence_count + 1
+        if self.sequence_axis is not None:
+            return self.shape[self.sequence_axis] + 1
+        return int(self.length_axis is not None)
 
     @property
     def storage_type(self) -> str:
@@ -1401,6 +1410,7 @@ class _ProgramBuilder:
             nullable=role == "INPUT" and self.types[name].HasField("optional_type"),
             sequence_axis=sequence_axis,
             sequence_keepdims=sequence.keepdims if sequence else True,
+            sequence_count=sequence.vector_count if sequence else None,
             string_parts=self.string_parts.get(name, 1),
             string_buffer=string_buffer,
             string_buffer_source=self.buffer_sources.get(name),

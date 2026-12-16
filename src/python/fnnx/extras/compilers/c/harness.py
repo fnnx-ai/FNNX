@@ -120,9 +120,12 @@ class TensorSpec:
     nullable: bool = False
     sequence_axis: int | None = None
     sequence_keepdims: bool = True
+    sequence_length_count: int | None = None
 
     @property
     def length_count(self) -> int:
+        if self.sequence_length_count is not None:
+            return self.sequence_length_count
         if self.sequence_axis is not None:
             return self.shape[self.sequence_axis] + 1
         return int(self.length_axis is not None)
@@ -450,11 +453,9 @@ def _sequence_items(
     count = lengths[0]
     widths = lengths[1 : count + 1]
     if (
-        count > spec.shape[axis]
+        count >= spec.length_count
         or sum(widths) != spec.shape[axis]
-        or any(
-            width < 1 or (not spec.sequence_keepdims and width != 1) for width in widths
-        )
+        or (not spec.sequence_keepdims and any(width != 1 for width in widths))
     ):
         raise HarnessError(f"Invalid sequence widths for output `{spec.name}`.")
     flat = data.reshape(-1)
@@ -497,6 +498,7 @@ def _tensor_specs(
             nullable=description.get("nullable", False),
             sequence_axis=description.get("sequence_axis"),
             sequence_keepdims=description.get("sequence_keepdims", True),
+            sequence_length_count=description.get("length_count"),
             sequence_parts=description.get("sequence_parts"),
             sequence_buffer=description.get("sequence_buffer", False),
             sequence_singleton=description.get("sequence_singleton", False),
