@@ -58,13 +58,14 @@ def _exercise(tmp_path: Path) -> None:
         view = native.run(x=x, y=y)["out"][:, 2:]
         copied = copy.copy(native)
         call = copied._entry.call
+        workspace = copied.allocate_workspace()
         del native
         gc.collect()
         assert _mapped(path)
         np.testing.assert_array_equal(copied.run(x=x, y=y)["out"], expected)
         del copied
         direct = np.empty_like(x)
-        assert call(x.ctypes.data, y.ctypes.data, direct.ctypes.data) == 0
+        assert call(x.ctypes.data, y.ctypes.data, direct.ctypes.data, workspace) == 0
         del call
         assert not _mapped(path)
         assert not path.parent.exists()
@@ -79,12 +80,13 @@ def _exercise(tmp_path: Path) -> None:
     path = native.library_path
     independent = ctypes.CDLL(str(path))
     entry = independent[native.report["entrypoint"]["symbol"]]
-    entry.argtypes = [ctypes.c_void_p] * 3
+    workspace = native.allocate_workspace()
+    entry.argtypes = [ctypes.c_void_p] * 4
     entry.restype = ctypes.c_int
     del native
     gc.collect()
     assert _mapped(path)
-    assert entry(x.ctypes.data, y.ctypes.data, direct.ctypes.data) == 0
+    assert entry(x.ctypes.data, y.ctypes.data, direct.ctypes.data, workspace) == 0
     np.testing.assert_array_equal(direct, expected)
 
 
@@ -139,9 +141,10 @@ def _string_views(tmp_path: Path) -> None:
             if direct
             else native._entry.call
         )
+        workspace = native.allocate_workspace()
         view = StringView()
         del native
-        assert raw(ctypes.byref(view)) == 0
+        assert raw(ctypes.byref(view), workspace) == 0
         del raw
         gc.collect()
         assert _mapped(path)

@@ -143,10 +143,13 @@ def test_the_header_publishes_the_maximum_of_each_runtime_dimension(pipeline_art
 def test_entrypoints_take_the_dimension_value_ahead_of_their_buffers(pipeline_artifact):
     header = pipeline_artifact.header_path.read_text(encoding="utf-8")
 
-    assert "int rtb_run(int32_t dim_batch, const float* x, float* y4);" in header
+    assert (
+        "int rtb_run(int32_t dim_batch, const float* x, float* y4, rtb_workspace_t* workspace);"
+        in header
+    )
     assert (
         "int rtb_node_linreg_run(int32_t dim_batch, const float* float_input, "
-        "float* variable);" in header
+        "float* variable, rtb_workspace_t* workspace);" in header
     )
 
 
@@ -188,11 +191,12 @@ def test_a_call_below_the_maximum_touches_only_the_size_it_asked_for(pipeline_ar
     library = ctypes.CDLL(str(model.library_path))
     entry = library.rtb_run
     entry.restype = ctypes.c_int
-    entry.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p]
+    entry.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    workspace = model.allocate_workspace()
 
     values = _values((MAX_BATCH, 3))
     outputs = np.full((MAX_BATCH, 1), 1234.5, dtype=np.float32)
-    assert entry(2, values.ctypes.data, outputs.ctypes.data) == 0
+    assert entry(2, values.ctypes.data, outputs.ctypes.data, workspace) == 0
 
     expected = np.asarray(_pipeline_outputs({"x": values[:2]})["y4"])
     np.testing.assert_allclose(outputs[:2], expected, rtol=1e-5, atol=1e-5)
@@ -212,12 +216,13 @@ def test_the_c_entrypoint_rejects_a_dimension_outside_the_compiled_range(
     library = ctypes.CDLL(str(model.library_path))
     entry = library.rtb_run
     entry.restype = ctypes.c_int
-    entry.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p]
+    entry.argtypes = [ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    workspace = model.allocate_workspace()
 
     values = _values((MAX_BATCH, 3))
     for batch in (0, MAX_BATCH + 1, -1):
         outputs = np.full((MAX_BATCH, 1), 1234.5, dtype=np.float32)
-        status = entry(batch, values.ctypes.data, outputs.ctypes.data)
+        status = entry(batch, values.ctypes.data, outputs.ctypes.data, workspace)
         assert status != 0
         assert np.all(outputs == np.float32(1234.5))
 
@@ -686,7 +691,10 @@ def test_compiling_without_runtime_dimensions_is_unchanged(tmp_path):
     result = compile_bundle(PIPELINE_BUNDLE, tmp_path, prefix="plain")
     header = result.header_path.read_text(encoding="utf-8")
 
-    assert "int plain_run(const float* x, float* y4);" in header
+    assert (
+        "int plain_run(const float* x, float* y4, plain_workspace_t* workspace);"
+        in header
+    )
     assert "int32_t" not in header
     assert "_DIM_BATCH_MAX" not in header
     assert result.report["runtime_dims"] == []

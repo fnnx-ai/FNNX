@@ -156,15 +156,16 @@ def test_sized_scans_write_only_completed_rows(tmp_path: Path) -> None:
 #define SWAPS_IMPLEMENTATION
 #include "swaps.h"
 int main(void) {
+    swaps_workspace_t workspace;
     uint8_t enabled = 1;
     int64_t stop = 1;
     const float x[4] = {1, 2, 3, 4}, z[4] = {4, 3, 2, 1};
     float a[4] = {123}, b[4] = {123}, product[28], negative[28];
     size_t m = 99, n = 99;
     for (size_t i = 0; i < 28; i++) product[i] = negative[i] = 123;
-    assert(swaps_run(&enabled, &stop, x, z, a, b, product, negative, &m, NULL) != 0);
+    assert(swaps_run(&enabled, &stop, x, z, a, b, product, negative, &m, NULL, &workspace) != 0);
     assert(a[0] == 123 && b[0] == 123 && product[0] == 123 && negative[0] == 123 && m == 99);
-    assert(swaps_run(&enabled, &stop, x, z, a, b, product, negative, &m, &n) == 0);
+    assert(swaps_run(&enabled, &stop, x, z, a, b, product, negative, &m, &n, &workspace) == 0);
     assert(m == 2 && n == 2 && product[0] == 20 && negative[4] == -5);
     for (size_t i = 8; i < 28; i++) assert(product[i] == 123 && negative[i] == 123);
     return 0;

@@ -134,15 +134,17 @@ def test_string_headers_can_share_the_same_translation_unit(
 #define COMPAREWORDS_IMPLEMENTATION
 #include "comparewords.h"
 int main(void) {
+    copywords_workspace_t copy;
+    comparewords_workspace_t compare;
     const unsigned char bytes[] = {'a',0,'b'};
     fnnx_string_view x = {bytes, sizeof(bytes)}, y;
     uint8_t equal;
-    if (copywords_run(&x, &y) || comparewords_run(&y, &equal) || !equal) return 1;
+    if (copywords_run(&x, &y, &copy) || comparewords_run(&y, &equal, &compare) || !equal) return 1;
     if (COMPAREWORDS_WEIGHTS_BYTES != sizeof(x) + sizeof(bytes)) return 2;
     x.data = NULL;
-    if (copywords_run(&x, &y) == COPYWORDS_OK) return 3;
+    if (copywords_run(&x, &y, &copy) == COPYWORDS_OK) return 3;
     x.length = 0;
-    return copywords_run(&x, &y);
+    return copywords_run(&x, &y, &copy);
 }
 """,
         encoding="ascii",
@@ -329,12 +331,13 @@ def test_string_concat_returns_caller_owned_slices(
 #define WORDS_IMPLEMENTATION
 #include "words.h"
 int main(void) {
+    words_workspace_t workspace;
     const unsigned char a[] = {'a',0,'b'}, b[] = {0, 3};
     fnnx_string_view x[] = {{a, sizeof(a)}, {NULL, 0}};
     fnnx_string_view y = {b, sizeof(b)};
     fnnx_string_view result[OUTPUT_COUNT];
     if (OUTPUT_COUNT != 4 || OUTPUT_STRING_PARTS != 2) return 1;
-    if (words_run(x, &y, result)) return 2;
+    if (words_run(x, &y, result, &workspace)) return 2;
     if (result[0].data != a || result[0].length != sizeof(a)) return 3;
     if (result[1].data != b || result[1].length != sizeof(b)) return 4;
     if (result[2].length || result[3].data != b) return 5;
@@ -526,6 +529,7 @@ def test_regex_rejects_malformed_utf8_in_c(tmp_path: Path, compiler: str) -> Non
 #define WORDS_IMPLEMENTATION
 #include "words.h"
 int main(void) {
+    words_workspace_t workspace;
     const unsigned char bytes[][4] = {
         {0xc2}, {0xe3,0x80}, {0xf0,0x90,0x80}, {0xc0,0x80},
         {0xe0,0x80,0x80}, {0xed,0xa0,0x80}, {0xf4,0x90,0x80,0x80},
@@ -538,8 +542,8 @@ int main(void) {
         x.data = bytes[i];
         x.length = lengths[i];
         if (i < 8) {
-            if (words_run(&x, &y) == WORDS_OK) return 1;
-        } else if (words_run(&x, &y) != WORDS_OK || !y) return 2;
+            if (words_run(&x, &y, &workspace) == WORDS_OK) return 1;
+        } else if (words_run(&x, &y, &workspace) != WORDS_OK || !y) return 2;
     }
     return 0;
 }
@@ -672,6 +676,7 @@ def test_normalizer_query_and_insufficient_storage_are_atomic(
 #define WORDS_IMPLEMENTATION
 #include "words.h"
 int main(void) {
+    words_workspace_t workspace;
     const unsigned char a[] = {'a',0,'B'}, drop[] = "drop", bad[] = {0x80};
     fnnx_string_view x[] = {{drop,4}, {a,3}, {NULL,0}}, u[3], l[3];
     fnnx_string_buffer upper = {NULL,0,0}, lower = {NULL,0,0};
@@ -679,29 +684,29 @@ int main(void) {
     uint8_t same[3] = {55};
     size_t nu = 9, nl = 9, bound;
     if (fnnx_string_bytes_bound(x, 3, &bound) || bound != 7) return 1;
-    if (words_run(x, NULL, NULL, NULL, NULL, NULL, &upper, &lower)) return 2;
+    if (words_run(x, NULL, NULL, NULL, NULL, NULL, &upper, &lower, &workspace)) return 2;
     if (upper.required != 3 || lower.required != 7) return 3;
-    if (!words_run(x, same, u, l, &nu, &nl, NULL, &lower)) return 4;
+    if (!words_run(x, same, u, l, &nu, &nl, NULL, &lower, &workspace)) return 4;
     upper.data = ub;
     upper.capacity = bound;
-    if (!words_run(x, same, u, l, &nu, &nl, &upper, &lower)) return 5;
+    if (!words_run(x, same, u, l, &nu, &nl, &upper, &lower, &workspace)) return 5;
     lower.data = lb;
     lower.capacity = 6;
     upper.required = 123;
-    if (!words_run(x, same, u, l, &nu, &nl, &upper, &lower)) return 6;
+    if (!words_run(x, same, u, l, &nu, &nl, &upper, &lower, &workspace)) return 6;
     if (same[0] != 55 || *ub != 135 || *lb != 136 || nu != 9 || nl != 9 || upper.required != 123) return 7;
     lower.capacity = 7;
-    if (!words_run(x, NULL, u, l, &nu, &nl, &upper, &lower)) return 8;
-    if (!words_run(x, same, u, l, NULL, &nl, &upper, &lower)) return 9;
-    if (!words_run(x, same, u, l, &nu, &nl, &upper, &upper)) return 10;
-    if (words_run(x, same, u, l, &nu, &nl, &upper, &lower)) return 11;
+    if (!words_run(x, NULL, u, l, &nu, &nl, &upper, &lower, &workspace)) return 8;
+    if (!words_run(x, same, u, l, NULL, &nl, &upper, &lower, &workspace)) return 9;
+    if (!words_run(x, same, u, l, &nu, &nl, &upper, &upper, &workspace)) return 10;
+    if (words_run(x, same, u, l, &nu, &nl, &upper, &lower, &workspace)) return 11;
     if (nu != 2 || nl != 3 || !same[0]) return 12;
     if (u[0].data != ub || u[0].length != 3 || u[1].length != 0) return 13;
     if (l[1].data != lb+4 || l[1].length != 3 || l[2].length != 0) return 14;
     if (ub[0] != 'A' || ub[1] || ub[2] != 'B' || lb[6] != 'b') return 15;
     x[0].data = bad;
     x[0].length = 1;
-    if (!words_run(x, same, u, l, &nu, &nl, &upper, &lower)) return 16;
+    if (!words_run(x, same, u, l, &nu, &nl, &upper, &lower, &workspace)) return 16;
     x[0].length = SIZE_MAX;
     if (!fnnx_string_bytes_bound(x, 3, &bound)) return 17;
     return 0;

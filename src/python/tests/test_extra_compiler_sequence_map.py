@@ -128,7 +128,12 @@ def test_presized_map_rechecks_capacities(tmp_path: Path) -> None:
         "b", [np.ones((1, 3)), np.array(3.0)], np.dtype(np.float64), owners
     )
     out = SequenceBuffer()
-    args = (left.ctypes.data, right.ctypes.data, ctypes.byref(out))
+    args = (
+        left.ctypes.data,
+        right.ctypes.data,
+        ctypes.byref(out),
+        native.allocate_workspace(),
+    )
     assert call(*args) == 0
     assert (out.count, out.dims, out.elements) == (2, 2, 7)
     items = (TensorView * 2)()

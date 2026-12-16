@@ -175,7 +175,13 @@ def test_zero_width_split_capacity_guard(tmp_path: Path) -> None:
     call = getattr(compiled._library, artifact.report["entrypoint"]["symbol"])
     destination = np.full(x.size + 1, -1.0, np.float32)
     lengths = (ctypes.c_size_t * 7)(*([91] * 7))
-    args = (x.ctypes.data, split.ctypes.data, destination.ctypes.data, lengths)
+    args = (
+        x.ctypes.data,
+        split.ctypes.data,
+        destination.ctypes.data,
+        lengths,
+        compiled.allocate_workspace(),
+    )
     for invalid in (-1, 0, 3):
         split[1] = invalid
         assert call(*args) == 1

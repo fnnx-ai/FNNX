@@ -91,9 +91,10 @@ def test_empty_frames_and_invalid_lengths(tmp_path: Path) -> None:
 #define COUPLED_IMPLEMENTATION
 #include "coupled.h"
 int main(void) {
+    coupled_workspace_t workspace;
     float a[3] = {5}, b[3] = {6}, rows[24] = {7};
-    assert(coupled_run(0, NULL, NULL, NULL, a, b, rows) != 0);
-    assert(coupled_run(9, NULL, NULL, NULL, a, b, rows) != 0);
+    assert(coupled_run(0, NULL, NULL, NULL, a, b, rows, &workspace) != 0);
+    assert(coupled_run(9, NULL, NULL, NULL, a, b, rows, &workspace) != 0);
     assert(a[0] == 5 && b[0] == 6 && rows[0] == 7);
     return 0;
 }

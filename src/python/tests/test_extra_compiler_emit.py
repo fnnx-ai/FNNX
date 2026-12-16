@@ -163,6 +163,8 @@ def _driver(report: dict) -> str:
             f"    static {tensor['c_type']} {buffer}[{max(1, tensor['elem_count'])}];"
         )
         arguments.append(buffer)
+    lines.append(f"    static {report['prefix']}_workspace_t workspace;")
+    arguments.append("&workspace")
     lines += [f"    return {entrypoint['symbol']}({', '.join(arguments)});", "}", ""]
     return "\n".join(lines)
 
@@ -221,8 +223,8 @@ def test_declarations_and_implementation_are_separated(tmp_path):
     declarations, _, implementation = header.partition("#ifdef DEMO_IMPLEMENTATION")
 
     assert (
-        "int demo_run(const float* x, const float* unread, float* y, float* x_2);"
-        in declarations
+        "int demo_run(const float* x, const float* unread, float* y, float* x_2, "
+        "demo_workspace_t* workspace);" in declarations
     )
     assert "static const float demo_w_y[2]" not in declarations
     assert "static const float demo_w_y[2]" in implementation

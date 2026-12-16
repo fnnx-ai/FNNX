@@ -135,23 +135,24 @@ def test_malformed_descriptors_return_status_before_read(tmp_path: Path) -> None
     call = getattr(native._library, artifact.report["entrypoint"]["symbol"])
     output = SequencePart()
     destination = ctypes.byref(output)
-    assert call(None, destination) == 1
-    assert call(ctypes.byref(SequenceView(None, 1)), destination) == 1
-    assert call(ctypes.byref(SequenceView(None, 0)), destination) == 0
+    workspace = native.allocate_workspace()
+    assert call(None, destination, workspace) == 1
+    assert call(ctypes.byref(SequenceView(None, 1)), destination, workspace) == 1
+    assert call(ctypes.byref(SequenceView(None, 0)), destination, workspace) == 0
     data = ctypes.c_int32(1)
     item = TensorView(ctypes.addressof(data), None, 1)
     view = SequenceView(ctypes.addressof(item), 1)
-    assert call(ctypes.byref(view), destination) == 1
+    assert call(ctypes.byref(view), destination, workspace) == 1
     for extent in (-1, 2**63 - 1):
         dim = ctypes.c_int64(extent)
         item.shape = ctypes.addressof(dim)
-        assert call(ctypes.byref(view), destination) == 1
+        assert call(ctypes.byref(view), destination, workspace) == 1
     dim = ctypes.c_int64(1)
     item.shape = ctypes.addressof(dim)
     item.data = None
-    assert call(ctypes.byref(view), destination) == 1
+    assert call(ctypes.byref(view), destination, workspace) == 1
     dim.value = 0
-    assert call(ctypes.byref(view), destination) == 0
+    assert call(ctypes.byref(view), destination, workspace) == 0
 
 
 @pytest.mark.parametrize("optional,version", [(True, 15), (True, 18), (False, 18)])
