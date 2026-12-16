@@ -96,12 +96,44 @@ def load_compiled(
     return model
 
 
+@dataclass(frozen=True)
+class _Workspace:
+    size: int
+    alignment: int
+
+    def allocate(self) -> ctypes.Array[ctypes.c_char]:
+        storage = numpy.empty(self.size + self.alignment - 1, dtype=numpy.uint8)
+        offset = -storage.ctypes.data % self.alignment
+        # The aligned view owns a reference to the original allocation.
+        return (ctypes.c_char * self.size).from_buffer(storage.data, offset)
+
+
 class _MappedLibrary:
     """Own the mapping across calls without keeping it alive in ctypes cycles."""
 
     def __init__(self, path: Path) -> None:
         self.__native = ctypes.CDLL(str(path))
         self.__release = _release_on_collection(self, self.__native._handle)
+
+    def workspace(self, prefix: str, required: bool) -> _Workspace | None:
+        try:
+            size, alignment = (ctypes.c_size_t * 2).in_dll(
+                self.__native, f"{prefix}_harness_workspace_layout"
+            )
+        except ValueError:
+            if required:
+                raise HarnessError(
+                    "The compile report requires a workspace but the library "
+                    "does not export its layout."
+                ) from None
+            return None
+        if not required:
+            raise HarnessError(
+                "The header requires a workspace but the compile report omits it."
+            )
+        if not size or not alignment or size + alignment - 1 > sys.maxsize:
+            raise HarnessError("Invalid compiled workspace size or alignment.")
+        return _Workspace(size, alignment)
 
     def bind(
         self, symbol: str, dimensions: int, pointers: int, borrows: bool
@@ -131,7 +163,7 @@ def _release_on_collection(
     handle: int,
 ) -> weakref.finalize[[], _MappedLibrary] | None:
     # CPython keeps an OS loader reference after a CDLL dies. Unlinking
-    # the file alone therefore retains each compiled model's static arena.
+    # the file alone therefore retains each compiled model's weights.
     if (
         sys.implementation.name != "cpython"
         or not sys.platform.startswith("linux")
@@ -207,7 +239,8 @@ class RuntimeDimSpec:
 class CompiledModel:
     """A compiled artifact, built into a shared library and bound through ctypes.
 
-    Not reentrant, following the artifact's own contract: one in-flight call per model.
+    Each run or node invocation owns its workspace. Legacy artifacts with
+    shared scratch storage still require one in-flight call per model.
     """
 
     def __init__(self, report: Mapping[str, Any], library_path: Path) -> None:
@@ -219,6 +252,9 @@ class CompiledModel:
             raise HarnessError(
                 f"Could not load the built shared library `{library_path}`: {error}"
             ) from error
+        self._workspace = self._mapping.workspace(
+            report["prefix"], "workspace" in report
+        )
         self._dims = tuple(
             RuntimeDimSpec(str(dim["name"]), int(dim["max"]))
             for dim in report.get("runtime_dims", ())
@@ -228,6 +264,20 @@ class CompiledModel:
             str(node["id"]): self._bind(node, f"Node `{node['id']}`")
             for node in report.get("nodes", ())
         }
+
+    @property
+    def workspace_bytes(self) -> int:
+        return self._workspace.size if self._workspace else 0
+
+    @property
+    def workspace_alignment(self) -> int:
+        return self._workspace.alignment if self._workspace else 1
+
+    def allocate_workspace(self) -> ctypes.Array[ctypes.c_char]:
+        """Allocate the last argument for raw calls. Keep it alive through view use."""
+        if self._workspace is None:
+            raise HarnessError("Legacy artifacts have no workspace argument.")
+        return self._workspace.allocate()
 
     @property
     def inputs(self) -> tuple[TensorSpec, ...]:
@@ -292,6 +342,7 @@ class CompiledModel:
             + len(outputs)
             + sum(spec.length_count > 0 for spec in outputs)
             + sum(spec.string_buffer for spec in outputs)
+            + int(self._workspace is not None)
         )
         borrows = any(
             spec.dtype.hasobject or spec.sequence_parts is not None for spec in outputs
@@ -303,7 +354,9 @@ class CompiledModel:
                 f"The shared library built from `{self.report['header']}` exports no "
                 f"symbol `{symbol}`, which the compile report names as an entrypoint."
             ) from None
-        return _Entrypoint(label, symbol, inputs, outputs, function, self._dims)
+        return _Entrypoint(
+            label, symbol, inputs, outputs, function, self._dims, self._workspace
+        )
 
 
 @dataclass
@@ -316,6 +369,7 @@ class _Entrypoint:
     outputs: tuple[TensorSpec, ...]
     call: Callable[..., int]
     dims: tuple[RuntimeDimSpec, ...] = ()
+    workspace: _Workspace | None = None
 
     def run(self, values: Mapping[str, Any], dims: Mapping[str, int]) -> dict[str, Any]:
         self._check_names(values)
@@ -333,11 +387,13 @@ class _Entrypoint:
         }
         buffers = (*arguments, *results.values())
         storage = [StringBuffer() for spec in self.outputs if spec.string_buffer]
+        workspace = (self.workspace.allocate(),) if self.workspace else ()
         parameters = (
             *[sizes[dim.name] for dim in self.dims],
             *[None if buffer is None else buffer.ctypes.data for buffer in buffers],
             *[ctypes.byref(length) for length in lengths.values()],
             *[ctypes.byref(item) for item in storage],
+            *workspace,
         )
         status = self.call(*parameters, _copy_views=True)
         if storage:
@@ -628,9 +684,16 @@ def _build_shared_library(
             f"The header `{header}` the compile report names is missing."
         )
     unit = build_dir / "implementation.c"
+    prefix = report["prefix"]
+    upper = prefix.upper()
     unit.write_text(
-        f"#define {report['prefix'].upper()}_IMPLEMENTATION\n"
-        f'#include "{header.name}"\n',
+        f"#define {upper}_IMPLEMENTATION\n"
+        f'#include "{header.name}"\n'
+        f"#if defined({upper}_WORKSPACE_BYTES) || defined({upper}_WORKSPACE_ALIGNMENT)\n"
+        f"const size_t {prefix}_harness_workspace_layout[2] = {{\n"
+        f"    {upper}_WORKSPACE_BYTES, {upper}_WORKSPACE_ALIGNMENT\n"
+        "};\n"
+        "#endif\n",
         encoding="utf-8",
     )
     library = build_dir / f"{report['prefix']}.so"

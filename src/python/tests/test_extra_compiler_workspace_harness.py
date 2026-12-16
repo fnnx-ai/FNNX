@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import ctypes
+import gc
+import json
+import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from fnnx.extras.compilers.c import HarnessError, harness, load_compiled
+
+pytestmark = pytest.mark.skipif(
+    not any(shutil.which(name) for name in harness.COMPILER_CANDIDATES),
+    reason="no system C compiler available",
+)
+
+_HEADER = """
+#include <stddef.h>
+typedef struct { double cells[64]; } probe_workspace_t;
+#define PROBE_WORKSPACE_BYTES sizeof(probe_workspace_t)
+#define PROBE_WORKSPACE_ALIGNMENT 64
+
+int probe_run(const double *x, double *out, probe_workspace_t *workspace) {
+    if (!workspace) return 7;
+    workspace->cells[63] = x ? *x : -1;
+    *out = workspace->cells[63] + 1;
+    return 0;
+}
+
+int probe_node(const double *x, double *out, probe_workspace_t *workspace) {
+    if (!workspace) return 7;
+    workspace->cells[0] = x ? *x : -1;
+    *out = 2 * workspace->cells[0];
+    return 0;
+}
+"""
+
+
+def _artifact(tmp_path: Path, header: str = _HEADER, *, workspace: bool = True) -> Path:
+    tensor = {"dtype": "float64", "shape": [1]}
+    fields = {
+        "inputs": [{**tensor, "name": "x", "nullable": True}],
+        "outputs": [{**tensor, "name": "out"}],
+    }
+    report: dict[str, Any] = {
+        "header": "probe.h",
+        "prefix": "probe",
+        "entrypoint": {**fields, "symbol": "probe_run"},
+        "nodes": [{**fields, "symbol": "probe_node", "id": "double"}],
+    }
+    if workspace:
+        # Simulate a report produced on a different ABI.
+        report["workspace"] = {"host_bytes": 1, "host_alignment": 1}
+    (tmp_path / "probe.h").write_text(header)
+    path = tmp_path / "probe_report.json"
+    path.write_text(json.dumps(report))
+    return path
+
+
+def test_raw_workspace_uses_compiled_layout_and_keeps_storage_alive(
+    tmp_path: Path,
+) -> None:
+    model = load_compiled(_artifact(tmp_path))
+    assert model.workspace_bytes == 64 * ctypes.sizeof(ctypes.c_double)
+    assert model.workspace_alignment == 64
+    workspace = model.allocate_workspace()
+    assert ctypes.sizeof(workspace) == model.workspace_bytes
+    assert ctypes.addressof(workspace) % model.workspace_alignment == 0
+    assert model.run()["out"][0] == 0
+    assert model.run_node("double", x=None)["out"][0] == -2
+
+    call = model._entry.call
+    del model
+    gc.collect()
+    output = np.array([3.0])
+    with pytest.raises(TypeError):
+        call(None, output.ctypes.data)
+    assert call(None, output.ctypes.data, None) == 7
+    assert output[0] == 3
+    for value in (5.0, -9.0):
+        x = np.array([value])
+        assert call(x.ctypes.data, output.ctypes.data, workspace) == 0
+        assert output[0] == value + 1
+
+
+def test_model_and_node_have_disjoint_overlapping_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = load_compiled(_artifact(tmp_path))
+    barrier = threading.Barrier(4, timeout=10)
+    addresses: list[int] = []
+
+    def synchronize(entry: harness._Entrypoint) -> None:
+        call = entry.call
+
+        def invoke(*args: Any, **kwargs: Any) -> int:
+            addresses.append(ctypes.addressof(args[-1]))
+            barrier.wait()
+            return call(*args, **kwargs)
+
+        monkeypatch.setattr(entry, "call", invoke)
+
+    synchronize(model._entry)
+    synchronize(model._nodes["double"])
+
+    def run(index: int) -> float:
+        x = np.array([float(index)])
+        result = model.run(x=x) if index % 2 else model.run_node("double", x=x)
+        return float(result["out"][0])
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        assert list(executor.map(run, range(4))) == [0, 2, 4, 4]
+    addresses.sort()
+    assert all(p % model.workspace_alignment == 0 for p in addresses)
+    assert all(b - a >= model.workspace_bytes for a, b in zip(addresses, addresses[1:]))
+
+
+@pytest.mark.parametrize(
+    ("header", "workspace"),
+    [
+        (_HEADER, False),
+        ("int probe_run(void) { return 1; }", True),
+        (_HEADER.replace("ALIGNMENT 64", "ALIGNMENT 0"), True),
+        (_HEADER.replace("sizeof(probe_workspace_t)", "0"), True),
+        (_HEADER.replace("sizeof(probe_workspace_t)", "((size_t)-1)"), True),
+    ],
+)
+def test_incompatible_workspace_contract_fails_at_load(
+    tmp_path: Path, header: str, workspace: bool
+) -> None:
+    with pytest.raises(HarnessError, match="workspace"):
+        load_compiled(_artifact(tmp_path, header, workspace=workspace))
+
+
+def test_legacy_pair_keeps_its_original_call_signature(tmp_path: Path) -> None:
+    header = """
+int probe_run(const double *x, double *out) { *out = *x + 1; return 0; }
+int probe_node(const double *x, double *out) { *out = 2 * *x; return 0; }
+"""
+    model = load_compiled(_artifact(tmp_path, header, workspace=False))
+    assert model.workspace_bytes == 0
+    with pytest.raises(HarnessError, match="Legacy"):
+        model.allocate_workspace()
+    x = np.array([3.0])
+    assert model.run(x=x)["out"][0] == 4
+    assert model.run_node("double", x=x)["out"][0] == 6
