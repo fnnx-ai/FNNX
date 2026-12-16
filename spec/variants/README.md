@@ -1,6 +1,6 @@
 # Variants
 
-A variant defines the execution semantics of an artifact. `manifest.variant` names it, and [`../core.md`](../core.md) defines both the dispatch rule and what a variant owns.
+A variant defines the execution semantics of an artifact. `manifest.variant` names it, and [`../base_format.md`](../base_format.md) defines both the dispatch rule and what a variant owns.
 
 | Key | Document | Summary | Classification |
 | --- | --- | --- | --- |

@@ -69,7 +69,7 @@ export class Model {
 
     /**
      * The handler is built on first use, so an artifact whose variant or operations this
-     * consumer cannot execute still exposes what Core defines.
+     * consumer cannot execute still exposes what the Base Format defines.
      */
     protected getHandler(): LocalHandler {
         this.handler ??= new LocalHandler(

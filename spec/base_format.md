@@ -1,16 +1,16 @@
-# FNNX Core
+# FNNX Base Format
 
-FNNX Core defines what every FNNX artifact carries, whatever computation it holds. It defines the package format, the root files, the declared interface, the data types, the operation instance and environment declarations, and the metadata. It also defines how a consumer decides whether it can handle an artifact. The [variants](variants/README.md) define what differs between kinds of computation. [compatibility.md](compatibility.md) defines the compatibility expectations for each construct.
+The FNNX Base Format defines what every FNNX artifact carries, whatever computation it holds. It defines the package format, the root files, the declared interface, the data types, the operation instance and environment declarations, and the metadata. It also defines how a consumer decides whether it can handle an artifact. The [variants](variants/README.md) define what differs between kinds of computation. [compatibility.md](compatibility.md) defines the compatibility expectations for each construct.
 
 ## The artifact model
 
 An FNNX artifact is a tree of files that describes itself. The files declare the external interface. They declare the operation instances, and hold the payload data those instances need. They describe how the pieces compose, in a form the variant defines. They can also describe the execution environment and carry metadata.
 
-[README.md](README.md) defines the three roles, and each requirement here names the role it addresses. Core divides consumers into two kinds. An inspection consumer reads the declarations only. An execution consumer also runs the computation.
+[README.md](README.md) defines the three roles, and each requirement here names the role it addresses. The Base Format divides consumers into two kinds. An inspection consumer reads the declarations only. An execution consumer also runs the computation.
 
 An artifact carries no global format-version field, and consumers MUST NOT expect one. Meaning comes from the construct names the artifact itself carries: `manifest.variant`, the operation type names in `ops.json`, the environment kind keys in `env.json`, and the dtype names. A consumer checks which of those names it implements. It never compares version numbers.
 
-Core itself has no versioned name. An artifact cannot state which revision of Core it targets. A Core rule therefore never changes incompatibly. An incompatible revision is published as a new named construct, not as a change to an established rule.
+The Base Format itself has no versioned name. An artifact cannot state which revision of the Base Format it targets. A rule of the Base Format therefore never changes incompatibly. An incompatible revision is published as a new named construct, not as a change to an established rule.
 
 *Note: the version in [schemas/combined.json](schemas/combined.json) identifies that schema bundle and the specification revision it came from. It is not part of an artifact. Where a schema and this document disagree, this document is normative.*
 
@@ -391,7 +391,7 @@ An extension takes one of two forms. It mints a new versioned name: a variant, a
 
 ## Variant dispatch
 
-`manifest.variant` names the variant. The variant decides everything Core leaves open:
+`manifest.variant` names the variant. The variant decides everything the Base Format leaves open:
 
 - the schema and meaning of `variant_config.json`
 - the layout of `variant_artifacts/`
@@ -401,6 +401,6 @@ An extension takes one of two forms. It mints a new versioned name: a variant, a
 
 The [variants](variants/README.md) index the defined variants.
 
-A consumer that does not implement the named variant MUST report the artifact as unsupported and MUST name the variant it did not recognize. It MUST NOT execute the artifact on a guess, fall back to another variant, or infer an execution model from the artifact's contents. It MAY still read what Core defines, because the effective manifest, the dtypes, the metadata and the tags are variant-independent.
+A consumer that does not implement the named variant MUST report the artifact as unsupported and MUST name the variant it did not recognize. It MUST NOT execute the artifact on a guess, fall back to another variant, or infer an execution model from the artifact's contents. It MAY still read what the Base Format defines, because the effective manifest, the dtypes, the metadata and the tags are variant-independent.
 
 The other named constructs differ in role only. An unrecognized operation type makes the artifact unexecutable. An unrecognized `env.json` key is one alternative among several, and the consumer ignores it. A consumer MUST NOT approximate a construct it does not implement. An artifact that a consumer cannot execute correctly MUST fail visibly instead of producing results of unknown meaning.

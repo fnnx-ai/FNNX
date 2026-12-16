@@ -88,7 +88,7 @@ class DtypesManager:
                 )
         elif isinstance(data, int):
             # A whole JSON number also satisfies a declared `float`: some JSON
-            # parsers erase the 2.0/2 distinction, and core.md permits the leniency.
+            # parsers erase the 2.0/2 distinction, and base_format.md permits the leniency.
             if dtype_name not in ("integer", "float"):
                 raise TypeError(
                     f"Invalid data type, expected `integer`, got `{dtype_name}`"

@@ -28,8 +28,8 @@ const VARIANTS: Record<string, { validate: VariantValidator; runtime: ConcreteVa
 };
 
 /**
- * Validates the declarations of a known variant. An unknown variant is left alone: Core-level
- * reading stays available, and execution reports the variant as unsupported.
+ * Validates the declarations of a known variant. An unknown variant is left alone: what the Base
+ * Format defines stays readable, and execution reports the variant as unsupported.
  */
 export function validateVariantDeclarations(
     manifest: Manifest,

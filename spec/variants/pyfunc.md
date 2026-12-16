@@ -77,7 +77,7 @@ Beyond that, the variant validates no IO. It takes output values from the return
 
 The computation MUST produce every output declared in the manifest. A returned mapping that omits a declared output is an error. Consumers ignore additional keys that correspond to no declared output.
 
-Dynamic attributes reach the function as the caller supplied them, completed with the defaults declared in the manifest ([`../core.md`](../core.md#default-values)). The variant applies no filtering. An op instance invoked through the context applies its own mapping and defaults.
+Dynamic attributes reach the function as the caller supplied them, completed with the defaults declared in the manifest ([`../base_format.md`](../base_format.md#default-values)). The variant applies no filtering. An op instance invoked through the context applies its own mapping and defaults.
 
 ## Module loading and isolation
 

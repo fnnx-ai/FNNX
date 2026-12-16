@@ -45,11 +45,11 @@ The meaning of the computation does not depend on the execution environment. Con
 
 ## Dynamic attributes
 
-A node's `extra_dynattrs` merge over the caller-supplied attribute mapping, and the node's value wins for a name present in both. Values in `extra_dynattrs` are strings. The merge applies to that node's invocation only, and MUST NOT reach another node. A producer can therefore pin an attribute for one node and leave the rest of the graph under caller control. The op instance then resolves the merged mapping as [`../core.md`](../core.md) describes.
+A node's `extra_dynattrs` merge over the caller-supplied attribute mapping, and the node's value wins for a name present in both. Values in `extra_dynattrs` are strings. The merge applies to that node's invocation only, and MUST NOT reach another node. A producer can therefore pin an attribute for one node and leave the rest of the graph under caller control. The op instance then resolves the merged mapping as [`../base_format.md`](../base_format.md) describes.
 
 ## Value validation
 
-A consumer validates the values bound to a node's `inputs` before it invokes the node, against the op instance's input declarations. [`../core.md`](../core.md) states the validation requirement and the dtype and shape rules.
+A consumer validates the values bound to a node's `inputs` before it invokes the node, against the op instance's input declarations. [`../base_format.md`](../base_format.md) states the validation requirement and the dtype and shape rules.
 
 Validation is per node and per op instance. The manifest's `shape` entries describe the model's external interface and are not re-checked at each node.
 
