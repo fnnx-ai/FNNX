@@ -6,6 +6,7 @@ import copy
 import ctypes
 import gc
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -165,12 +166,13 @@ def test_unsupported_runtime_preserves_mappings(
 @pytest.mark.skipif(
     sys.implementation.name != "cpython"
     or not sys.platform.startswith("linux")
+    or platform.libc_ver()[0] != "glibc"
     or not Path("/proc/self/maps").exists()
     or not any(shutil.which(name) for name in harness.COMPILER_CANDIDATES)
     or hasattr(ctypes.CDLL, "close")
     or hasattr(ctypes.CDLL, "__del__")
     or not hasattr(ctypes.CDLL(None), "dlclose"),
-    reason="requires CPython, Linux dynamic loader and C compiler",
+    reason="requires CPython, Linux glibc dynamic loader and C compiler",
 )
 def test_generated_libraries_release_only_after_last_use(tmp_path: Path) -> None:
     process = subprocess.run(
