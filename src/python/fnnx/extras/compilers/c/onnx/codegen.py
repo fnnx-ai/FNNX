@@ -192,6 +192,7 @@ class Program:
     buffer_uses: tuple[tuple[str, ...], ...] = ()
     default_item_count: int = 0
     index_tables: tuple[IndexTable, ...] = ()
+    inplace_pairs: tuple[tuple[str, str], ...] = ()
 
     @property
     def index_counts(self) -> dict[str, int]:
@@ -305,6 +306,7 @@ class _ProgramBuilder:
     statements: list[str] = field(default_factory=list, init=False)
     statement_owners: list[str] = field(default_factory=list, init=False)
     buffer_uses: list[tuple[str, ...]] = field(default_factory=list, init=False)
+    inplace_pairs: list[tuple[str, str]] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
         graph = self.prepared.model.graph
@@ -403,6 +405,7 @@ class _ProgramBuilder:
             runtime_dims=self.runtime_dims,
             body_owners=tuple([""] * len(prologue) + self.statement_owners),
             buffer_uses=tuple(self.buffer_uses),
+            inplace_pairs=tuple(self.inplace_pairs),
             default_item_count=self.default_item_count,
         )
 
@@ -1089,6 +1092,8 @@ class _ProgramBuilder:
                 if ref is not None
             )
         )
+        if not self.depth:
+            self.inplace_pairs.extend(emission.inplace_pairs)
         self._mark_emitted(context, emission.statements)
         statements = emission.statements
         # A C99 compound literal lives until its enclosing block ends. End

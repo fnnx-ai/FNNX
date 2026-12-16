@@ -182,8 +182,18 @@ def elementwise(
         )
     if conversions is not None:
         helpers = (*conversions.helpers, *helpers)
+    # Both loops load all scalars before storing out[index]. A broadcast
+    # operand may be needed at another index, so only allow full-shape reads.
     return NodeEmission(
-        functions=(*helpers, CFunction(name, definition)), statements=(call,)
+        functions=(*helpers, CFunction(name, definition)),
+        statements=(call,),
+        inplace_pairs=tuple(
+            (operand.expr, result.expr)
+            for operand in operands
+            if operand.shape == result.shape
+            and operand.elem_type == result.elem_type != TensorProto.STRING
+            and not operand.uniform
+        ),
     )
 
 

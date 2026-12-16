@@ -42,7 +42,8 @@ def test_reuse_respects_last_consumer_at_every_batch_size(tmp_path: Path) -> Non
         ]
     )
     result = compile_onnx(model, tmp_path, runtime_dims={"batch": 7})
-    assert result.report["memory"]["arena_bytes"] == 3 * 7 * 3 * 4
+    # t stays live through the last Sub. Its sibling chain reuses one array.
+    assert result.report["memory"]["arena_bytes"] == 2 * 7 * 3 * 4
     native = result.load()
     for batch in (7, 1, 3, 5, 6, 2, 4):
         x = np.arange(batch * 3, dtype=np.float32).reshape(batch, 3) - 5
@@ -83,7 +84,12 @@ def test_equal_byte_counts_keep_distinct_element_types(tmp_path: Path) -> None:
         ]
     )
     result = compile_onnx(model, tmp_path, dim_bindings={"batch": 1})
-    assert result.report["memory"]["arena_bytes"] == 3 * 3 * 4
+    assert result.report["memory"]["arena_bytes"] == 2 * 3 * 4
+    program = build_program(prepare_model(load_model(model)))
+    assert {b.elem_type for b in plan_memory(program).scratch} == {
+        TensorProto.INT32,
+        TensorProto.FLOAT,
+    }
     x = np.array([[-3.4, 2.8, 0.125]], dtype=np.float32)
     np.testing.assert_array_equal(result.load().run({"x": x})["y"], np.abs(np.trunc(x)))
 
@@ -143,7 +149,9 @@ def test_different_schedule_at_one_size_disables_reuse() -> None:
             )
         return program
 
-    assert len(plan_memory(build({"batch": 8})).scratch) == 2
+    base = build({"batch": 8})
+    assert len(plan_memory(replace(base, inplace_pairs=())).scratch) == 2
+    assert len(plan_memory(base).scratch) == 1
     verified = specialize(build, dims, dim_bindings={})
     assert len(plan_memory(verified).scratch) == 3
 
@@ -187,3 +195,87 @@ def test_geometry_arrays_live_only_during_one_kernel(tmp_path: Path) -> None:
                 source[..., :-2] + source[..., 1:-1] + source[..., 2:]
             ) / 3
         np.testing.assert_array_equal(compiled.run(x=data)["y"], expected)
+
+
+def test_pointwise_reuses_only_full_shape_scratch(tmp_path: Path) -> None:
+    model = _model(
+        [
+            helper.make_node("ReduceSum", ["x", "axes"], ["sum"], keepdims=1),
+            helper.make_node("Neg", ["x"], ["full"]),
+            helper.make_node("Add", ["sum", "full"], ["shifted"]),
+            helper.make_node("Mul", ["shifted", "shifted"], ["squared"]),
+            helper.make_node("Neg", ["squared"], ["y"]),
+        ]
+    )
+    model.graph.initializer.append(
+        helper.make_tensor("axes", TensorProto.INT64, [1], [1])
+    )
+    program = build_program(prepare_model(load_model(model)))
+    symbols = {b.name: b.symbol for b in program.scratch}
+    assert (symbols["sum"], symbols["shifted"]) not in program.inplace_pairs
+    assert (symbols["full"], symbols["shifted"]) in program.inplace_pairs
+    result = compile_onnx(model, tmp_path, runtime_dims={"batch": 8})
+    assert result.report["memory"]["arena_bytes"] == 8 * (3 + 1) * 4
+    assert "restrict" not in result.header_path.read_text()
+    native = result.load()
+    rng = np.random.default_rng(16)
+    for batch in (8, 1, 4, 6, 8):
+        x = rng.integers(-32, 32, size=(batch, 3)).astype(np.float32)
+        original = x.copy()
+        expected = -((np.sum(x, axis=1, keepdims=True) - x) ** 2)
+        np.testing.assert_array_equal(native.run(x=x)["y"], expected)
+        np.testing.assert_array_equal(x, original)
+
+
+def test_one_non_pointwise_specialization_forbids_inplace_alias() -> None:
+    model = _model(
+        [
+            helper.make_node("Neg", ["x"], ["a"]),
+            helper.make_node("Abs", ["a"], ["b"]),
+            helper.make_node("Neg", ["b"], ["y"]),
+        ]
+    )
+    dims = (RuntimeDim("batch", 8, "batch"),)
+
+    def build(binding: Mapping[str, int]) -> Program:
+        program = build_program(
+            prepare_model(load_model(model), dim_bindings=binding), runtime_dims=dims
+        )
+        # The pointer schedule is unchanged, but one lowering needs separate arrays.
+        return replace(program, inplace_pairs=()) if binding["batch"] == 5 else program
+
+    assert len(plan_memory(build({"batch": 8})).scratch) == 1
+    verified = specialize(build, dims, dim_bindings={})
+    assert verified.buffer_uses
+    assert len(plan_memory(verified).scratch) == 2
+
+
+def test_pointwise_pipeline_keeps_node_arguments_independent(tmp_path: Path) -> None:
+    model = _model(
+        [
+            helper.make_node("Neg", ["x"], ["a"]),
+            helper.make_node("Add", ["x", "a"], ["b"]),
+            helper.make_node("Sub", ["b", "x"], ["c"]),
+            helper.make_node("Sub", ["c", "x"], ["y"]),
+        ]
+    )
+    spec = _spec(["batch", 3])
+    nodes = [
+        _Node(f"layer{i}", model, (f"v{i}",), (f"v{i + 1}",), (spec,), (spec,))
+        for i in range(3)
+    ]
+    bundle = _write_bundle(
+        tmp_path / "pointwise.fnnx",
+        nodes,
+        [_manifest_tensor("v0")],
+        [_manifest_tensor("v3")],
+    )
+    result = compile_bundle(bundle, tmp_path / "out", runtime_dims={"batch": 5})
+    # Two live pipeline edges and one array shared by each node's three temporaries.
+    assert result.report["memory"]["arena_bytes"] == 3 * 5 * 3 * 4
+    native = result.load()
+    for batch in (3, 5, 1, 4, 2):
+        x = np.arange(batch * 3, dtype=np.float32).reshape(batch, 3) - 5
+        np.testing.assert_array_equal(native.run(v0=x)["v3"], -8 * x)
+        for node in ("layer2", "layer0", "layer1"):
+            np.testing.assert_array_equal(native.run_node(node, {"x": x})["y"], -2 * x)

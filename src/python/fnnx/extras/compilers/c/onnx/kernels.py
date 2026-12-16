@@ -177,6 +177,8 @@ class NodeEmission:
     scratch: tuple[ScratchBuffer, ...] = ()
     constants: tuple[ConstantData, ...] = ()
     prechecks: tuple[str, ...] = ()
+    # Exact input/output aliases the kernel permits if the input dies at this call.
+    inplace_pairs: tuple[tuple[str, str], ...] = ()
 
 
 KernelGenerator = Callable[[NodeContext], NodeEmission]

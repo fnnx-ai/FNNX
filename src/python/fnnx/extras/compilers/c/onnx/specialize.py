@@ -91,6 +91,7 @@ def specialize(
     del programs
 
     same_schedule = True
+    inplace = set(plan.inplace_pairs)
 
     def checked(binding: dict[str, int]) -> Program:
         nonlocal same_schedule
@@ -100,13 +101,19 @@ def specialize(
         try:
             _check_binding(plan, program, binding, dims)
             same_schedule &= program.buffer_uses == plan.buffer_uses
+            inplace.intersection_update(program.inplace_pairs)
         except CompileError as error:
             raise CompileError(f"At {_probe_label(binding, dims)}: {error}") from error
         return program
 
     verified = _specialize_bodies(plan, dims, checked)
     # A single static allocation must be safe in every runtime branch.
-    return verified if same_schedule else replace(verified, buffer_uses=())
+    if not same_schedule:
+        return replace(verified, buffer_uses=(), inplace_pairs=())
+    return replace(
+        verified,
+        inplace_pairs=tuple(pair for pair in plan.inplace_pairs if pair in inplace),
+    )
 
 
 # --------------------------------------------------------------------------------------

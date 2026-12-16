@@ -105,6 +105,44 @@ def _pack(
     return replace(root, name="packed arena", shape=(capacity,)), aliases
 
 
+def _layout(
+    buffers: list[StaticBuffer], first: dict[str, int], last: dict[str, int]
+) -> tuple[int, StaticBuffer | None, dict[str, str]]:
+    slots = _slots(buffers, first, last)
+    packed = _pack(buffers, first, last, slots)
+    if packed is not None:
+        arena, aliases = packed
+        return arena.declared_count, arena, aliases
+    aliases = {
+        symbol: slot.buffer.symbol
+        for slot in slots
+        for symbol in slot.symbols
+        if symbol != slot.buffer.symbol
+    }
+    return sum(slot.buffer.declared_count for slot in slots), None, aliases
+
+
+def _coalesce(
+    program: Program, first: dict[str, int], last: dict[str, int]
+) -> tuple[dict[str, str], dict[str, int]]:
+    """Join whole lifetimes before packing: partial overlap is never safe in place."""
+    scratch = {b.symbol: b for b in program.scratch if b.symbol in first}
+    roots: dict[str, str] = {}
+    extended = last.copy()
+    for source, target in program.inplace_pairs:
+        if source not in scratch or target not in scratch or target in roots:
+            continue
+        left, right = scratch[source], scratch[target]
+        if (
+            first[source] < last[source] == first[target]
+            and left.elem_type == right.elem_type
+            and left.shape == right.shape
+        ):
+            root = roots[target] = roots.get(source, source)
+            extended[root] = last[target]
+    return roots, extended
+
+
 _TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\b[A-Za-z_]\w*\b')
 
 
@@ -124,19 +162,24 @@ def plan_memory(program: Program) -> Program:
             groups.setdefault(buffer.elem_type, []).append(buffer)
     aliases: dict[str, str] = {}
     arenas: dict[str, StaticBuffer] = {}
+    roots, extended = _coalesce(program, first, last)
     for buffers in groups.values():
         buffers.sort(key=lambda b: first[b.symbol])
-        slots = _slots(buffers, first, last)
-        packed = _pack(buffers, first, last, slots)
-        if packed is not None:
-            arena, ranges = packed
+        capacity, arena, ranges = _layout(buffers, first, last)
+        merged = [b for b in buffers if b.symbol not in roots]
+        if len(merged) < len(buffers):
+            # Joining intervals can change the greedy placement of other tensors.
+            # Keep the original plan unless in-place reuse saves memory.
+            size, shared, offsets = _layout(merged, first, extended)
+            if size < capacity:
+                arena, ranges = shared, offsets
+                for buffer in buffers:
+                    if buffer.symbol in roots:
+                        root = roots[buffer.symbol]
+                        ranges[buffer.symbol] = offsets.get(root, root)
+        if arena is not None:
             arenas[arena.symbol] = arena
-            aliases.update(ranges)
-            continue
-        for slot in slots:
-            for symbol in slot.symbols:
-                if symbol != slot.buffer.symbol:
-                    aliases[symbol] = slot.buffer.symbol
+        aliases.update(ranges)
     if not aliases:
         return program
 
@@ -154,6 +197,7 @@ def plan_memory(program: Program) -> Program:
         body=remap(program.body),
         nodes=tuple(replace(node, body=remap(node.body)) for node in program.nodes),
         buffer_uses=(),
+        inplace_pairs=(),
     )
 
 

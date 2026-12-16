@@ -635,6 +635,9 @@ class _PipelineBuilder:
             runtime_dims=self.runtime_dims,
             body_owners=body_owners,
             buffer_uses=tuple(buffer_uses),
+            inplace_pairs=tuple(
+                pair for program in programs.values() for pair in program.inplace_pairs
+            ),
         )
 
     def _compile_nodes(self, ordered: Sequence[PipelineNode]) -> dict[str, Program]:
