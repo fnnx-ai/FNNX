@@ -326,7 +326,7 @@ def bind_dims(
             for dim in _shape_dims(value.sequence_type.elem_type):
                 if dim.dim_param in dim_bindings:
                     _bind_dim(dim, dim_bindings, applied)
-        for dim in _dims(value_info):
+        for dim in _shape_dims(value):
             # A map takes a view of each tensor and validates its rank and extents
             # on every call. It does not allocate a default-sized input.
             if value_info.name in mapped and dim.dim_param not in dim_bindings:

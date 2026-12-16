@@ -32,3 +32,17 @@ def test_plain_tensor_is_always_present(tmp_path: Path, size: int) -> None:
     result = compile_onnx(model, tmp_path).load().run(x=x)
     np.testing.assert_array_equal(result["y"], -x)
     assert result["present"].item() is True
+
+
+@pytest.mark.parametrize("inputs", [[], [""]])
+def test_omitted_optional_is_absent(tmp_path: Path, inputs: list[str]) -> None:
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("OptionalHasElement", inputs, ["present"])],
+            "omitted",
+            [],
+            [helper.make_tensor_value_info("present", TensorProto.BOOL, [])],
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    assert compile_onnx(model, tmp_path).load().run()["present"].item() is False

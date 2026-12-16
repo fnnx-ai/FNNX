@@ -100,3 +100,54 @@ def test_unknown_optional_layout_is_not_treated_as_scalar(tmp_path: Path) -> Non
     model.graph.input[0].type.optional_type.elem_type.tensor_type.ClearField("shape")
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
+
+
+def test_symbolic_optional_tensor_accepts_bindings(tmp_path: Path) -> None:
+    model = _optional([1, 2], True)
+    model.graph.input[0].type.optional_type.elem_type.tensor_type.shape.dim[
+        0
+    ].dim_param = "n"
+    for tensor in (
+        model.graph.input[1],
+        model.graph.output[1],
+        *(attr.g.output[0] for attr in model.graph.node[1].attribute),
+    ):
+        tensor.type.tensor_type.shape.dim[0].dim_param = "n"
+    runtime = compile_onnx(model, tmp_path / "runtime", runtime_dims={"n": 6}).load()
+    for n in (0, 1, 2, 4, 6):
+        fixed = compile_onnx(model, tmp_path / str(n), dim_bindings={"n": n}).load()
+        values = np.arange(n * 2, dtype=np.float32).reshape(n, 2)
+        for compiled in [fixed, runtime] if n else [fixed]:
+            for x in (None, values[::-1]):
+                output = compiled.run(x=x, fallback=values)
+                assert output["present"].item() is (x is not None)
+                np.testing.assert_array_equal(
+                    output["value"], -values if x is None else x
+                )
+            with pytest.raises(HarnessError):
+                compiled.run(
+                    x=values[:0] if n else np.ones((1, 2), dtype=np.float32),
+                    fallback=values,
+                )
+
+
+@pytest.mark.parametrize("op", ["OptionalHasElement", "OptionalGetElement"])
+@pytest.mark.parametrize("invalid", ["attr", "overload", "missing", "extra", "version"])
+def test_invalid_optional_nodes_are_not_simplified(
+    tmp_path: Path, op: str, invalid: str
+) -> None:
+    model = _optional([3], False)
+    node = next(n for n in model.graph.node if n.op_type == op)
+    if invalid == "attr":
+        node.attribute.append(helper.make_attribute("unexpected", 1))
+    elif invalid == "overload":
+        node.overload = "unknown"
+    elif invalid == "missing":
+        node.input[:] = [""]
+        model.opset_import[0].version = 15
+    elif invalid == "extra":
+        node.input.append("x")
+    else:
+        model.opset_import[0].version = 14
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)

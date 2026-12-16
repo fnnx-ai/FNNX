@@ -152,3 +152,30 @@ def test_malformed_descriptors_return_status_before_read(tmp_path: Path) -> None
     assert call(ctypes.byref(view), destination) == 1
     dim.value = 0
     assert call(ctypes.byref(view), destination) == 0
+
+
+@pytest.mark.parametrize("optional,version", [(True, 15), (True, 18), (False, 18)])
+def test_sequence_presence_is_not_sequence_length(
+    tmp_path: Path, optional: bool, version: int
+) -> None:
+    model = _model("OptionalHasElement", optional=optional, item_shape=[None])
+    model.opset_import[0].version = version
+    model.graph.output[0].CopyFrom(
+        helper.make_tensor_value_info("output", TensorProto.BOOL, ())
+    )
+    compiled = compile_onnx(model, tmp_path).load()
+    if optional:
+        assert compiled.run()["output"].item() is False
+        assert compiled.run(items=None)["output"].item() is False
+    else:
+        with pytest.raises(HarnessError):
+            compiled.run()
+        model.opset_import[0].version = 17
+        with pytest.raises(CompileError):
+            compile_onnx(model, tmp_path / "legacy")
+    for items in ([], [np.empty(0, np.int32)], [np.ones(2, np.int32)]):
+        assert compiled.run(items=items)["output"].item() is True
+    with pytest.raises(HarnessError):
+        compiled.run(items=[np.ones(2, np.float32)])
+    with pytest.raises(HarnessError):
+        compiled.run(items=[np.ones((2, 1), np.int32)])

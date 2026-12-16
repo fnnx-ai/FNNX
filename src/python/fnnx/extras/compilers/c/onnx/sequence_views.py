@@ -360,6 +360,12 @@ def borrowed_views(graph: GraphProto, opset: int) -> dict[str, SequenceViewSpec]
             continue
         if not normalize_domain(node.domain) and node.op_type == "Loop":
             continue
+        if not normalize_domain(node.domain) and node.op_type == "OptionalHasElement":
+            if opset < (15 if inputs[node.input[0]].optional else 18):
+                raise CompileError(
+                    "OptionalHasElement expects an optional before opset 18."
+                )
+            continue
         if (
             not normalize_domain(node.domain)
             and node.op_type == "SequenceLength"

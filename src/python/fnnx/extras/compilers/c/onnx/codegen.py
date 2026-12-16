@@ -646,6 +646,9 @@ class _ProgramBuilder:
             self._emit_construct(inputs, _bound(outputs[0]), label)
             return
         if node.input and node.input[0] in self.prepared.views:
+            if node.op_type == "OptionalHasElement":
+                self._emit_optional(node, _bound(inputs[0]), _bound(outputs[0]), label)
+                return
             if node.op_type == "SequenceMap":
                 self._emit_map(
                     tuple(_bound(t) for t in inputs),

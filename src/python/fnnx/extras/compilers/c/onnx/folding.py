@@ -29,6 +29,7 @@ from onnx.reference.ops.aionnxml._op_list import (
     _build_registered_operators as _ml_implementations,
 )
 
+from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import E8M0
 from fnnx.extras.compilers.c.onnx.loader import (
     ML_DOMAIN,
@@ -391,24 +392,34 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
 def _simplify_tensor_optional(
     node: NodeProto, types: Mapping[str, TypeProto], opsets: Mapping[str, int]
 ) -> None:
-    # Since opset 18 a plain tensor is always present, even when it has zero elements.
+    if normalize_domain(node.domain) != STANDARD_DOMAIN:
+        return
+    version = opsets.get(STANDARD_DOMAIN, 0)
+    present = any(node.input)
     if (
-        normalize_domain(node.domain) != STANDARD_DOMAIN
-        or opsets.get(STANDARD_DOMAIN, 0) < 18
-        or len(node.input) != 1
+        version < 15
+        or node.attribute
+        or node.overload
+        or len(node.input) > 1
+        or (not present and (version < 18 or node.op_type == "OptionalGetElement"))
         or len(node.output) != 1
+        or not node.output[0]
     ):
-        return
-    operand = types.get(node.input[0])
-    if operand is None or operand.WhichOneof("value") != "tensor_type":
-        return
-    if node.op_type == "OptionalGetElement":
-        node.op_type = "Identity"
-    else:
-        value = helper.make_tensor("", TensorProto.BOOL, [], [True])
-        node.CopyFrom(
-            helper.make_node("Constant", [], node.output, name=node.name, value=value)
-        )
+        raise CompileError(f"Invalid {node.op_type} for opset {version}.")
+    if present:
+        operand = types.get(node.input[0])
+        if operand is None or not operand.HasField("tensor_type"):
+            return
+        if version < 18:
+            raise CompileError(f"{node.op_type} requires an optional before opset 18.")
+        if node.op_type == "OptionalGetElement":
+            node.op_type = "Identity"
+            return
+    # In opset 18 a plain tensor is present even when it has zero elements.
+    value = helper.make_tensor("", TensorProto.BOOL, [], [present])
+    node.CopyFrom(
+        helper.make_node("Constant", [], node.output, name=node.name, value=value)
+    )
 
 
 def _static_value(
