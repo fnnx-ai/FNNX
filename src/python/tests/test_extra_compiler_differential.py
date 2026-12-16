@@ -7150,9 +7150,8 @@ def test_the_ops_resting_on_the_sweep_alone_are_spelled_out():
     """
     exercised, ledgered_only, mentioned = _corpus_op_types()
 
-    assert sorted(set(KERNELS.registered_ops()) & ledgered_only) == [
-        (ML_DOMAIN, "LabelEncoder"),
-    ]
+    assert not set(KERNELS.registered_ops()) & ledgered_only
+    assert (ML_DOMAIN, "LabelEncoder") in exercised
     assert sorted(set(KERNELS.registered_ops()) - mentioned) == [
         ("", "GlobalLpPool"),
         ("", "MaxRoiPool"),
