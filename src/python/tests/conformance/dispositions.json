@@ -251,7 +251,8 @@
       "note": "The graph emitter evaluates the selected branch with its captured tensors and requires fixed output layouts."
     },
     "ImageDecoder": {
-      "disposition": "native-kernel"
+      "disposition": "native-kernel",
+      "note": "The fixed HWC kernel accepts subsets of BMP, Netpbm, TIFF and noninterlaced 8-bit PNG. Unsupported streams and dimension mismatches return INVALID_ARGUMENT at runtime."
     },
     "InstanceNormalization": {
       "disposition": "native-kernel"

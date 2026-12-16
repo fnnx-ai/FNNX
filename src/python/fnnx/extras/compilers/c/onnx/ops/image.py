@@ -300,7 +300,8 @@ static int $tiff(uint8_t* out, const uint8_t* x, size_t n,
 
 
 _DECODE = Template("""\
-/* Nonempty fixed HWC only. Unsupported streams or dimensions return INVALID_ARGUMENT.
+/* Nonempty fixed HWC only. Keep the input and output buffers separate.
+   Unsupported streams or dimensions return INVALID_ARGUMENT. Discard output on error.
    Accepts uncompressed 24/32-bit BMP, P1-P6 Netpbm (PGM up to 8 bits), and
    single-page uncompressed TIFF with upright interleaved 8-bit RGB or gray strips. */
 static int $decode(uint8_t* out, const uint8_t* x, size_t n,
@@ -364,9 +365,8 @@ def _image_decoder(context: NodeContext) -> NodeEmission:
         )
         extra = ", uint16_t* trees"
         dispatch = (
-            "    /* Non-interlaced PNG8 without transparency or animation.\n"
-            "       Gray to any output, RGB to RGB/BGR. Keep input separate\n"
-            "       from output and discard partial output on error. */\n"
+            "    /* Noninterlaced 8-bit PNG without transparency or animation.\n"
+            "       Grayscale to any output, RGB to RGB/BGR. */\n"
             f"    if (x[0] == 137) return {kernel_name(context, 'png')}("
             "out, x, n, height, width, format, trees);\n"
         )

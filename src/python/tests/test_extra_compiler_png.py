@@ -285,3 +285,14 @@ def test_png_checks_huffman_alphabets_and_match_ranges(tmp_path: Path) -> None:
             zlib.decompress(stream)
         with pytest.raises(HarnessError, match="status 1"):
             native.run(x=np.frombuffer(_sized_stream(stream), np.uint8))
+
+
+def test_png_decoder_present_only_for_feasible_input_capacity(tmp_path: Path) -> None:
+    for size in (64, 65):
+        artifact = compile_onnx(_model(size, (1, 1, 3)), tmp_path)
+        header = artifact.header_path.read_text()
+        assert "Discard output on error" in header
+        assert ("Noninterlaced 8-bit PNG" in header) == (size >= 65)
+        assert artifact.report["memory"]["arena_bytes"] == (708 if size >= 65 else 0)
+        with pytest.raises(HarnessError, match="status 1"):
+            artifact.load().run(x=np.zeros(size, dtype=np.uint8))
