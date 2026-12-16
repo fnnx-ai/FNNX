@@ -25,6 +25,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     copy_tensor,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.ops.axes import verify_same_shape
 from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     Scalar,
     combiner,
@@ -398,6 +399,7 @@ def _dropout(context: NodeContext) -> NodeEmission:
     mask = context.outputs[1] if len(context.outputs) > 1 else None
     if mask is None:
         return emission
+    verify_same_shape(context, result, mask)
     ones = elementwise(
         context,
         expression=expand("$one", mask.elem_type),

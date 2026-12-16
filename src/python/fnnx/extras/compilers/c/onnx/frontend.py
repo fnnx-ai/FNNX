@@ -59,6 +59,7 @@ def prepare_model(
     class_labels = remove_zipmap(model)
     declared_outputs = shapes.declared_output_types(model.graph)
     applied = shapes.bind_dims(model, bindings)
+    folding.prune_unused_dropout_masks(model.graph)
     shapes.drop_empty_shape_operands(model)
     shapes.state_stft_onesided(model)
     split_totals: dict[str, int] = {}

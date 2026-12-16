@@ -435,7 +435,12 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
     _resolve_constant_outputs(model.graph)
     _infer_ml_types(model.graph)
     inferred = _run_inference(model, strict=strict)
-    while _fill_underived_shapes(inferred.graph):
+    opset = next(
+        (o.version for o in model.opset_import if not normalize_domain(o.domain)), 0
+    )
+    while (
+        7 <= opset < 10 and _infer_dropout_masks(inferred.graph)
+    ) or _fill_underived_shapes(inferred.graph):
         _drop_shapeless_value_info(inferred.graph)
         inferred = _run_inference(inferred, strict=strict)
     return inferred
@@ -466,6 +471,32 @@ def _resolve_constant_outputs(graph: GraphProto) -> None:
         entry.type.CopyFrom(
             helper.make_tensor_type_proto(value.data_type, list(value.dims))
         )
+
+
+def _infer_dropout_masks(graph: GraphProto) -> bool:
+    # Dropout-7 declares a mask with the input's type and shape, but its
+    # shape function only populates the first output. Dropout-10 changed it to bool.
+    types = tensor_types(graph)
+    changed = False
+    for node in graph.node:
+        if (
+            node.op_type != "Dropout"
+            or normalize_domain(node.domain) != STANDARD_DOMAIN
+            or not node.input
+            or len(node.output) != 2
+            or not node.output[1]
+        ):
+            continue
+        source = types.get(node.input[0])
+        mask = node.output[1]
+        if (
+            source is not None
+            and static_shape(source) is not None
+            and static_shape(types.get(mask)) is None
+        ):
+            _set_tensor_type(graph, mask, source)
+            changed = True
+    return changed
 
 
 def _fill_underived_shapes(graph: GraphProto) -> bool:

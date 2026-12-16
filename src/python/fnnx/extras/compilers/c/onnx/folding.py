@@ -143,6 +143,18 @@ def fold_constants(model: ModelProto, opsets: Mapping[str, int]) -> int:
     return node_count - len(kept)
 
 
+def prune_unused_dropout_masks(graph: GraphProto) -> None:
+    referenced = _referenced_names(graph)
+    for node in graph.node:
+        if (
+            node.op_type == "Dropout"
+            and normalize_domain(node.domain) == STANDARD_DOMAIN
+            and len(node.output) == 2
+            and node.output[1] not in referenced
+        ):
+            del node.output[1]
+
+
 def prune_unused_initializers(graph: GraphProto) -> None:
     referenced = _referenced_names(graph)
     kept = [
