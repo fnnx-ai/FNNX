@@ -51,7 +51,7 @@ def test_integer_products_wrap_before_requantization(tmp_path: Path, op: str) ->
     w = np.full((2, 2 * half), 127, dtype=np.int8)
     w[0, half:] = -128
     conv = op == "Conv"
-    inputs = {
+    inputs: dict[str, np.ndarray] = {
         "x": x[:, :, None, None] if conv else x,
         "w": w[:, :, None, None] if conv else w.T,
         "xz": np.array(127, np.uint8),
