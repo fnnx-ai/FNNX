@@ -141,3 +141,41 @@ def test_sequence_length_conversion_checks_only_wider_targets(tmp_path: Path) ->
     artifact = compile_onnx(model, tmp_path)
     assert "#if SIZE_MAX > INT64_MAX" in artifact.header_path.read_text()
     assert artifact.load().run(items=[])["output"].item() == 0
+
+
+@pytest.mark.parametrize("bits32", [False, True])
+def test_workspace_includes_target_view_size_and_trailing_padding(
+    tmp_path: Path, bits32: bool
+) -> None:
+    command = _compiler(bits32)
+    model = _model(
+        [
+            helper.make_node("Equal", ["x", "z"], ["mask"]),
+            helper.make_node("Where", ["mask", "x", "z"], ["choice"]),
+            helper.make_node("Gather", ["choice", "order"], ["y"]),
+        ],
+        {"x": (TensorProto.STRING, [3]), "z": (TensorProto.STRING, [3])},
+        {"y": (TensorProto.STRING, [3])},
+        (helper.make_tensor("order", TensorProto.INT64, [3], [2, 0, 1]),),
+    )
+    result = compile_onnx(model, tmp_path, prefix="typed")
+    ws = result.report["workspace"]
+    assert ws["payload_bytes"] == 3 * ctypes.sizeof(StringView) + 3
+    assert ws["host_alignment"] == ctypes.alignment(StringView)
+    assert ws["padding_bytes"] == -ws["payload_bytes"] % ws["host_alignment"]
+    assert ws["host_bytes"] == ws["payload_bytes"] + ws["padding_bytes"]
+    expected = {
+        "ARENA_BYTES": 27 if bits32 else ws["payload_bytes"],
+        "WORKSPACE_ALIGNMENT": 4 if bits32 else ws["host_alignment"],
+        "WORKSPACE_BYTES": 28 if bits32 else ws["host_bytes"],
+        "TOTAL_BYTES": (28 if bits32 else ws["host_bytes"]) + 24,
+    }
+    source = tmp_path / "workspace.c"
+    checks = [
+        f"typedef char test_{key}[TYPED_{key} == {value} ? 1 : -1];"
+        for key, value in expected.items()
+    ]
+    source.write_text(
+        '#include "typed.h"\n' + "\n".join(checks) + "\n", encoding="ascii"
+    )
+    subprocess.run([*command, str(source)], check=True)
