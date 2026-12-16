@@ -969,6 +969,7 @@ class _ProgramBuilder:
             inputs=inputs,
             outputs=outputs,
             constants=self.constants,
+            runtime_shapes=bool(self.runtime_dims),
         )
         emission = spec.generator(context)
         self.prechecks.extend(emission.prechecks)

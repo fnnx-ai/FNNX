@@ -1,7 +1,7 @@
 """Discrete and short-time Fourier transforms.
 
 Full complex transforms use radix-2 decimation in frequency and evaluate the remaining
-odd-size transforms in symmetric pairs. A single statically sized row holds the work.
+odd-size transforms in symmetric pairs. Only a single odd block needs scratch.
 The real and one-sided transforms evaluate each bin directly in double precision.
 
 What varies between calls is addressing, not code: the transformed axis is read as an outer
@@ -52,6 +52,19 @@ _SIGNAL_COMPONENTS = (1, 2)
 # one however the C compiler parses it.
 _TURN = "6.283185307179586476925286766559"
 
+_REVERSE_TEMPLATE = Template("""\
+static size_t $name(size_t index, size_t blocks)
+{
+    size_t offset = 0;
+    while (blocks > 1) {
+        offset = offset * 2 + index % 2;
+        index /= 2;
+        blocks /= 2;
+    }
+    return offset;
+}""")
+
+
 _COMPLEX_TEMPLATE = Template("""\
 static void $name(
     $element* out,
@@ -65,55 +78,73 @@ static void $name(
 {
     const double turn = inverse ? $turn : -$turn;
     const $element scale = inverse ? ($element)1 / ($element)length : ($element)1;
-    size_t lead, trail;
+    size_t lead, trail, odd = length;
+    while (odd % 2 == 0) odd /= 2;
+    const size_t blocks = length / odd;
     for (lead = 0; lead < outer; ++lead) {
         for (trail = 0; trail < inner; ++trail) {
             const size_t from = (lead * samples * inner + trail) * 2;
             const size_t to = (lead * length * inner + trail) * 2;
-            size_t width = length, start, j;
-            for (j = 0; j < length; ++j) {
-                work[2 * j] = j < samples ? in[from + 2 * j * inner] : 0;
-                work[2 * j + 1] = j < samples ? in[from + 2 * j * inner + 1] : 0;
+            size_t start, j, group;
+            /* Pre-permute the output for radix-2 decimation in frequency.
+               Each odd block occupies bins start, start + blocks, ... */
+            for (start = 0; start < blocks; ++start) {
+                size_t sample = $reverse(start, blocks) * odd;
+                for (j = 0; j < odd; ++j, ++sample) {
+                    const size_t at = to + 2 * (start + j * blocks) * inner;
+                    out[at] = sample < samples ? in[from + 2 * sample * inner] : 0;
+                    out[at + 1] = sample < samples ? in[from + 2 * sample * inner + 1] : 0;
+                }
             }
-            /* Radix-2 decimation in frequency leaves odd-width transforms. */
-            while (width % 2 == 0) {
-                const size_t half = width / 2;
-                for (j = 0; j < half; ++j) {
-                    const double angle = turn * (double)j / (double)width;
-                    const $element c = ($element)cos(angle);
-                    const $element s = ($element)sin(angle);
-                    for (start = 0; start < length; start += width) {
-                        $element* a = work + 2 * (start + j);
-                        $element* b = a + 2 * half;
-                        const $element re = a[0] - b[0];
-                        const $element im = a[1] - b[1];
-                        a[0] += b[0];
-                        a[1] += b[1];
-                        b[0] = re * c - im * s;
-                        b[1] = re * s + im * c;
+            for (group = 1; group < blocks; group *= 2) {
+                const size_t span = length / group;
+                for (start = 0; start < blocks; start += 2 * group) {
+                    const size_t base = $reverse(start, blocks) * odd;
+                    for (j = 0; j < odd; ++j) {
+                        const size_t phase = base + j;
+                        const double angle = turn * (double)phase / (double)span;
+                        const $element c = ($element)cos(angle);
+                        const $element s = ($element)sin(angle);
+                        size_t k;
+                        for (k = 0; k < group; ++k) {
+                            $element* a = out + to + 2 * (start + k + j * blocks) * inner;
+                            $element* b = a + 2 * group * inner;
+                            const $element re = a[0] - b[0];
+                            const $element im = a[1] - b[1];
+                            a[0] += b[0];
+                            a[1] += b[1];
+                            b[0] = re * c - im * s;
+                            b[1] = re * s + im * c;
+                        }
                     }
                 }
-                width = half;
             }
-            for (start = 0; start < length; start += width) {
-                const $element* block = work + 2 * start;
-                const size_t blocks = length / width;
-                size_t bit, offset = 0, index = start / width;
-                /* The split stages put blocks in bit-reversed order. */
-                for (bit = 1; bit < blocks; bit *= 2) {
-                    offset = offset * 2 + index % 2;
-                    index /= 2;
+            if (odd == 1) {
+                if (inverse) {
+                    for (j = 0; j < length; ++j) {
+                        out[to + 2 * j * inner] *= scale;
+                        out[to + 2 * j * inner + 1] *= scale;
+                    }
                 }
-                for (j = 0; j < width; ++j) {
-                    const size_t at = to + 2 * (offset + j * blocks) * inner;
-                    $element cr = block[0], ci = block[1], sr = 0, si = 0;
+                continue;
+            }
+            /* Only one odd-size block needs scratch while it is overwritten. */
+            for (start = 0; start < blocks; ++start) {
+                for (j = 0; j < odd; ++j) {
+                    const size_t at = to + 2 * (start + j * blocks) * inner;
+                    work[2 * j] = out[at];
+                    work[2 * j + 1] = out[at + 1];
+                }
+                for (j = 0; j < odd; ++j) {
+                    const size_t at = to + 2 * (start + j * blocks) * inner;
+                    $element cr = work[0], ci = work[1], sr = 0, si = 0;
                     size_t k, phase = 0;
                     /* Opposite positions share a cosine and have opposite sines. */
-                    for (k = 1; k <= width / 2; ++k) {
-                        const $element* a = block + 2 * k;
-                        const $element* b = block + 2 * (width - k);
-                        phase = (phase + j) % width;
-                        const double angle = turn * (double)phase / (double)width;
+                    for (k = 1; k <= odd / 2; ++k) {
+                        const $element* a = work + 2 * k;
+                        const $element* b = work + 2 * (odd - k);
+                        phase = phase >= odd - j ? phase - (odd - j) : phase + j;
+                        const double angle = turn * (double)phase / (double)odd;
                         const $element c = ($element)cos(angle);
                         const $element s = ($element)sin(angle);
                         cr += (a[0] + b[0]) * c;
@@ -289,6 +320,15 @@ class _Transform:
         ]
 
 
+def _complex_workspace(length: int, variable: bool) -> int:
+    # Odd factors are not monotone across a bounded dimension family.
+    if variable:
+        return 2 * length
+    while length % 2 == 0:
+        length //= 2
+    return 0 if length == 1 else 2 * length
+
+
 def _dft(context: NodeContext) -> NodeEmission:
     source = context.require_input(0)
     result = context.require_output(0)
@@ -305,11 +345,19 @@ def _dft(context: NodeContext) -> NodeEmission:
     full_complex = source.shape[-1] == 2 and not onesided
     name = kernel_name(context, "complex" if full_complex else "direct", element)
     template = _COMPLEX_TEMPLATE if full_complex else _DFT_TEMPLATE
+    reverse = kernel_name(context, "reverse")
     kernel = CFunction(
-        name, template.substitute(name=name, element=element, turn=_TURN)
+        name,
+        template.substitute(name=name, element=element, turn=_TURN, reverse=reverse),
     )
+    functions: tuple[CFunction, ...] = (kernel,)
+    if full_complex:
+        functions = (
+            CFunction(reverse, _REVERSE_TEMPLATE.substitute(name=reverse)),
+            kernel,
+        )
     workspace = kernel_name(context, "work", element) if full_complex else None
-    max_length = 0
+    max_work = 0
     calls = {}
     for axis in (fixed,) if fixed is not None else range(rank - 1):
         choices = {}
@@ -325,9 +373,16 @@ def _dft(context: NodeContext) -> NodeEmission:
                     return NodeEmission(functions=(), statements=())
                 _verify_length(context, plan.length)
             if plan.shape == result.shape and plan.length > 0:
-                max_length = max(max_length, plan.length)
+                buffer = workspace
+                if workspace:
+                    required = _complex_workspace(
+                        plan.length, context.runtime_shapes and length is None
+                    )
+                    max_work = max(max_work, required)
+                    if not required:
+                        buffer = "NULL"
                 choices[plan.length] = call_kernel(
-                    name, plan.arguments(result, source, workspace)
+                    name, plan.arguments(result, source, buffer)
                 )
         if choices:
             calls[axis] = _select_length(context, runtime_length, choices)
@@ -336,18 +391,18 @@ def _dft(context: NodeContext) -> NodeEmission:
             f"Node `{context.label}`: no DFT axis and length produce the declared shape {list(result.shape)}."
         )
     scratch = (
-        (ScratchBuffer(workspace, result.elem_type, 2 * max_length),)
-        if workspace is not None
+        (ScratchBuffer(workspace, result.elem_type, max_work),)
+        if workspace is not None and max_work
         else ()
     )
     if fixed is not None:
         return NodeEmission(
-            functions=(kernel,), statements=(calls[fixed],), scratch=scratch
+            functions=functions, statements=(calls[fixed],), scratch=scratch
         )
     normalize = _normalize_helper(context.prefix)
     axis_operand = context.require_input(_AXIS_INPUT)
     return NodeEmission(
-        functions=(normalize, kernel),
+        functions=(normalize, *functions),
         statements=(_dispatch(context, axis_operand, rank, calls, normalize),),
         scratch=scratch,
     )

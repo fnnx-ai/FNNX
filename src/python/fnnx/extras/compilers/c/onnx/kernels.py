@@ -67,6 +67,7 @@ class NodeContext:
     inputs: tuple[TensorRef | None, ...]
     outputs: tuple[TensorRef | None, ...]
     constants: Mapping[str, TensorProto] = field(default_factory=dict)
+    runtime_shapes: bool = False
 
     @property
     def label(self) -> str:

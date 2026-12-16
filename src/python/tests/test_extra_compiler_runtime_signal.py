@@ -244,3 +244,39 @@ def test_inverse_complex_dft_cancellation_at_signal_precision(tmp_path: Path) ->
     np.testing.assert_allclose(
         actual, np.stack((expected.real, expected.imag), axis=-1), rtol=1e-3, atol=1e-7
     )
+
+
+@pytest.mark.parametrize(
+    ("length", "odd_workspace"), [(1, 0), (12, 3), (15, 15), (480, 15), (1024, 0)]
+)
+def test_complex_dft_only_allocates_the_odd_block(
+    tmp_path: Path, length: int, odd_workspace: int
+) -> None:
+    model = _dft_model((length, 2), (length, 2), onesided=False)
+    artifact = compile_onnx(model, tmp_path)
+    assert artifact.report["memory"]["arena_bytes"] == 2 * odd_workspace * 4
+    x = np.random.default_rng(42).standard_normal((length, 2)).astype(np.float32)
+    result = artifact.load().run(x=x, axis=np.array(0, np.int64))["y"]
+    expected = np.fft.fft(x[:, 0] + 1j * x[:, 1])
+    np.testing.assert_allclose(
+        result, np.stack((expected.real, expected.imag), axis=1), rtol=2e-5, atol=3e-5
+    )
+
+
+def test_dft_scratch_covers_odd_lengths_below_the_power_of_two_bound(
+    tmp_path: Path,
+) -> None:
+    model = _dft_model((8, 2), (8, 2), onesided=False)
+    for info in (model.graph.input[0], model.graph.output[0]):
+        info.type.tensor_type.shape.dim[0].dim_param = "samples"
+    artifact = compile_onnx(model, tmp_path, runtime_dims={"samples": 8})
+    assert artifact.report["memory"]["arena_bytes"] >= 7 * 2 * 4
+    native = artifact.load()
+    rng = np.random.default_rng(1337)
+    for length in range(1, 9):
+        x = rng.normal(size=(length, 2)).astype(np.float32)
+        result = native.run(x=x, axis=np.array(0, np.int64))["y"]
+        expected = np.fft.fft(x[:, 0] + 1j * x[:, 1])
+        np.testing.assert_allclose(
+            result, np.stack((expected.real, expected.imag), axis=1), atol=1e-6
+        )
