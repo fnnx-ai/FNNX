@@ -584,9 +584,7 @@
       "disposition": "native-kernel"
     },
     "SplitToSequence": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "native-kernel"
     },
     "Sqrt": {
       "disposition": "native-kernel"
