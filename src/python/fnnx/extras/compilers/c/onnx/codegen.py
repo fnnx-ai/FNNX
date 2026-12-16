@@ -710,22 +710,50 @@ class _ProgramBuilder:
                 label,
             )
 
-    def _literal_view(self, name: str, value: TensorProto, label: str) -> TensorRef:
+    def _literal_item(self, name: str, value: TensorProto) -> str:
         symbol = self._storage_symbol("sequence", "data")
         shape = tuple(value.dims)
         self.weights.append(StaticBuffer(name, symbol, value.data_type, shape, value))
         self.referenced.add(symbol)
         dims = self._shape_table(shape)
+        return f"{{{symbol}, {dims}, {len(shape)}u}}"
+
+    def _literal_view(self, name: str, value: TensorProto, label: str) -> TensorRef:
+        fields = self._literal_item(name, value)
         item = self.names.assign("item", fallback="item")
         view = self.names.assign("view", fallback="view")
         self._emit(
             (
-                f"const fnnx_tensor_view {item} = {{{symbol}, {dims}, {len(shape)}u}};",
+                f"const fnnx_tensor_view {item} = {fields};",
                 f"const fnnx_sequence_view {view} = {{&{item}, 1}};",
             ),
             label,
         )
         return TensorRef(name, value.data_type, (1,), f"(&{view})")
+
+    def _sequence_default(
+        self, source: TensorRef, values: tuple[TensorProto, ...], count: str, label: str
+    ) -> TensorRef:
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        self._emit((f"if (!{source.expr} && !{count}) return {status};",), label)
+        items = "NULL"
+        if values:
+            items = self.names.assign("defaults", fallback="defaults")
+            contents = ", ".join(self._literal_item(source.name, v) for v in values)
+            self._emit(
+                (f"const fnnx_tensor_view {items}[{len(values)}] = {{{contents}}};",),
+                label,
+            )
+        initial = self.names.assign("initial", fallback="initial")
+        selected = self.names.assign("selected", fallback="selected")
+        self._emit(
+            (
+                f"const fnnx_sequence_view {initial} = {{{items}, {len(values)}u}};",
+                f"const fnnx_sequence_view* {selected} = {source.expr} ? {source.expr} : &{initial};",
+            ),
+            label,
+        )
+        return TensorRef(source.name, source.elem_type, source.shape, selected)
 
     def _emit_sequence_loop(self, node: NodeProto, label: str) -> None:
         loop = self.prepared.sequence_loops[node.output[0]]
@@ -764,6 +792,10 @@ class _ProgramBuilder:
             prefix = _bound(self._read_ref(initial, label)) if initial else None
             if prefix:
                 refs.append(prefix)
+                if name in loop.defaults:
+                    prefix = self._sequence_default(
+                        prefix, loop.defaults[name], count, label
+                    )
             refs.append(result)
             self._emit_map_result(sources, result, count, prefix, label)
         self._emit(("}",), label)
@@ -800,7 +832,7 @@ class _ProgramBuilder:
         assert action is not None
         args = tuple(inputs[i] for i in action.operands)
         specs = tuple(views[t.name] for t in args)
-        if action.op == "Identity":
+        if not target.needs_storage:
             destination = out.expr
             self._emit((f"if (!{out.expr}) return {status};",), label)
             if prefix:

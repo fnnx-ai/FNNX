@@ -106,6 +106,10 @@ def map_kernel(
         rank = "a->rank"
         window, compute = slice_code(action.window, dtype)
         extent = "size_t width = k == axis ? length : (size_t)a->shape[k];"
+    elif action.op == "Identity":
+        rank = "a->rank"
+        extent = "size_t width = (size_t)a->shape[k];"
+        compute = "if (n) memcpy(dst, a->data, n * sizeof(*dst));"
     elif action.op == "Shape":
         rank = "1u"
         extent = "size_t width = a->rank;"

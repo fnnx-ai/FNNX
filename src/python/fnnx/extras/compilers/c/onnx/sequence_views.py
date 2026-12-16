@@ -31,10 +31,13 @@ class SequenceViewSpec:
     parts: int = 0
     singleton: bool = False
     action: MapAction | None = None
+    materialize: bool = False
 
     @property
     def needs_storage(self) -> bool:
-        return self.action is not None and self.action.op != "Identity"
+        return self.materialize or (
+            self.action is not None and self.action.op != "Identity"
+        )
 
 
 def _sequence(value: TypeProto, parts: int = 0) -> SequenceViewSpec | None:
