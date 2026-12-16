@@ -48,6 +48,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
 from fnnx.extras.compilers.c.onnx.ops.shape_checks import reject_if
+from fnnx.extras.compilers.c.onnx.shapes import check_region_shape
 
 # GridSample arrived at 16, 20 generalized it past two spatial axes and renamed its modes,
 # and 22 widened the element types; RoiAlign arrived at 10, 16 added the coordinate
@@ -811,7 +812,7 @@ def _roi_align(context: NodeContext) -> NodeEmission:
         context.int_attribute("output_width"),
     )
     _require_float(context, rois)
-    _verify_regions(context, rois, indices, columns=4)
+    _verify_regions(context, rois, indices)
     verify_shape(context, result, (rois.shape[0], source.shape[1], *pooled))
     sampling_ratio = context.int_attribute("sampling_ratio")
     mode = _choice(context, "mode", "avg", _ROI_MODES)
@@ -874,7 +875,7 @@ def _max_roi_pool(context: NodeContext) -> NodeEmission:
             f"{list(pooled)}; ONNX defines it as a positive height and width."
         )
     _require_float(context, rois)
-    _verify_regions(context, rois, None, columns=5)
+    _verify_regions(context, rois, None)
     verify_shape(context, result, (rois.shape[0], source.shape[1], *pooled))
     if result.elem_count == 0:
         return NodeEmission(functions=(), statements=())
@@ -930,14 +931,9 @@ def _feature_map(context: NodeContext, source: TensorRef) -> tuple[int, int]:
 
 
 def _verify_regions(
-    context: NodeContext, rois: TensorRef, indices: TensorRef | None, *, columns: int
+    context: NodeContext, rois: TensorRef, indices: TensorRef | None
 ) -> None:
-    if len(rois.shape) != 2 or rois.shape[1] != columns:
-        raise CompileError(
-            f"Node `{context.label}`: `{context.node.op_type}` reads `{rois.name}` of "
-            f"shape {list(rois.shape)} as its regions; ONNX defines them as one row of "
-            f"{columns} value(s) per region."
-        )
+    check_region_shape(context.node, rois.shape)
     if indices is not None and indices.shape != (rois.shape[0],):
         raise CompileError(
             f"Node `{context.label}`: `{context.node.op_type}` takes one batch index per "

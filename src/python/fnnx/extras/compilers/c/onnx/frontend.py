@@ -68,7 +68,7 @@ def prepare_model(
     applied = shapes.bind_dims(model, bindings, mapped=mapped_inputs(model.graph))
     folding.prune_unused_dropout_masks(model.graph)
     shapes.drop_empty_shape_operands(model)
-    shapes.state_stft_onesided(model)
+    shapes.state_inference_defaults(model)
     split_totals: dict[str, int] = {}
     lower_sequences(model.graph, loaded.opsets, split_totals)
     model = shapes.infer_shapes(model)

@@ -1261,6 +1261,10 @@ class ShapeInferenceGapTest(unittest.TestCase):
         prepared = _prepare(model)
 
         self.assertEqual(_output_shape(prepared, "y"), (2, 3, 2, 2))
+        self.assertEqual(
+            list(prepared.model.graph.node[0].attribute[0].ints), [0, 2, 3]
+        )
+        self.assertEqual(len(model.graph.node[0].attribute), 0)
 
     def test_group_normalization_gives_its_result_the_shape_of_its_operand(self):
         """Inference stops inside GroupNormalization's body, which reshapes through shapes

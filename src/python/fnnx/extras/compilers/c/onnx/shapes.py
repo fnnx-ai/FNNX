@@ -271,22 +271,29 @@ def drop_empty_shape_operands(model: ModelProto) -> None:
             node.input[1] = ""
 
 
-def state_stft_onesided(model: ModelProto) -> None:
-    """Write STFT's own default for `onesided` into the nodes that leave it out.
-
-    ONNX's schema declares the default as 1 — and the reference evaluator applies it, so a
-    one-sided spectrum is what the op computes — while ONNX's shape inference falls back to
-    0 and sizes the result at the whole frame length rather than at its non-redundant half.
-    Stating the default the schema itself declares changes nothing about what the node
-    computes and leaves inference deriving the shape the op actually produces.
-    """
+def state_inference_defaults(model: ModelProto) -> None:
+    # ONNX inference assumes a full STFT spectrum and can leave the Constant
+    # inside MeanVarianceNormalization empty unless these defaults are explicit.
+    defaults = {"STFT": "onesided", "MeanVarianceNormalization": "axes"}
     for node in model.graph.node:
-        if node.op_type != "STFT" or normalize_domain(node.domain) != STANDARD_DOMAIN:
+        name = defaults.get(node.op_type)
+        if name is None or normalize_domain(node.domain) != STANDARD_DOMAIN:
             continue
-        if any(attribute.name == "onesided" for attribute in node.attribute):
-            continue
-        declared = onnx.defs.get_schema("STFT").attributes["onesided"].default_value
-        node.attribute.append(helper.make_attribute("onesided", declared.i))
+        if not any(attribute.name == name for attribute in node.attribute):
+            node.attribute.append(
+                onnx.defs.get_schema(node.op_type).attributes[name].default_value
+            )
+
+
+def check_region_shape(node: NodeProto, shape: tuple[int, ...]) -> None:
+    columns = 4 if node.op_type == "RoiAlign" else 5
+    if len(shape) != 2 or shape[1] != columns:
+        label = node.name or f"<unnamed {node.op_type}>"
+        raise CompileError(
+            f"Node `{label}`: `{node.op_type}` reads `{node.input[1]}` of "
+            f"shape {list(shape)} as its regions; ONNX defines them as one row of "
+            f"{columns} value(s) per region."
+        )
 
 
 def bind_dims(
@@ -698,6 +705,17 @@ def _run_inference(model: ModelProto, *, strict: bool) -> ModelProto:
             model, check_type=True, strict_mode=strict, data_prop=True
         )
     except Exception as exc:
+        # Newer ONNX versions reject malformed regions before kernel validation.
+        types = tensor_types(model.graph)
+        for node in model.graph.node:
+            if (
+                node.op_type in {"RoiAlign", "MaxRoiPool"}
+                and len(node.input) > 1
+                and normalize_domain(node.domain) == STANDARD_DOMAIN
+            ):
+                shape = static_shape(types.get(node.input[1]))
+                if shape is not None:
+                    check_region_shape(node, shape)
         raise CompileError(
             f"ONNX shape inference failed for graph `{graph_label(model.graph)}`: {exc}"
         ) from exc
