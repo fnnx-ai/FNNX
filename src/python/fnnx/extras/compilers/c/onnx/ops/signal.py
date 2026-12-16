@@ -1,12 +1,8 @@
-"""DFT and STFT: the transform written out as the sum ONNX defines it to be.
+"""Discrete and short-time Fourier transforms.
 
-A discrete Fourier transform is one sum per output bin over the samples of one axis, and a
-short-time transform is that same sum over a window slid along the signal. Both are emitted
-as exactly that — no factorization, no twiddle tables — so the code is the definition and its
-size does not depend on the transform's length. The transform is evaluated in `double`
-whatever the tensor holds, which is what numpy's own FFT does before rounding back to the
-input's type, so a `float` model is not compared against an oracle computed to a different
-precision.
+Full complex transforms use radix-2 decimation in frequency and evaluate the remaining
+odd-size transforms in symmetric pairs. A single statically sized row holds the work.
+The real and one-sided transforms evaluate each bin directly in double precision.
 
 What varies between calls is addressing, not code: the transformed axis is read as an outer
 block count, an inner stride and an extent, so one kernel per element type serves every axis,
@@ -31,6 +27,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
     NodeEmission,
+    ScratchBuffer,
     TensorRef,
     register_kernel,
 )
@@ -54,6 +51,84 @@ _SIGNAL_COMPONENTS = (1, 2)
 # 2*pi to more digits than a double carries, so the constant is the nearest representable
 # one however the C compiler parses it.
 _TURN = "6.283185307179586476925286766559"
+
+_COMPLEX_TEMPLATE = Template("""\
+static void $name(
+    $element* out,
+    const $element* in,
+    size_t outer,
+    size_t inner,
+    size_t samples,
+    size_t length,
+    int inverse,
+    $element* work)
+{
+    const double turn = inverse ? $turn : -$turn;
+    const $element scale = inverse ? ($element)1 / ($element)length : ($element)1;
+    size_t lead, trail;
+    for (lead = 0; lead < outer; ++lead) {
+        for (trail = 0; trail < inner; ++trail) {
+            const size_t from = (lead * samples * inner + trail) * 2;
+            const size_t to = (lead * length * inner + trail) * 2;
+            size_t width = length, start, j;
+            for (j = 0; j < length; ++j) {
+                work[2 * j] = j < samples ? in[from + 2 * j * inner] : 0;
+                work[2 * j + 1] = j < samples ? in[from + 2 * j * inner + 1] : 0;
+            }
+            /* Radix-2 decimation in frequency leaves odd-width transforms. */
+            while (width % 2 == 0) {
+                const size_t half = width / 2;
+                for (j = 0; j < half; ++j) {
+                    const double angle = turn * (double)j / (double)width;
+                    const $element c = ($element)cos(angle);
+                    const $element s = ($element)sin(angle);
+                    for (start = 0; start < length; start += width) {
+                        $element* a = work + 2 * (start + j);
+                        $element* b = a + 2 * half;
+                        const $element re = a[0] - b[0];
+                        const $element im = a[1] - b[1];
+                        a[0] += b[0];
+                        a[1] += b[1];
+                        b[0] = re * c - im * s;
+                        b[1] = re * s + im * c;
+                    }
+                }
+                width = half;
+            }
+            for (start = 0; start < length; start += width) {
+                const $element* block = work + 2 * start;
+                const size_t blocks = length / width;
+                size_t bit, offset = 0, index = start / width;
+                /* The split stages put blocks in bit-reversed order. */
+                for (bit = 1; bit < blocks; bit *= 2) {
+                    offset = offset * 2 + index % 2;
+                    index /= 2;
+                }
+                for (j = 0; j < width; ++j) {
+                    const size_t at = to + 2 * (offset + j * blocks) * inner;
+                    $element cr = block[0], ci = block[1], sr = 0, si = 0;
+                    size_t k, phase = 0;
+                    /* Opposite positions share a cosine and have opposite sines. */
+                    for (k = 1; k <= width / 2; ++k) {
+                        const $element* a = block + 2 * k;
+                        const $element* b = block + 2 * (width - k);
+                        phase = (phase + j) % width;
+                        const double angle = turn * (double)phase / (double)width;
+                        const $element c = ($element)cos(angle);
+                        const $element s = ($element)sin(angle);
+                        cr += (a[0] + b[0]) * c;
+                        ci += (a[1] + b[1]) * c;
+                        sr += (a[0] - b[0]) * s;
+                        si += (a[1] - b[1]) * s;
+                    }
+                    out[at] = (cr - si) * scale;
+                    out[at + 1] = (ci + sr) * scale;
+                }
+            }
+        }
+    }
+}""")
+
 
 _DFT_TEMPLATE = Template("""\
 static void $name(
@@ -191,13 +266,20 @@ class _Transform:
     def shape(self) -> tuple[int, ...]:
         return (*self.leading, self.bins, *self.trailing, self.written)
 
-    def arguments(self, result: TensorRef, source: TensorRef) -> list[str]:
-        return [
+    def arguments(
+        self, result: TensorRef, source: TensorRef, workspace: str | None
+    ) -> list[str]:
+        common = [
             result.expr,
             source.expr,
             f"{math.prod(self.leading)}u",
             f"{math.prod(self.trailing)}u",
             f"{self.samples}u",
+        ]
+        if workspace is not None:
+            return [*common, f"{self.length}u", str(int(self.inverse)), workspace]
+        return [
+            *common,
             f"{self.bins}u",
             f"{self.length}u",
             f"{self.components}u",
@@ -220,10 +302,14 @@ def _dft(context: NodeContext) -> NodeEmission:
     runtime_length = operand if length is None else None
     fixed = _fixed_axis(context, rank)
     element = c_type(result.elem_type)
-    name = kernel_name(context, element)
+    full_complex = source.shape[-1] == 2 and not onesided
+    name = kernel_name(context, "complex" if full_complex else "direct", element)
+    template = _COMPLEX_TEMPLATE if full_complex else _DFT_TEMPLATE
     kernel = CFunction(
-        name, _DFT_TEMPLATE.substitute(name=name, element=element, turn=_TURN)
+        name, template.substitute(name=name, element=element, turn=_TURN)
     )
+    workspace = kernel_name(context, "work", element) if full_complex else None
+    max_length = 0
     calls = {}
     for axis in (fixed,) if fixed is not None else range(rank - 1):
         choices = {}
@@ -239,20 +325,31 @@ def _dft(context: NodeContext) -> NodeEmission:
                     return NodeEmission(functions=(), statements=())
                 _verify_length(context, plan.length)
             if plan.shape == result.shape and plan.length > 0:
-                choices[plan.length] = call_kernel(name, plan.arguments(result, source))
+                max_length = max(max_length, plan.length)
+                choices[plan.length] = call_kernel(
+                    name, plan.arguments(result, source, workspace)
+                )
         if choices:
             calls[axis] = _select_length(context, runtime_length, choices)
     if not calls:
         raise CompileError(
             f"Node `{context.label}`: no DFT axis and length produce the declared shape {list(result.shape)}."
         )
+    scratch = (
+        (ScratchBuffer(workspace, result.elem_type, 2 * max_length),)
+        if workspace is not None
+        else ()
+    )
     if fixed is not None:
-        return NodeEmission(functions=(kernel,), statements=(calls[fixed],))
+        return NodeEmission(
+            functions=(kernel,), statements=(calls[fixed],), scratch=scratch
+        )
     normalize = _normalize_helper(context.prefix)
     axis_operand = context.require_input(_AXIS_INPUT)
     return NodeEmission(
         functions=(normalize, kernel),
         statements=(_dispatch(context, axis_operand, rank, calls, normalize),),
+        scratch=scratch,
     )
 
 

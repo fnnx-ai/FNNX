@@ -208,3 +208,39 @@ def test_transform_parameters_must_hold_one_integer(tmp_path: Path) -> None:
     model.graph.input[-1].type.tensor_type.shape.dim.add().dim_value = 2
     with pytest.raises(CompileError, match="single integer"):
         compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("length", [1, 7, 12, 16, 30, 45, 64])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_complex_dft_dynamic_length_and_strides(
+    length: int, inverse: bool, tmp_path: Path
+) -> None:
+    model = _dft_model(
+        (2, 15, 3, 2), (2, length, 3, 2), length=True, inverse=inverse, onesided=False
+    )
+    native = compile_onnx(model, tmp_path).load()
+    x = np.random.default_rng(42).standard_normal((2, 15, 3, 2)).astype(np.float32)
+    result = native.run(x=x, n=np.array(length, np.int32), axis=np.array(1, np.int64))
+    signal = x[..., 0] + 1j * x[..., 1]
+    expected = (np.fft.ifft if inverse else np.fft.fft)(signal, n=length, axis=1)
+    np.testing.assert_allclose(
+        result["y"],
+        np.stack((expected.real, expected.imag), axis=-1),
+        rtol=1e-3,
+        atol=1e-7,
+    )
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(x=x, n=np.array(length + 1, np.int32), axis=np.array(1, np.int64))
+
+
+def test_inverse_complex_dft_cancellation_at_signal_precision(tmp_path: Path) -> None:
+    model = _dft_model((10, 3, 2), (10, 3, 2), inverse=True, onesided=False)
+    x = np.zeros((10, 3, 2), np.float32)
+    x[..., 0] = np.arange(10, dtype=np.float32)[:, None] * [5, 10, -20]
+    actual = (
+        compile_onnx(model, tmp_path).load().run(x=x, axis=np.array(0, np.int64))["y"]
+    )
+    expected = np.fft.ifft(x[..., 0] + 1j * x[..., 1], axis=0)
+    np.testing.assert_allclose(
+        actual, np.stack((expected.real, expected.imag), axis=-1), rtol=1e-3, atol=1e-7
+    )
