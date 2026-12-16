@@ -904,7 +904,9 @@ class _ProgramBuilder:
                 raise CompileError("SequenceLength must return a scalar int64.")
             self._emit(
                 (
+                    "#if SIZE_MAX > INT64_MAX",
                     f"if ({source.expr}->count > INT64_MAX) return {status};",
+                    "#endif",
                     f"{result.expr}[0] = (int64_t){source.expr}->count;",
                 ),
                 label,

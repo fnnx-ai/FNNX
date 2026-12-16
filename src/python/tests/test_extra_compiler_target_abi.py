@@ -131,3 +131,13 @@ int bounds(size_t i, int64_t *a, int64_t *b)
         encoding="ascii",
     )
     subprocess.run([*command, str(source)], check=True)
+
+
+def test_sequence_length_conversion_checks_only_wider_targets(tmp_path: Path) -> None:
+    model = _sequence("SequenceLength")
+    model.graph.output[0].CopyFrom(
+        helper.make_tensor_value_info("output", TensorProto.INT64, [])
+    )
+    artifact = compile_onnx(model, tmp_path)
+    assert "#if SIZE_MAX > INT64_MAX" in artifact.header_path.read_text()
+    assert artifact.load().run(items=[])["output"].item() == 0
