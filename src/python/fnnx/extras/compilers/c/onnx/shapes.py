@@ -37,10 +37,18 @@ SHAPE_PRESERVING_OPS = frozenset({"GroupNormalization"})
 _SAME_SHAPE_AS_FIRST = frozenset(
     {
         "Abs",
+        "Acos",
+        "Acosh",
+        "Asin",
+        "Asinh",
+        "Atan",
+        "Atanh",
         "Cast",
         "CastLike",
         "Ceil",
         "Clip",
+        "Cos",
+        "Cosh",
         "Erf",
         "Exp",
         "Floor",
@@ -56,11 +64,39 @@ _SAME_SHAPE_AS_FIRST = frozenset(
         "Round",
         "Sigmoid",
         "Sign",
+        "Sin",
+        "Sinh",
         "Softmax",
         "Sqrt",
+        "Tan",
         "Tanh",
     }
 )
+
+_POINTWISE_BROADCAST = frozenset(
+    {
+        "Add",
+        "And",
+        "Div",
+        "Equal",
+        "Greater",
+        "GreaterOrEqual",
+        "Less",
+        "LessOrEqual",
+        "Max",
+        "Mean",
+        "Min",
+        "Mod",
+        "Mul",
+        "Or",
+        "Pow",
+        "Sub",
+        "Sum",
+        "Where",
+        "Xor",
+    }
+)
+
 
 # `ai.onnx.ml` ops the installed `onnx` package ships no type-and-shape inference function
 # for at all, plus the ones it has a function for that stop short of a case; see
@@ -406,7 +442,61 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
 def _fill_underived_shapes(graph: GraphProto) -> bool:
     preserved = _propagate_preserved_shapes(graph)
     checked = _constrain_checked_shapes(graph)
-    return _infer_ml_types(graph) or preserved or checked
+    propagated = _constrain_pointwise_shapes(graph)
+    return _infer_ml_types(graph) or preserved or checked or propagated
+
+
+def _constrain_pointwise_shapes(graph: GraphProto) -> bool:
+    """Propagate fixed output extents to kernels that validate their runtime layout.
+
+    Two branches of a pointwise calculation have the same shape if both originate
+    at the same tensor and neither broadcasts against anything but scalars or other
+    branches of that tensor. A vector of length one is not a scalar.
+    """
+    if not any(node.op_type in _CHECKED_LAYOUTS for node in graph.node):
+        return False
+    types = tensor_types(graph)
+    origins: dict[str, str] = {}
+    for node in graph.node:
+        if normalize_domain(node.domain) or len(node.output) != 1 or not node.input:
+            continue
+        result = node.output[0]
+        if node.op_type in _CHECKED_LAYOUTS and static_shape(types.get(result)) is None:
+            origins[result] = result
+        elif node.op_type in _SAME_SHAPE_AS_FIRST and node.input[0] in origins:
+            origins[result] = origins[node.input[0]]
+        elif node.op_type in _POINTWISE_BROADCAST:
+            roots = {
+                origins.get(name)
+                for name in node.input
+                if name and (name in origins or static_shape(types.get(name)) != ())
+            }
+            if len(roots) == 1 and (origin := roots.pop()) is not None:
+                origins[result] = origin
+
+    expected: dict[str, tuple[int, ...]] = {}
+    for entry in graph.output:
+        origin = origins.get(entry.name)
+        shape = static_shape(entry.type)
+        if origin is None or shape is None:
+            continue
+        if expected.setdefault(origin, shape) != shape:
+            raise CompileError(
+                f"Graph `{graph_label(graph)}`: conflicting output shapes for `{origin}`."
+            )
+
+    filled = False
+    for name, extents in expected.items():
+        actual = types.get(name)
+        if actual is None or not actual.tensor_type.elem_type:
+            continue
+        _set_tensor_type(
+            graph,
+            name,
+            helper.make_tensor_type_proto(actual.tensor_type.elem_type, list(extents)),
+        )
+        filled = True
+    return filled
 
 
 def _constrain_checked_shapes(graph: GraphProto) -> bool:
