@@ -10,12 +10,8 @@ precision.
 
 What varies between calls is addressing, not code: the transformed axis is read as an outer
 block count, an inner stride and an extent, so one kernel per element type serves every axis,
-rank and length. The axis itself may be named at run time — ONNX passes it as an operand from
-opset 20 — but only where it cannot change the shape of the result; `onesided` and
-`dft_length` both resize the axis they land on, and which axis that is has to be known before
-a buffer can be sized. The window functions and MelWeightMatrix have no kernels at all: their
-operands are their result's own shape, so a model that fixes them is folded away through the
-reference evaluator before dispatch, and one that does not is refused by the frontend.
+rank and length. Runtime axes, lengths and steps are accepted only when they produce the
+complete output shape that the model declares.
 """
 
 from __future__ import annotations
@@ -24,6 +20,9 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from string import Template
+from textwrap import indent
+
+from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import c_type
@@ -214,43 +213,46 @@ def _dft(context: NodeContext) -> NodeEmission:
     rank = _signal_rank(context, source)
     inverse = context.int_attribute("inverse") != 0
     onesided = context.int_attribute("onesided") != 0
-    length = _dft_length(context)
-
+    if len(result.shape) != rank:
+        raise CompileError(f"Node `{context.label}`: DFT must preserve the input rank.")
+    operand = context.optional_input(1)
+    length = _integer_operand(context, 1) if operand is not None else None
+    runtime_length = operand if length is None else None
     fixed = _fixed_axis(context, rank)
-    axes = (
-        (fixed,)
-        if fixed is not None
-        else _runtime_axes(context, rank, onesided, length)
-    )
-    plans = {
-        axis: _plan(
-            source.shape, axis, inverse=inverse, onesided=onesided, length=length
-        )
-        for axis in axes
-    }
-    for plan in plans.values():
-        verify_shape(context, result, plan.shape)
-    if result.elem_count == 0:
-        return NodeEmission(functions=(), statements=())
-    for plan in plans.values():
-        _verify_length(context, plan.length)
-
     element = c_type(result.elem_type)
     name = kernel_name(context, element)
     kernel = CFunction(
         name, _DFT_TEMPLATE.substitute(name=name, element=element, turn=_TURN)
     )
-    calls = {
-        axis: call_kernel(name, plan.arguments(result, source))
-        for axis, plan in plans.items()
-    }
+    calls = {}
+    for axis in (fixed,) if fixed is not None else range(rank - 1):
+        choices = {}
+        for candidate in _lengths(
+            length, runtime_length, result.shape[axis], onesided and not inverse
+        ):
+            plan = _plan(
+                source.shape, axis, inverse=inverse, onesided=onesided, length=candidate
+            )
+            if fixed is not None and runtime_length is None:
+                verify_shape(context, result, plan.shape)
+                if result.elem_count == 0:
+                    return NodeEmission(functions=(), statements=())
+                _verify_length(context, plan.length)
+            if plan.shape == result.shape and plan.length > 0:
+                choices[plan.length] = call_kernel(name, plan.arguments(result, source))
+        if choices:
+            calls[axis] = _select_length(context, runtime_length, choices)
+    if not calls:
+        raise CompileError(
+            f"Node `{context.label}`: no DFT axis and length produce the declared shape {list(result.shape)}."
+        )
     if fixed is not None:
         return NodeEmission(functions=(kernel,), statements=(calls[fixed],))
     normalize = _normalize_helper(context.prefix)
-    operand = context.require_input(_AXIS_INPUT)
+    axis_operand = context.require_input(_AXIS_INPUT)
     return NodeEmission(
         functions=(normalize, kernel),
-        statements=(_dispatch(context, operand, rank, calls, normalize),),
+        statements=(_dispatch(context, axis_operand, rank, calls, normalize),),
     )
 
 
@@ -266,40 +268,129 @@ def _stft(context: NodeContext) -> NodeEmission:
     batch, samples, components = signal.shape
     _verify_components(context, signal, components)
     window = context.optional_input(2)
-    step = _frame_step(context)
-    length = _frame_length(context, window)
-    _verify_length(context, length)
-    onesided = context.int_attribute("onesided") != 0
-    bins = length // 2 + 1 if onesided else length
-    frames = 1 + (samples - length) // step
-    if frames < 0:
+    step = _integer_operand(context, 1)
+    if step is not None and step < 1:
         raise CompileError(
-            f"Node `{context.label}`: `STFT` frames of {length} sample(s) do not fit a "
-            f"signal of {samples}; not one whole frame can be taken."
+            f"Node `{context.label}`: `STFT` steps {step} sample(s) between frames; ONNX "
+            "defines the step as the samples to advance by, which is positive."
         )
-    verify_shape(context, result, (batch, frames, bins, 2))
-    if result.elem_count == 0:
+    length = _frame_length(context, window)
+    onesided = context.int_attribute("onesided") != 0
+    frames, bins = _frame_layout(context, step, length, onesided)
+    if step is not None and length is not None and result.elem_count == 0:
         return NodeEmission(functions=(), statements=())
-
     element = c_type(result.elem_type)
     name = kernel_name(context, element)
     definition = _STFT_TEMPLATE.substitute(name=name, element=element, turn=_TURN)
-    arguments = [
-        result.expr,
-        signal.expr,
-        "NULL" if window is None else window.expr,
-        f"{batch}u",
-        f"{samples}u",
-        f"{components}u",
-        f"{frames}u",
-        f"{step}u",
-        f"{length}u",
-        f"{bins}u",
-    ]
+    runtime_length = context.optional_input(3) if length is None else None
+    choices = {}
+    for candidate in _lengths(length, runtime_length, bins, onesided):
+        if candidate is None or (window is not None and window.elem_count != candidate):
+            continue
+        if (candidate // 2 + 1 if onesided else candidate) != bins:
+            continue
+        selected = _step_for_frames(context, samples - candidate, frames, step)
+        if selected is None:
+            continue
+        guard, step_expr = selected
+        arguments = [
+            result.expr,
+            signal.expr,
+            "NULL" if window is None else window.expr,
+            f"{batch}u",
+            f"{samples}u",
+            f"{components}u",
+            f"{frames}u",
+            step_expr,
+            f"{candidate}u",
+            f"{bins}u",
+        ]
+        choices[candidate] = guard + call_kernel(name, arguments)
+    if not choices:
+        raise CompileError(
+            f"Node `{context.label}`: no STFT length and step produce the declared shape {list(result.shape)}."
+        )
     return NodeEmission(
         functions=(CFunction(name, definition),),
-        statements=(call_kernel(name, arguments),),
+        statements=(_select_length(context, runtime_length, choices),),
     )
+
+
+def _frame_layout(
+    context: NodeContext, step: int | None, length: int | None, onesided: bool
+) -> tuple[int, int]:
+    batch, samples, _ = context.require_input(0).shape
+    result = context.require_output(0)
+    if length is not None:
+        _verify_length(context, length)
+    if step is not None and length is not None:
+        bins = length // 2 + 1 if onesided else length
+        frames = 1 + (samples - length) // step
+        if frames < 0:
+            raise CompileError(
+                f"Node `{context.label}`: `STFT` frames of {length} sample(s) do not fit a "
+                f"signal of {samples}; not one whole frame can be taken."
+            )
+        verify_shape(context, result, (batch, frames, bins, 2))
+    if len(result.shape) != 4 or result.shape[0] != batch or result.shape[3] != 2:
+        raise CompileError(
+            f"Node `{context.label}`: invalid declared STFT shape {list(result.shape)}."
+        )
+    return result.shape[1], result.shape[2]
+
+
+def _step_for_frames(
+    context: NodeContext, span: int, frames: int, step: int | None
+) -> tuple[str, str] | None:
+    """Invert frames = 1 + floor(span / step) for positive integral steps."""
+    if frames == 0:
+        if span >= 0:
+            return None
+        low, high = -span, None
+    elif span < 0:
+        return None
+    else:
+        low = span // frames + 1
+        high = span // (frames - 1) if frames > 1 else None
+    if high is not None and low > high:
+        return None
+    if step is not None:
+        if step < low or (high is not None and step > high):
+            return None
+        return "", f"{step}u"
+    expr = f"{context.require_input(1).expr}[0]"
+    tests = [f"{expr} < {low}"]
+    if high is not None:
+        tests.append(f"{expr} > {high}")
+    status = f"{context.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+    guard = f"if ({' || '.join(tests)}) {{\n    return {status};\n}}\n"
+    return guard, f"(size_t){expr}"
+
+
+def _lengths(
+    fixed: int | None, operand: TensorRef | None, bins: int, halved: bool
+) -> tuple[int | None, ...]:
+    """A one-sided spectrum can represent either an even or an odd signal."""
+    if operand is None:
+        return (fixed,)
+    if not halved:
+        return (bins,) if bins else ()
+    return tuple(n for n in (2 * bins - 2, 2 * bins - 1) if n > 0)
+
+
+def _select_length(
+    context: NodeContext, operand: TensorRef | None, choices: dict[int, str]
+) -> str:
+    if operand is None:
+        return next(iter(choices.values()))
+    branches = [
+        f"if ({operand.expr}[0] == {n}) {{\n{indent(call, '    ')}\n}}"
+        for n, call in choices.items()
+    ]
+    branches.append(
+        f"{{\n    return {context.prefix.upper()}_{INVALID_ARGUMENT_STATUS};\n}}"
+    )
+    return " else ".join(branches)
 
 
 def _plan(
@@ -353,6 +444,14 @@ def _verify_components(
             f"{components}; ONNX defines it as 1 for a real signal and 2 for a complex one."
         )
 
+    if context.int_attribute("onesided"):
+        inverse = context.node.op_type == "DFT" and context.int_attribute("inverse")
+        if components != (2 if inverse else 1):
+            raise CompileError(
+                f"Node `{context.label}`: a one-sided transform requires "
+                f"{'complex' if inverse else 'real'} input."
+            )
+
 
 def _verify_length(context: NodeContext, length: int) -> None:
     if length < 1:
@@ -369,16 +468,8 @@ def _fixed_axis(context: NodeContext, rank: int) -> int | None:
         return _checked_axis(context, context.int_attribute("axis"), rank)
     if context.optional_input(_AXIS_INPUT) is None:
         return _checked_axis(context, _DEFAULT_AXIS, rank)
-    fixed = context.constant_input(_AXIS_INPUT)
-    if fixed is None:
-        return None
-    if fixed.size != 1:
-        raise CompileError(
-            f"Node `{context.label}`: the axis of `DFT` comes from "
-            f"`{context.require_input(_AXIS_INPUT).name}`, which holds {fixed.size} "
-            "values; ONNX defines it as a single one."
-        )
-    return _checked_axis(context, int(fixed.reshape(-1)[0]), rank)
+    axis = _integer_operand(context, _AXIS_INPUT)
+    return _checked_axis(context, axis, rank) if axis is not None else None
 
 
 def _checked_axis(context: NodeContext, axis: int, rank: int) -> int:
@@ -396,88 +487,36 @@ def _checked_axis(context: NodeContext, axis: int, rank: int) -> int:
     return axis + rank if axis < 0 else axis
 
 
-def _runtime_axes(
-    context: NodeContext, rank: int, onesided: bool, length: int | None
-) -> tuple[int, ...]:
-    """Every axis a run-time operand could name, where naming one cannot resize the result.
-
-    A one-sided transform returns half its length and a stated `dft_length` replaces it, so
-    either makes the extent of the transformed axis differ from the operand's — and which
-    axis that is then has to be known to size a buffer at all. With neither, every axis
-    leaves the operand's own extents, so the result is one shape whichever the operand names
-    and the choice is a run-time switch over compile-time call sites.
-    """
-    if onesided or length is not None:
+def _integer_operand(context: NodeContext, index: int) -> int | None:
+    operand = context.require_input(index)
+    if operand.elem_count != 1 or operand.elem_type not in (
+        TensorProto.INT32,
+        TensorProto.INT64,
+    ):
         raise CompileError(
-            f"Node `{context.label}`: `DFT` takes its axis from "
-            f"`{context.require_input(_AXIS_INPUT).name}`, which no initializer or constant "
-            f"folding fixes, while {'`onesided`' if onesided else '`dft_length`'} resizes "
-            "the axis it transforms; the shape of the result then depends on input data, "
-            "which the C compiler requires to be known at compile time."
+            f"Node `{context.label}`: `{operand.name}` must hold a single integer."
         )
-    return tuple(range(rank - 1))
+    fixed = context.constant_input(index)
+    return int(fixed.reshape(-1)[0]) if fixed is not None else None
 
 
-def _dft_length(context: NodeContext) -> int | None:
-    """The transform's length where the node states one, as a compile-time value."""
-    operand = context.optional_input(1)
-    if operand is None:
-        return None
-    fixed = context.constant_input(1)
-    if fixed is None or fixed.size != 1:
-        raise CompileError(
-            f"Node `{context.label}`: `DFT` takes its length from `{operand.name}`, which "
-            f"holds {'no single value' if fixed is not None else 'no value'} known at "
-            "compile time; the shape of the result then depends on input data, which the C "
-            "compiler cannot compile."
-        )
-    return int(fixed.reshape(-1)[0])
-
-
-def _frame_step(context: NodeContext) -> int:
-    operand = context.require_input(1)
-    fixed = context.constant_input(1)
-    if fixed is None or fixed.size != 1:
-        raise CompileError(
-            f"Node `{context.label}`: `STFT` takes its frame step from `{operand.name}`, "
-            f"which holds {'no single value' if fixed is not None else 'no value'} known "
-            "at compile time; how many frames the signal yields then depends on input "
-            "data, which the C compiler cannot compile."
-        )
-    step = int(fixed.reshape(-1)[0])
-    if step < 1:
-        raise CompileError(
-            f"Node `{context.label}`: `STFT` steps {step} sample(s) between frames; ONNX "
-            "defines the step as the samples to advance by, which is positive."
-        )
-    return step
-
-
-def _frame_length(context: NodeContext, window: TensorRef | None) -> int:
+def _frame_length(context: NodeContext, window: TensorRef | None) -> int | None:
     """How many samples one frame holds, from whichever operand the node states it with.
 
     ONNX takes it from `frame_length`, and from the window's own extent where the node
     passes a window instead; a node passing both states the same number twice.
     """
     stated = context.optional_input(3)
-    fixed = context.constant_input(3) if stated is not None else None
-    if stated is not None and (fixed is None or fixed.size != 1):
-        raise CompileError(
-            f"Node `{context.label}`: `STFT` takes its frame length from `{stated.name}`, "
-            f"which holds {'no single value' if fixed is not None else 'no value'} known "
-            "at compile time; the shape of the result then depends on input data, which "
-            "the C compiler cannot compile."
-        )
     spanned = _window_span(context, window)
-    if fixed is None:
+    if stated is None:
         if spanned is None:
             raise CompileError(
                 f"Node `{context.label}`: `STFT` states neither a window nor a frame "
                 "length; ONNX defines the frame from one of the two."
             )
         return spanned
-    length = int(fixed.reshape(-1)[0])
-    if spanned is not None and spanned != length:
+    length = _integer_operand(context, 3)
+    if length is not None and spanned is not None and spanned != length:
         raise CompileError(
             f"Node `{context.label}`: `STFT` was given a window of {spanned} sample(s) and "
             f"a frame length of {length}; ONNX defines a node stating both as stating the "

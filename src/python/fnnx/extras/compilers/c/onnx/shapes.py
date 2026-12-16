@@ -153,6 +153,8 @@ _CHECKED_LAYOUTS = frozenset(
         "OneHot",
         "AffineGrid",
         "Col2Im",
+        "DFT",
+        "STFT",
     }
 )
 

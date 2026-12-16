@@ -856,9 +856,8 @@ class StaticVerificationTest(unittest.TestCase):
 
         A window is `size` samples and nothing else, a mel matrix is its bin counts, a
         short-time transform is one frame per step of `frame_step` each `frame_length`
-        long, and a `dft_length` is the extent of the axis it transforms — so an operand
-        nothing fixes leaves a buffer the compiler cannot size. A window with a fixed result
-        length has a checked input instead, so leave that extent unknown here.
+        long, and a `dft_length` is the extent of the axis it transforms. Runtime
+        transform parameters require a fixed output shape to check against.
         """
         cases: tuple[tuple[str, list[str], list[ValueInfoProto], _AxisAttrs], ...] = (
             ("HannWindow", ["n"], [_tensor("y", TensorProto.FLOAT, ["samples"])], {}),
@@ -883,10 +882,10 @@ class StaticVerificationTest(unittest.TestCase):
             (
                 "STFT",
                 ["signal", "s", "", "s"],
-                [_tensor("y", TensorProto.FLOAT, [1, 3, 5, 2])],
+                [_unshaped("y")],
                 {},
             ),
-            ("DFT", ["signal", "s"], [_tensor("y", TensorProto.FLOAT, [1, 16, 2])], {}),
+            ("DFT", ["signal", "s"], [_unshaped("y")], {}),
         )
         for op_type, inputs, outputs, attributes in cases:
             with self.subTest(op_type=op_type):

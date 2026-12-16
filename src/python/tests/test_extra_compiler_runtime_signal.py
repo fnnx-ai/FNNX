@@ -1,0 +1,210 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("onnx")
+
+from onnx import ModelProto, TensorProto, helper, numpy_helper
+
+from fnnx.extras.compilers.c import compile_onnx
+from fnnx.extras.compilers.c.errors import CompileError, HarnessError
+
+
+def _dft_model(
+    shape: tuple[int, ...],
+    output: tuple[int, ...],
+    *,
+    length: bool = False,
+    inverse: bool = False,
+    onesided: bool = True,
+) -> ModelProto:
+    inputs = [
+        helper.make_tensor_value_info("x", TensorProto.FLOAT, shape),
+        helper.make_tensor_value_info("axis", TensorProto.INT64, []),
+    ]
+    if length:
+        inputs.append(helper.make_tensor_value_info("n", TensorProto.INT32, []))
+    return helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "DFT",
+                    ["x", "n" if length else "", "axis"],
+                    ["y"],
+                    onesided=int(onesided),
+                    inverse=int(inverse),
+                )
+            ],
+            "transform",
+            inputs,
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, output)],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+
+
+def test_dft_checks_axis_and_both_possible_real_fft_lengths(tmp_path: Path) -> None:
+    model = _dft_model((3, 4, 1), (3, 3, 2), length=True)
+    native = compile_onnx(model, tmp_path).load()
+    x = np.arange(12, dtype=np.float32).reshape(3, 4, 1)
+    for n in (4, 5):
+        for axis in (1, -2):
+            out = native.run(
+                {"x": x, "n": np.array(n, np.int32), "axis": np.array(axis, np.int64)}
+            )
+            expected = np.fft.rfft(x[..., 0], n=n)
+            np.testing.assert_allclose(
+                out["y"], np.stack((expected.real, expected.imag), axis=-1), atol=1e-5
+            )
+    for axis, n in ((0, 4), (1, 3), (1, -1), (1, 6), (-1, 4), (-4, 5)):
+        with pytest.raises(HarnessError, match="status 1"):
+            native.run(
+                {"x": x, "n": np.array(n, np.int32), "axis": np.array(axis, np.int64)}
+            )
+
+
+def test_dft_accepts_each_axis_that_fits_the_declared_result(tmp_path: Path) -> None:
+    model = _dft_model((4, 4, 1), (4, 4, 2), length=True, onesided=False)
+    native = compile_onnx(model, tmp_path).load()
+    x = np.arange(16, dtype=np.float32).reshape(4, 4, 1)
+    for axis in (0, -2):
+        out = native.run(
+            {"x": x, "n": np.array(4, np.int32), "axis": np.array(axis, np.int64)}
+        )
+        expected = np.fft.fft(x[..., 0], axis=0 if axis == 0 else 1)
+        np.testing.assert_allclose(
+            out["y"], np.stack((expected.real, expected.imag), axis=-1), atol=1e-5
+        )
+
+
+def test_inverse_real_transform_checks_resized_axis(tmp_path: Path) -> None:
+    model = _dft_model((2, 4, 2), (2, 6, 1), inverse=True)
+    native = compile_onnx(model, tmp_path).load()
+    x = np.arange(16, dtype=np.float32).reshape(2, 4, 2)
+    result = native.run({"x": x, "axis": np.array(-2, np.int64)})
+    expected = np.fft.irfft(x[..., 0] + 1j * x[..., 1])
+    np.testing.assert_allclose(result["y"][..., 0], expected, atol=1e-5)
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run({"x": x, "axis": np.array(0, np.int64)})
+
+
+def test_dft_rejects_an_impossible_declared_shape(tmp_path: Path) -> None:
+    model = _dft_model((3, 4, 1), (5, 5, 2), length=True)
+    with pytest.raises(CompileError, match="declared"):
+        compile_onnx(model, tmp_path)
+
+
+def _stft_model(
+    *, window: bool = False, output: tuple[int, ...] = (2, 3, 3, 2)
+) -> ModelProto:
+    inputs = [
+        helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 16, 1]),
+        helper.make_tensor_value_info("step", TensorProto.INT64, []),
+        helper.make_tensor_value_info("length", TensorProto.INT64, []),
+    ]
+    if window:
+        inputs.append(helper.make_tensor_value_info("window", TensorProto.FLOAT, [4]))
+    return helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "STFT", ["x", "step", "window" if window else "", "length"], ["y"]
+                )
+            ],
+            "frames",
+            inputs,
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, output)],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+
+
+def test_stft_allows_multiple_frame_steps_and_lengths(tmp_path: Path) -> None:
+    native = compile_onnx(_stft_model(), tmp_path).load()
+    x = np.arange(32, dtype=np.float32).reshape(2, 16, 1)
+    for step, length in ((5, 4), (6, 4), (4, 5), (5, 5)):
+        output = native.run(
+            {
+                "x": x,
+                "step": np.array(step, np.int64),
+                "length": np.array(length, np.int64),
+            }
+        )
+        frames = np.stack(
+            [x[:, i * step : i * step + length, 0] for i in range(3)], axis=1
+        )
+        expected = np.fft.rfft(frames, axis=-1)
+        np.testing.assert_allclose(
+            output["y"], np.stack((expected.real, expected.imag), axis=-1), atol=1e-5
+        )
+    for step, length in (
+        (0, 4),
+        (4, 4),
+        (6, 5),
+        (5, 6),
+        (5, 0),
+        (-1, 4),
+        (2**63 - 1, 4),
+        (5, -(2**63)),
+    ):
+        with pytest.raises(HarnessError, match="status 1"):
+            native.run(
+                {
+                    "x": x,
+                    "step": np.array(step, np.int64),
+                    "length": np.array(length, np.int64),
+                }
+            )
+
+
+def test_stft_rejects_runtime_length_longer_than_window(tmp_path: Path) -> None:
+    model = _stft_model(window=True)
+    model.graph.initializer.append(
+        numpy_helper.from_array(np.array(5, np.int64), "step")
+    )
+    native = compile_onnx(model, tmp_path).load()
+    feeds = {
+        "x": np.ones((2, 16, 1), dtype=np.float32),
+        "window": np.array([1, 0, 0, 0], np.float32),
+    }
+    actual = native.run({**feeds, "length": np.array(4, np.int64)})
+    np.testing.assert_array_equal(actual["y"][..., 0], np.ones((2, 3, 3)))
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run({**feeds, "length": np.array(5, np.int64)})
+
+
+def test_stft_rejects_impossible_requested_frame_count(tmp_path: Path) -> None:
+    with pytest.raises(CompileError, match="declared"):
+        compile_onnx(_stft_model(output=(2, 14, 3, 2)), tmp_path)
+
+
+def test_stft_allows_a_single_frame_with_an_arbitrarily_large_step(
+    tmp_path: Path,
+) -> None:
+    native = compile_onnx(_stft_model(output=(2, 1, 3, 2)), tmp_path).load()
+    x = np.arange(32, dtype=np.float32).reshape(2, 16, 1)
+    out = native.run(
+        {"x": x, "step": np.array(2**63 - 1, np.int64), "length": np.array(4, np.int64)}
+    )
+    expected = np.fft.rfft(x[:, :4, 0])
+    np.testing.assert_allclose(
+        out["y"][:, 0], np.stack((expected.real, expected.imag), axis=-1), atol=1e-5
+    )
+
+
+def test_one_sided_transform_rejects_wrong_components(tmp_path: Path) -> None:
+    dft = _dft_model((3, 4, 2), (3, 3, 2), length=True)
+    inverse = _dft_model((2, 4, 1), (2, 6, 1), inverse=True)
+    stft = _stft_model()
+    stft.graph.input[0].type.tensor_type.shape.dim[-1].dim_value = 2
+    for model in (dft, inverse, stft):
+        with pytest.raises(CompileError, match="one-sided"):
+            compile_onnx(model, tmp_path)
+
+
+def test_transform_parameters_must_hold_one_integer(tmp_path: Path) -> None:
+    model = _dft_model((2, 4, 1), (2, 3, 2), length=True)
+    model.graph.input[-1].type.tensor_type.shape.dim.add().dim_value = 2
+    with pytest.raises(CompileError, match="single integer"):
+        compile_onnx(model, tmp_path)
