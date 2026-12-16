@@ -117,8 +117,8 @@ def _gemm(context: NodeContext) -> NodeEmission:
             f"not share an inner dimension ({inner} against {right_inner})."
         )
     verify_shape(context, result, (rows, columns))
-    left_strides = _oriented_strides(left.shape, transpose_left)
-    right_strides = _oriented_strides(right.shape, transpose_right)
+    left_strides = _oriented_strides(left, transpose_left)
+    right_strides = _oriented_strides(right, transpose_right)
     if context.since_version == 6 and not context.int_attribute("broadcast"):
         if bias is None or bias.shape != (rows, columns):
             raise CompileError(
@@ -133,6 +133,9 @@ def _gemm(context: NodeContext) -> NodeEmission:
         bias_strides = broadcast_strides(
             bias, (rows, columns), node_label=context.label
         )
+
+        if bias.uniform:
+            bias_strides = (0, 0)
 
     element = c_type(result.elem_type)
     scales_in_element_type = result.elem_type in FLOAT_TYPES
@@ -174,9 +177,11 @@ def _oriented_shape(
     return (columns, rows) if transposed else (rows, columns)
 
 
-def _oriented_strides(shape: tuple[int, ...], transposed: bool) -> tuple[int, int]:
+def _oriented_strides(operand: TensorRef, transposed: bool) -> tuple[int, int]:
     """Strides along the two axes of the oriented operand, into its row-major buffer."""
-    return (1, shape[1]) if transposed else (shape[1], 1)
+    if operand.uniform:
+        return (0, 0)
+    return (1, operand.shape[1]) if transposed else (operand.shape[1], 1)
 
 
 register_kernel("", "Gemm", _GEMM_VERSIONS, _gemm)

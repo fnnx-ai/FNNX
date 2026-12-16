@@ -83,6 +83,8 @@ static void $name(
     const $element* in,
     const $element* weights,
     const $element* bias,
+    size_t weight_stride,
+    size_t bias_stride,
 $parameters)
 {
     size_t batch, group, filter, position, tap, channel;
@@ -93,7 +95,7 @@ $parameters)
             for (filter = 0; filter < group_filters; ++filter) {
                 const size_t channel_index = group * group_filters + filter;
                 const $element* window =
-                    weights + channel_index * group_channels * window_size;
+                    weights + channel_index * group_channels * window_size * weight_stride;
                 $element* result =
                     out + (batch * groups * group_filters + channel_index) * output_size;
                 for (position = 0; position < output_size; ++position) {
@@ -141,6 +143,8 @@ static void $name(
     const $element* in,
     const $element* weights,
     const $element* bias,
+    size_t weight_stride,
+    size_t bias_stride,
 $parameters)
 {
     size_t batch, group, filter, position, tap, channel;
@@ -154,11 +158,11 @@ $parameters)
                    input channel at a time: (C, M / group, ...). */
                 const $element* stack =
                     weights
-                        + (group * group_channels * group_filters + filter) * window_size;
+                        + (group * group_channels * group_filters + filter) * window_size * weight_stride;
                 $element* result =
                     out + (batch * groups * group_filters + channel_index) * output_size;
                 for (position = 0; position < output_size; ++position) {
-                    $element sum = (bias != NULL) ? bias[channel_index] : $zero;
+                    $element sum = (bias != NULL) ? bias[channel_index * bias_stride] : $zero;
                     for (tap = 0; tap < window_size; ++tap) {
                         size_t remaining_position = position;
                         size_t remaining_tap = tap;
@@ -189,7 +193,7 @@ $parameters)
                         if (inside) {
                             for (channel = 0; channel < group_channels; ++channel) {
                                 sum += plane[channel * input_size + offset]
-                                     * stack[channel * group_filters * window_size + tap];
+                                     * stack[(channel * group_filters * window_size + tap) * weight_stride];
                             }
                         }
                     }
@@ -567,9 +571,11 @@ def _conv(context: NodeContext) -> NodeEmission:
         element=element,
         accumulator=c_type(accumulator),
         zero=scalar_literal(0, accumulator),
-        bias=conversions.operand(dtype, "bias[channel_index]"),
+        bias=conversions.operand(dtype, "bias[channel_index * bias_stride]"),
         sample=conversions.operand(dtype, "plane[channel * input_size + offset]"),
-        weight=conversions.operand(dtype, "window[channel * window_size + tap]"),
+        weight=conversions.operand(
+            dtype, "window[(channel * window_size + tap) * weight_stride]"
+        ),
         store=conversions.write(dtype, "sum") if half else "sum",
         parameters=WINDOW_PARAMETERS,
     )
@@ -580,6 +586,8 @@ def _conv(context: NodeContext) -> NodeEmission:
             source.expr,
             weights.expr,
             "NULL" if bias is None else bias.expr,
+            "0u" if weights.uniform else "1u",
+            "0u" if bias is not None and bias.uniform else "1u",
             *geometry.arguments,
         ],
     )
@@ -658,6 +666,8 @@ def _conv_transpose(context: NodeContext) -> NodeEmission:
             source.expr,
             weights.expr,
             "NULL" if bias is None else bias.expr,
+            "0u" if weights.uniform else "1u",
+            "0u" if bias is not None and bias.uniform else "1u",
             *geometry.arguments,
         ],
     )

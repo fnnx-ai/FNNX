@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from onnx import ModelProto
+from onnx import ModelProto, TensorProto
 
 from fnnx.extras.compilers.c.onnx import folding, shapes
 from fnnx.extras.compilers.c.onnx.bounds import (
@@ -42,6 +42,7 @@ class PreparedModel:
     views: dict[str, SequenceViewSpec] = field(default_factory=dict)
     sequences: dict[str, SequenceLayout] = field(default_factory=dict)
     split_totals: dict[str, int] = field(default_factory=dict)
+    scalar_weights: dict[str, TensorProto] = field(default_factory=dict)
 
 
 def prepare_model(
@@ -97,4 +98,7 @@ def prepare_model(
         sequences=sequences,
         views=views,
         split_totals=split_totals,
+        scalar_weights=folding.uniform_weights(
+            model.graph, loaded.opsets, include_initializers=True
+        ),
     )

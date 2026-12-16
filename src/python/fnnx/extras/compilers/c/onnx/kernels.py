@@ -33,6 +33,7 @@ class TensorRef:
     sequence_width: int | None = None
     string_parts: int = 1
     string_buffer: tuple[str, str] | None = None
+    uniform: bool = False
 
     @property
     def elem_count(self) -> int:

@@ -105,6 +105,118 @@ def evaluator_is_version_faithful(
     return newest is not None and revision >= newest
 
 
+# Only these operands are addressed by kernels that accept zero strides.
+_SCALAR_WEIGHTS = {"Conv": (1, 2), "ConvTranspose": (1, 2), "Gemm": (0, 1, 2)}
+_MIN_WEIGHT_ELEMENTS = 256
+
+
+def _scalar_operands(graph: GraphProto) -> set[str]:
+    runtime = {entry.name for entry in graph.input}
+    allowed: set[str] = set()
+    blocked = {entry.name for entry in graph.output}
+    for node in graph.node:
+        captures = outer_scope_names(node)
+        blocked.update(captures)
+        standard = normalize_domain(node.domain) == STANDARD_DOMAIN
+        dynamic = not runtime.isdisjoint(node.input) or not runtime.isdisjoint(captures)
+        if dynamic and not (standard and node.op_type in _SHAPE_ONLY_OPS):
+            runtime.update(name for name in node.output if name)
+        # Keep fully constant expressions available to the ordinary folder.
+        positions = (
+            _SCALAR_WEIGHTS.get(node.op_type, ()) if dynamic and standard else ()
+        )
+        for index, name in enumerate(node.input):
+            if name:
+                (allowed if index in positions else blocked).add(name)
+    return allowed - blocked
+
+
+def _scalar_fill(
+    node: NodeProto, dims: TensorProto | None, output: TypeProto | None
+) -> TensorProto | None:
+    if (
+        output is None
+        or dims is None
+        or dims.data_type != TensorProto.INT64
+        or len(dims.dims) != 1
+    ):
+        return None
+    shape = tuple(int(d) for d in to_array(dims))
+    if (
+        min(shape, default=0) < 1
+        or math.prod(shape) < _MIN_WEIGHT_ELEMENTS
+        or shape != static_shape(output)
+    ):
+        return None
+    name = node.output[0]
+    if not node.attribute:
+        fill = helper.make_tensor(name, TensorProto.FLOAT, [1], [0.0])
+    elif (
+        len(node.attribute) == 1
+        and node.attribute[0].name == "value"
+        and node.attribute[0].type == AttributeProto.TENSOR
+    ):
+        fill = node.attribute[0].t
+    else:
+        return None
+    if (
+        list(fill.dims) == [1]
+        and fill.data_type in (TensorProto.FLOAT, TensorProto.DOUBLE)
+        and fill.data_type == output.tensor_type.elem_type
+    ):
+        return from_array(to_array(fill), name)
+    return None
+
+
+def uniform_weights(
+    graph: GraphProto, opsets: Mapping[str, int], *, include_initializers: bool
+) -> dict[str, TensorProto]:
+    """Scalar storage for repeated coefficients, keeping ONNX's full logical shape."""
+    allowed = _scalar_operands(graph)
+    if not allowed:
+        return {}
+    weights: dict[str, TensorProto] = {}
+    constants = {t.name: t for t in graph.initializer}
+    if include_initializers:
+        for name in sorted(allowed.intersection(constants)):
+            value = constants[name]
+            if (
+                value.data_type not in (TensorProto.FLOAT, TensorProto.DOUBLE)
+                or math.prod(value.dims) < _MIN_WEIGHT_ELEMENTS
+            ):
+                continue
+            data = to_array(value).reshape(-1)
+            # Signed zeros must remain distinct.
+            bits = data.view(np.uint32 if data.itemsize == 4 else np.uint64)
+            if np.all(bits == bits[0]):
+                weights[name] = from_array(data[:1], name)
+    version = opsets.get(STANDARD_DOMAIN, 0)
+    if _schema_revision(STANDARD_DOMAIN, "ConstantOfShape", version) not in (
+        9,
+        20,
+        21,
+        23,
+        24,
+        25,
+    ):
+        return weights
+    types = tensor_types(graph)
+    for node in graph.node:
+        if (
+            node.op_type != "ConstantOfShape"
+            or normalize_domain(node.domain) != STANDARD_DOMAIN
+            or len(node.input) != 1
+            or len(node.output) != 1
+            or node.output[0] not in allowed
+        ):
+            continue
+        name = node.output[0]
+        scalar = _scalar_fill(node, constants.get(node.input[0]), types.get(name))
+        if scalar is not None:
+            weights[name] = scalar
+    return weights
+
+
 def fold_constants(model: ModelProto, opsets: Mapping[str, int]) -> int:
     """Replace every node with compile-time-constant inputs by its computed value.
 
@@ -117,8 +229,20 @@ def fold_constants(model: ModelProto, opsets: Mapping[str, int]) -> int:
     types = tensor_types(graph)
     kept: list[NodeProto] = []
     folded: list[TensorProto] = []
+    uniform = (
+        uniform_weights(graph, opsets, include_initializers=False)
+        if any(node.op_type == "ConstantOfShape" for node in graph.node)
+        else {}
+    )
 
     for node in graph.node:
+        if (
+            node.op_type == "ConstantOfShape"
+            and node.output
+            and node.output[0] in uniform
+        ):
+            kept.append(node)
+            continue
         if node.op_type in ("OptionalGetElement", "OptionalHasElement"):
             _simplify_tensor_optional(node, types, opsets)
         result = _static_value(node, constants, types, opsets)

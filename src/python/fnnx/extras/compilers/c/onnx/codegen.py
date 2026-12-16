@@ -507,15 +507,25 @@ class _ProgramBuilder:
         for node in self.graph.node:
             referenced.update(outer_scope_names(node))
         referenced |= {entry.name for entry in self.graph.output}
-        for initializer in self.graph.initializer:
+        uniform = self.prepared.scalar_weights
+        for initializer in (*self.graph.initializer, *uniform.values()):
             if initializer.name not in referenced or initializer.name in self.slots:
                 continue
             symbol = self._storage_symbol("w", initializer.name)
+            stored = uniform.get(initializer.name, initializer)
             shape = tuple(initializer.dims)
+            if initializer.name not in self.constants:
+                _, shape = self._tensor_type(
+                    initializer.name, f"weight `{initializer.name}`"
+                )
             self.slots[initializer.name] = _Slot(symbol, initializer.data_type, shape)
             self.weights.append(
                 StaticBuffer(
-                    initializer.name, symbol, initializer.data_type, shape, initializer
+                    initializer.name,
+                    symbol,
+                    initializer.data_type,
+                    tuple(stored.dims),
+                    stored,
                 )
             )
 
@@ -579,6 +589,12 @@ class _ProgramBuilder:
                 f"Graph `{graph_label(self.graph)}`: node `{label}` uses domain "
                 f"`{display_domain(domain)}`, which the model does not import an opset for."
             )
+        if (
+            node.op_type == "ConstantOfShape"
+            and node.output
+            and node.output[0] in self.prepared.scalar_weights
+        ):
+            return
         inputs = tuple(self._read_ref(name, label) for name in node.input)
         outputs = tuple(self._write_ref(name) for name in node.output)
         if (
@@ -1037,6 +1053,7 @@ class _ProgramBuilder:
             slot.expr,
             nullable=nullable,
             string_parts=self.string_parts.get(name, 1) if self.depth == 0 else 1,
+            uniform=name in self.prepared.scalar_weights,
         )
 
     def _write_ref(self, name: str) -> TensorRef | None:
