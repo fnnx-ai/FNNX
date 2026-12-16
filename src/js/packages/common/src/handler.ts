@@ -45,6 +45,7 @@ export class LocalHandler {
     private readonly runtimeVariant: BaseVariant;
     private readonly inputSpecs: Record<string, NDJSONIO | JSONIO>;
     private readonly outputSpecs: Record<string, NDJSONIO | JSONIO>;
+    private readonly dynamicAttributeDefaults: DynamicAttributes;
 
     constructor(
         source: ArtifactSource,
@@ -58,6 +59,13 @@ export class LocalHandler {
         this.variant = manifest.variant;
         this.inputSpecs = Object.fromEntries(manifest.inputs.map((spec) => [spec.name, spec]));
         this.outputSpecs = Object.fromEntries(manifest.outputs.map((spec) => [spec.name, spec]));
+        this.dynamicAttributeDefaults = Object.fromEntries(
+            manifest.dynamic_attributes.flatMap((attribute) =>
+                typeof attribute.default_value === "string"
+                    ? [[attribute.name, attribute.default_value]]
+                    : []
+            )
+        );
 
         const variantEntry = VARIANTS[this.variant];
         if (!variantEntry) {
@@ -162,10 +170,10 @@ export class LocalHandler {
     }
 
     async compute(inputs: Inputs, dynamicAttributes: DynamicAttributes = {}): Promise<Outputs> {
-        const result = await this.runtimeVariant.compute(
-            this.prepareInputs(inputs),
-            dynamicAttributes
-        );
+        const result = await this.runtimeVariant.compute(this.prepareInputs(inputs), {
+            ...this.dynamicAttributeDefaults,
+            ...dynamicAttributes,
+        });
         return this.prepareOutputs(result);
     }
 }
