@@ -36,7 +36,10 @@ from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
+    BINARY_FORMATS,
     FLOAT_TYPES,
+    STORAGE_TYPES,
+    SUBBYTE_INTS,
     c_type,
     element_type_name,
     numpy_dtype_name,
@@ -64,6 +67,7 @@ from fnnx.extras.compilers.c.onnx.ops.conv import (
     verify_bias,
 )
 from fnnx.extras.compilers.c.onnx.ops.gemm import PRODUCT_PARAMETERS, matrix_product
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # The grids ONNX quantizes onto, of the ones the compiler's element types cover: a
 # `QuantizeLinear` saturates to the range of one of these, and every quantized product reads
@@ -75,6 +79,19 @@ _GRID_TYPES = (
     TensorProto.INT16,
     TensorProto.UINT16,
 )
+
+_AFFINE_GRIDS = (
+    *_GRID_TYPES,
+    *SUBBYTE_INTS,
+    *(code for code, fmt in BINARY_FORMATS.items() if fmt.bits <= 8),
+)
+
+
+def _type_tag(elem_type: int) -> str:
+    if elem_type in STORAGE_TYPES:
+        return element_type_name(elem_type).lower()
+    return c_type(elem_type)
+
 
 # QuantizeLinear arrived at 10, gained per-axis quantization at 13, float8 and `saturate` at
 # 19, blocked quantization and the 4-bit types at 21, `precision` and float4 at 23, and more
@@ -116,16 +133,23 @@ static $result $name(double value)
 
 def _saturating_cast(context: NodeContext, elem_type: int) -> CFunction:
     """The rounding-and-saturating store every op that writes a quantized grid ends in."""
-    info = np.iinfo(np.dtype(numpy_dtype_name(elem_type)))
-    element = c_type(elem_type)
-    name = f"{context.prefix}_saturate_{element}"
+    if elem_type in SUBBYTE_INTS:
+        width, signed = SUBBYTE_INTS[elem_type]
+        low = -(1 << (width - 1)) if signed else 0
+        high = (1 << width) - 1 + low
+        element = "int"
+    else:
+        info = np.iinfo(np.dtype(numpy_dtype_name(elem_type)))
+        low, high = int(info.min), int(info.max)
+        element = c_type(elem_type)
+    name = f"{context.prefix}_saturate_{_type_tag(elem_type)}"
     return CFunction(
         name,
         _SATURATE_TEMPLATE.substitute(
             name=name,
             result=element,
-            low=f"{int(info.min)}.0",
-            high=f"{int(info.max)}.0",
+            low=f"{low}.0",
+            high=f"{high}.0",
         ),
     )
 
@@ -143,7 +167,12 @@ def _verify_grid_type(
     one would be truncated into the accumulation without a word.
     """
     if operand.elem_type not in allowed:
-        names = ", ".join(element_type_name(elem_type) for elem_type in allowed)
+        names = ", ".join(
+            element_type_name(t) for t in allowed if t not in BINARY_FORMATS
+        )
+        floats = [element_type_name(t) for t in allowed if t in BINARY_FORMATS]
+        if floats:
+            names += " and the floating grids " + ", ".join(floats)
         raise CompileError(
             f"Node `{context.label}`: `{context.node.op_type}` quantizes onto the integer "
             f"grids {names}, but its {role} `{operand.name}` is "
@@ -204,24 +233,20 @@ $body
 
 _QUANTIZE_BODY = Template("""\
         {
-            const $compute quotient =
-                ($compute)in[index] / ($compute)scale[scale_offset];
+            const $compute quotient = $division;
             const double zero =
-                (zero_point != NULL) ? (double)zero_point[zero_offset] : 0.0;
-            /* The quotient is rounded before the zero point shifts it, as ONNX rounds the
-               division alone: shifting first would send a half to the other neighbour. */
-            out[index] = $saturate((double)$round(quotient) + zero);
+                (zero_point != NULL) ? (double)$zero_value : 0.0;
+            out[index] = $store;
         }""")
 
 _DEQUANTIZE_BODY = Template("""\
         {
             const $compute zero = (zero_point != NULL)
-                ? ($compute)zero_point[zero_offset]
+                ? ($compute)$zero_value
                 : ($compute)0;
-            /* The grid is read at single precision whatever its width, which is where the
-               reference evaluator converts it too. */
-            out[index] = ($result)(((float)in[index] - zero)
-                * ($compute)scale[scale_offset]);
+            const $compute product = ((float)$source_value - zero)
+                * ($compute)$scale_value;
+            out[index] = $store;
         }""")
 
 
@@ -255,14 +280,35 @@ def _quantize_linear(context: NodeContext) -> NodeEmission:
     zero_point = context.optional_input(2)
     result = context.require_output(0)
     verify_same_shape(context, source, result)
-    _verify_grid_type(context, result, "output")
+    _verify_grid_type(context, result, "output", _AFFINE_GRIDS)
     _verify_zero_point(context, zero_point, result)
     granularity = _granularity(context, source, scale, zero_point)
     if result.elem_count == 0:
         return NodeEmission(functions=(), statements=())
 
+    conversions = Conversions(context.prefix)
     compute = _division_type(context, source, scale)
-    saturate = _saturating_cast(context, result.elem_type)
+    numerator = conversions.read(source.elem_type, "in[index]")
+    denominator = conversions.read(scale.elem_type, "scale[scale_offset]")
+    if compute in BINARY_FORMATS:
+        division = conversions.rounded(compute, f"{numerator} / {denominator}")
+        compute = TensorProto.DOUBLE
+    else:
+        division = f"({c_type(compute)}){numerator} / ({c_type(compute)}){denominator}"
+    if result.elem_type in BINARY_FORMATS:
+        # A floating grid rounds directly into its encoding, with no integer step.
+        store = conversions.write(
+            result.elem_type,
+            "zero == 0.0 ? quotient : quotient + zero",
+            saturate=bool(context.attribute("saturate", 1)),
+        )
+    else:
+        # Integer quantization rounds before shifting the zero point.
+        saturate = _saturating_cast(context, result.elem_type)
+        conversions.helpers.append(saturate)
+        store = f"{saturate.name}((double)rint{math_suffix(compute)}(quotient) + zero)"
+        if result.elem_type in SUBBYTE_INTS:
+            store = conversions.write(result.elem_type, store)
     return _affine_emission(
         context,
         source=source,
@@ -274,10 +320,11 @@ def _quantize_linear(context: NodeContext) -> NodeEmission:
         granularity=granularity,
         body=_QUANTIZE_BODY.substitute(
             compute=c_type(compute),
-            round=f"rint{math_suffix(compute)}",
-            saturate=saturate.name,
+            division=division,
+            zero_value=conversions.read(result.elem_type, "zero_point[zero_offset]"),
+            store=store,
         ),
-        helpers=(saturate,),
+        helpers=tuple(conversions.helpers),
     )
 
 
@@ -289,8 +336,11 @@ def _dequantize_linear(context: NodeContext) -> NodeEmission:
     verify_same_shape(context, source, result)
     # `int32` alone is read back from a grid without ever being quantized onto one: it is
     # where an accumulated bias sits, whose scale is the product of the ones it is added to.
-    _verify_grid_type(context, source, "input", (*_GRID_TYPES, TensorProto.INT32))
-    if result.elem_type not in FLOAT_TYPES:
+    _verify_grid_type(context, source, "input", (*_AFFINE_GRIDS, TensorProto.INT32))
+    if result.elem_type not in FLOAT_TYPES | {
+        TensorProto.FLOAT16,
+        TensorProto.BFLOAT16,
+    }:
         raise CompileError(
             f"Node `{context.label}`: `DequantizeLinear` reads a grid back as the reals it "
             f"stands for, but its output `{result.name}` is "
@@ -302,6 +352,7 @@ def _dequantize_linear(context: NodeContext) -> NodeEmission:
         return NodeEmission(functions=(), statements=())
 
     compute = _difference_type(source, zero_point)
+    conversions = Conversions(context.prefix)
     return _affine_emission(
         context,
         source=source,
@@ -312,8 +363,13 @@ def _dequantize_linear(context: NodeContext) -> NodeEmission:
         compute=compute,
         granularity=granularity,
         body=_DEQUANTIZE_BODY.substitute(
-            compute=c_type(compute), result=c_type(result.elem_type)
+            compute=c_type(compute),
+            source_value=conversions.read(source.elem_type, "in[index]"),
+            scale_value=conversions.read(scale.elem_type, "scale[scale_offset]"),
+            zero_value=conversions.read(source.elem_type, "zero_point[zero_offset]"),
+            store=conversions.write(result.elem_type, "product"),
         ),
+        helpers=tuple(conversions.helpers),
     )
 
 
@@ -338,10 +394,15 @@ def _affine_emission(
     """
     name = kernel_name(
         context,
-        c_type(source.elem_type),
-        c_type(scale.elem_type),
-        c_type(result.elem_type),
+        _type_tag(source.elem_type),
+        _type_tag(scale.elem_type),
+        _type_tag(result.elem_type),
         c_type(compute),
+        *(
+            ("sat",)
+            if result.elem_type in BINARY_FORMATS and context.attribute("saturate", 1)
+            else ()
+        ),
         *(("zp",) if zero_point is not None else ()),
     )
     definition = _AFFINE_TEMPLATE.substitute(
@@ -372,8 +433,8 @@ def _division_type(context: NodeContext, source: TensorRef, scale: TensorRef) ->
 
     ONNX reads it off `y_scale`'s type, while its reference evaluator divides the two arrays
     as numpy does — which promotes an `int32` operand against a `float32` one to `float64`.
-    The evaluator is what both suites compare against, so its promotion is what is emitted;
-    the two agree wherever both operands are floats, which is every model that quantizes one.
+    Matching the reference also means preserving the precision of equal half types
+    and promoting mixed floating-point operands to float32.
     """
     precision = int(context.attribute("precision", 0))
     if precision:
@@ -385,8 +446,11 @@ def _division_type(context: NodeContext, source: TensorRef, scale: TensorRef) ->
             "dividing at that precision should produce. Drop the attribute to divide at "
             "the type `y_scale` carries."
         )
-    single = {source.elem_type, scale.elem_type} == {TensorProto.FLOAT}
-    return TensorProto.FLOAT if single else TensorProto.DOUBLE
+    if TensorProto.INT32 in (source.elem_type, scale.elem_type):
+        return TensorProto.DOUBLE
+    return (
+        source.elem_type if source.elem_type == scale.elem_type else TensorProto.FLOAT
+    )
 
 
 def _difference_type(source: TensorRef, zero_point: TensorRef | None) -> int:
@@ -608,6 +672,10 @@ def _qlinear_matmul(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
     product = matrix_product(context, left, right)
     verify_shape(context, result, product.result_shape)
+    if not (left_scale.elem_type == right_scale.elem_type == result_scale.elem_type):
+        raise CompileError(
+            f"Node `{context.label}`: QLinearMatMul requires a common scale type."
+        )
     for operand in (left, right, result):
         _verify_grid_type(context, operand, "operand")
     _verify_zero_point(context, left_zero, left)
@@ -626,12 +694,25 @@ def _qlinear_matmul(context: NodeContext) -> NodeEmission:
         return NodeEmission(functions=(), statements=())
 
     saturate = _saturating_cast(context, result.elem_type)
+    scale_type = result_scale.elem_type
+    conversions = Conversions(context.prefix)
+    if scale_type in BINARY_FORMATS:
+        # ONNX evaluates both operations at the precision of the scales.
+        a = conversions.read(scale_type, "left_scale[0]")
+        b = conversions.read(scale_type, "right_scale[0]")
+        y = conversions.read(scale_type, "result_scale[0]")
+        scale_product = conversions.rounded(scale_type, f"{a} * {b}")
+        factor = conversions.rounded(scale_type, f"{scale_product} / {y}")
+        factor_type = "double"
+    else:
+        factor = "left_scale[0] * right_scale[0] / result_scale[0]"
+        factor_type = c_type(scale_type)
     name = kernel_name(
         context,
         c_type(left.elem_type),
         c_type(right.elem_type),
         c_type(result.elem_type),
-        c_type(result_scale.elem_type),
+        _type_tag(scale_type),
     )
     definition = _PRODUCT_TEMPLATE.substitute(
         name=name,
@@ -652,8 +733,7 @@ def _qlinear_matmul(context: NodeContext) -> NodeEmission:
                 # The product of two grids stands on the product of their scales, so
                 # requantizing onto a third is this one factor, taken at the scales' own
                 # precision as ONNX's reference takes it.
-                f"    const {c_type(result_scale.elem_type)} factor =",
-                "        left_scale[0] * right_scale[0] / result_scale[0];",
+                f"    const {factor_type} factor = {factor};",
                 "    const double result_zero = (double)result_zero_point[0];",
             ]
         ),
@@ -678,7 +758,8 @@ def _qlinear_matmul(context: NodeContext) -> NodeEmission:
         ],
     )
     return NodeEmission(
-        functions=(saturate, CFunction(name, definition)), statements=(call,)
+        functions=(*conversions.helpers, saturate, CFunction(name, definition)),
+        statements=(call,),
     )
 
 

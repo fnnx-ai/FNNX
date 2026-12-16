@@ -10,7 +10,6 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
     FLOAT_TYPES,
     SUBBYTE_INTS,
     STORAGE_TYPES,
-    c_type,
     element_bits,
     element_type_name,
 )
@@ -21,7 +20,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     register_kernel,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import elementwise
-from fnnx.extras.compilers.c.onnx.ops.low_precision import decoder, encoder
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # Cast-1 took `to` as a type name. From revision 6 on, shape inference
 # has already applied the target type to the result.
@@ -34,46 +33,32 @@ def _cast(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
     if source.elem_type == result.elem_type:
         return copy_tensor(source, result)
-    element = c_type(result.elem_type)
-    value = "x0"
-    functions = []
+    conversions = Conversions(context.prefix)
+    value = conversions.read(source.elem_type, "x0")
     variant = ""
-    if source.elem_type in BINARY_FORMATS:
-        decode = decoder(context.prefix, source.elem_type)
-        functions.append(decode)
-        value = f"{decode.name}(x0)"
-    elif source.elem_type in SUBBYTE_INTS:
-        width, signed = SUBBYTE_INTS[source.elem_type]
-        value = f"(x0 & {(1 << width) - 1})"
-        if signed:
-            sign = 1 << (width - 1)
-            value = f"(({value} ^ {sign}) - {sign})"
-    if result.elem_type in BINARY_FORMATS:
-        saturate = BINARY_FORMATS[result.elem_type].bits == 8 and bool(
-            context.attribute("saturate", 1)
-        )
-        encode = encoder(context.prefix, result.elem_type, saturate)
-        functions.append(encode)
-        expression = f"{encode.name}({value})"
-        variant = "_sat" if saturate else ""
-    elif result.elem_type in SUBBYTE_INTS:
-        width, _ = SUBBYTE_INTS[result.elem_type]
-        if source.elem_type in FLOAT_TYPES or source.elem_type in BINARY_FORMATS:
-            # Reduce to a representable signed remainder before truncating to integer.
-            value = f"(isfinite({value}) ? (int)fmod({value}, {1 << width}.0) : 0)"
-        expression = f"(uint8_t)((uint8_t){value} & {(1 << width) - 1}u)"
-    elif result.elem_type == TensorProto.BOOL:
-        expression = f"({element})({value} != 0)"
+    if result.elem_type == TensorProto.BOOL:
+        value = f"({value} != 0)"
         variant = "_to_bool"
-    else:
-        expression = f"({element}){value}"
+    if result.elem_type in SUBBYTE_INTS and (
+        source.elem_type in FLOAT_TYPES or source.elem_type in BINARY_FORMATS
+    ):
+        # Reduce to a representable signed remainder before truncating to integer.
+        width, _ = SUBBYTE_INTS[result.elem_type]
+        value = f"(isfinite({value}) ? (int)fmod({value}, {1 << width}.0) : 0)"
+    fmt = BINARY_FORMATS.get(result.elem_type)
+    saturate = (
+        fmt is not None and fmt.bits == 8 and bool(context.attribute("saturate", 1))
+    )
+    if saturate:
+        variant = "_sat"
+    expression = conversions.write(result.elem_type, value, saturate=saturate)
     if source.elem_type in STORAGE_TYPES or result.elem_type in STORAGE_TYPES:
         # Multiple distinct encodings share the same C storage type.
         variant += f"_{element_type_name(source.elem_type)}_{element_type_name(result.elem_type)}".lower()
     return elementwise(
         context,
         expression=expression,
-        helpers=functions,
+        helpers=conversions.helpers,
         operands=(source,),
         result=result,
         variant=variant,

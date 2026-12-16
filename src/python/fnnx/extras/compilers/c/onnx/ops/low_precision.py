@@ -2,15 +2,52 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
 from fnnx.extras.compilers.c.onnx.dtypes import (
     BINARY_FORMATS,
+    SUBBYTE_INTS,
     c_type,
     element_type_name,
 )
 from fnnx.extras.compilers.c.onnx.kernels import CFunction
 
 
-def decoder(prefix: str, elem_type: int) -> CFunction:
+@dataclass
+class Conversions:
+    """Emit the storage conversions required by one kernel."""
+
+    prefix: str
+    helpers: list[CFunction] = field(default_factory=list, init=False)
+
+    def read(self, elem_type: int, value: str) -> str:
+        if elem_type in BINARY_FORMATS:
+            decode = _decoder(self.prefix, elem_type)
+            self.helpers.append(decode)
+            return f"{decode.name}({value})"
+        if elem_type in SUBBYTE_INTS:
+            width, signed = SUBBYTE_INTS[elem_type]
+            value = f"({value} & {(1 << width) - 1})"
+            if signed:
+                sign = 1 << (width - 1)
+                return f"(({value} ^ {sign}) - {sign})"
+        return value
+
+    def write(self, elem_type: int, value: str, *, saturate: bool = False) -> str:
+        if elem_type in BINARY_FORMATS:
+            encode = _encoder(self.prefix, elem_type, saturate)
+            self.helpers.append(encode)
+            return f"{encode.name}({value})"
+        if elem_type in SUBBYTE_INTS:
+            width, _ = SUBBYTE_INTS[elem_type]
+            return f"(uint8_t)((uint8_t){value} & {(1 << width) - 1}u)"
+        return f"({c_type(elem_type)}){value}"
+
+    def rounded(self, elem_type: int, value: str) -> str:
+        return self.read(elem_type, self.write(elem_type, value))
+
+
+def _decoder(prefix: str, elem_type: int) -> CFunction:
     fmt = BINARY_FORMATS[elem_type]
     name = f"{prefix}_decode_{element_type_name(elem_type).lower()}"
     sign = 1 << (fmt.bits - 1)
@@ -42,7 +79,7 @@ def decoder(prefix: str, elem_type: int) -> CFunction:
     )
 
 
-def encoder(prefix: str, elem_type: int, saturate: bool) -> CFunction:
+def _encoder(prefix: str, elem_type: int, saturate: bool) -> CFunction:
     fmt = BINARY_FORMATS[elem_type]
     name = f"{prefix}_encode_{element_type_name(elem_type).lower()}"
     sign = 1 << (fmt.bits - 1)

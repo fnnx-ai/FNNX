@@ -242,3 +242,168 @@ def test_bitcast_must_preserve_width_even_with_one_byte_storage(tmp_path: Path) 
         )
         with pytest.raises(CompileError, match="bit width"):
             compile_onnx(model, tmp_path)
+
+
+def _affine_model(grid: int, scalar: int, *, saturate: int = 1) -> ModelProto:
+    return helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "QuantizeLinear", ["x", "s", "z"], ["q"], axis=1, saturate=saturate
+                ),
+                helper.make_node("DequantizeLinear", ["q", "s", "z"], ["y"], axis=1),
+            ],
+            "affine",
+            [
+                helper.make_tensor_value_info("x", scalar, [4, 3]),
+                helper.make_tensor_value_info("s", scalar, [3]),
+                helper.make_tensor_value_info("z", grid, [3]),
+            ],
+            [
+                helper.make_tensor_value_info("q", grid, [4, 3]),
+                helper.make_tensor_value_info("y", scalar, [4, 3]),
+            ],
+        ),
+        opset_imports=[helper.make_opsetid("", defs.onnx_opset_version())],
+    )
+
+
+@pytest.mark.parametrize("grid", sorted(SUBBYTE_INTS))
+@pytest.mark.parametrize("scalar", [T.FLOAT16, T.FLOAT])
+def test_subbyte_affine_grids_shift_after_rounding(
+    grid: int, scalar: int, tmp_path: Path
+) -> None:
+    width, signed = SUBBYTE_INTS[grid]
+    low = -(1 << (width - 1)) if signed else 0
+    high = low + (1 << width) - 1
+    dtype = helper.tensor_dtype_to_np_dtype(scalar)
+    grid_dtype = helper.tensor_dtype_to_np_dtype(grid)
+    s = np.array([0.125, 3.25, 1.5], dtype=dtype)
+    z = np.array([low, 1, high], dtype=grid_dtype)
+    x = (
+        np.array(
+            [[-100, 0.5, 100], [100, 1.5, -100], [0.5, -1.5, -0.5], [2, -2.5, -1]],
+            dtype=dtype,
+        )
+        * s
+    )
+    outputs = (
+        compile_onnx(_affine_model(grid, scalar), tmp_path).load().run(x=x, s=s, z=z)
+    )
+    zero = z.astype(np.int32)
+    expected = np.clip(np.rint(x / s).astype(np.int32) + zero, low, high)
+    np.testing.assert_array_equal(outputs["q"].astype(np.int32), expected)
+    np.testing.assert_array_equal(outputs["y"], ((expected - zero) * s).astype(dtype))
+
+
+@pytest.mark.parametrize(
+    "grid", sorted(t for t, fmt in BINARY_FORMATS.items() if fmt.bits <= 8)
+)
+@pytest.mark.parametrize("saturate", [0, 1])
+def test_floating_affine_grids_keep_fractional_values(
+    grid: int, saturate: int, tmp_path: Path
+) -> None:
+    fmt = BINARY_FORMATS[grid]
+    dtype = helper.tensor_dtype_to_np_dtype(grid)
+    limit = float(np.array(fmt.largest, dtype=np.uint8).view(dtype))
+    x = np.array(
+        [
+            [0.35, 1.5, -1.75],
+            [0, -0.0, 3.1],
+            [1e-4, -2.75, -1],
+            [limit * 2, -limit * 8, 1],
+        ],
+        dtype=np.float32,
+    )
+    s = np.array([0.25, 1.125, 1.0], dtype=np.float32)
+    z = np.zeros(3, dtype=dtype)
+    result = compile_onnx(_affine_model(grid, T.FLOAT, saturate=saturate), tmp_path)
+    outputs = result.load().run(x=x, s=s, z=z)
+    quotient = x / s
+    if saturate and fmt.bits == 8:
+        quotient = np.clip(quotient, -limit, limit)
+    with np.errstate(over="ignore", invalid="ignore"):
+        expected = quotient.astype(dtype)
+    np.testing.assert_array_equal(outputs["q"].view(np.uint8), expected.view(np.uint8))
+    np.testing.assert_array_equal(outputs["y"], expected.astype(np.float32) * s)
+
+
+@pytest.mark.parametrize(
+    "scale_type", sorted(t for t, fmt in BINARY_FORMATS.items() if fmt.bits == 16)
+)
+def test_matrix_product_rounds_at_the_scale_precision(
+    scale_type: int, tmp_path: Path
+) -> None:
+    inputs = [
+        helper.make_tensor_value_info("a", T.INT8, [2, 4]),
+        helper.make_tensor_value_info("b", T.INT8, [4, 3]),
+        helper.make_tensor_value_info("z", T.INT8, []),
+        *[
+            helper.make_tensor_value_info(name, scale_type, [])
+            for name in ("s", "t", "u")
+        ],
+    ]
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "QLinearMatMul", ["a", "s", "z", "b", "t", "z", "u", "z"], ["y"]
+                )
+            ],
+            "matrix",
+            inputs,
+            [helper.make_tensor_value_info("y", T.INT8, [2, 3])],
+        ),
+        opset_imports=[helper.make_opsetid("", 21)],
+    )
+    native = compile_onnx(model, tmp_path).load()
+    rng = np.random.default_rng(411)
+    dtype = helper.tensor_dtype_to_np_dtype(scale_type)
+    for _ in range(10):
+        a = rng.integers(-15, 16, (2, 4), dtype=np.int8)
+        b = rng.integers(-15, 16, (4, 3), dtype=np.int8)
+        s, t, u = rng.uniform(0.01, 0.25, 3).astype(dtype)
+        factor = float(s * t / u)
+        product = a.astype(np.int32) @ b.astype(np.int32)
+        expected = np.clip(np.rint(product * factor), -128, 127).astype(np.int8)
+        actual = native.run(a=a, b=b, s=s, t=t, u=u, z=np.int8(0))["y"]
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.skipif(
+    defs.onnx_opset_version() < 25, reason="2-bit grids require opset 25"
+)
+@pytest.mark.parametrize(
+    "grid", sorted(t for t in STORAGE_TYPES if element_bits(t) <= 8)
+)
+@pytest.mark.parametrize("scalar", [T.FLOAT16, T.BFLOAT16, T.FLOAT])
+def test_affine_quantization_matches_reference_for_varied_scales(
+    grid: int, scalar: int, tmp_path: Path
+) -> None:
+    from onnx.reference import ReferenceEvaluator
+
+    rng = np.random.default_rng(763824)
+    dtype = helper.tensor_dtype_to_np_dtype(scalar)
+    grid_dtype = helper.tensor_dtype_to_np_dtype(grid)
+    model = _affine_model(grid, scalar)
+    reference = ReferenceEvaluator(model)
+    native = compile_onnx(model, tmp_path).load()
+    for i in range(8):
+        s = rng.uniform(0.01, 2.1, 3).astype(dtype)
+        if i < 2:
+            s = np.array([2**-16, 2**-8, 2**9], dtype=dtype)
+        z = np.zeros(3, dtype=grid_dtype)
+        if grid in SUBBYTE_INTS:
+            z = rng.integers(-2, 3, 3).astype(grid_dtype)
+        if i % 2:
+            x = (rng.integers(-5, 5, (4, 3)) + 0.5).astype(dtype) * s
+        else:
+            x = rng.uniform(-5, 5, (4, 3)).astype(dtype) * s
+        feeds = {"x": x, "s": s, "z": z}
+        expected = reference.run(None, feeds)
+        assert isinstance(expected, list)
+        outputs = native.run(feeds)
+        for name, array in zip(("q", "y"), expected, strict=True):
+            np.testing.assert_array_equal(
+                outputs[name].view(np.uint8), array.view(np.uint8)
+            )
