@@ -304,14 +304,10 @@ def bind_dims(
 ) -> dict[str, int]:
     """Give every graph input a concrete shape and return the bindings that were applied.
 
-    Symbolic (and unnamed unknown) input dimensions take their value from `dim_bindings`,
-    defaulting to `UNBOUND_DIM_DEFAULT`. Symbolic dimensions on graph outputs are dropped
-    rather than bound, and stale intermediate shapes are discarded, so that every shape
-    downstream follows from the computation instead of from a declaration the graph does
-    not actually guarantee. An output the graph does not compute is the exception: it just
-    aliases the input of that name, whose bound shape it therefore takes. Bindings naming a
-    dimension the model does not use are ignored; dimension names are global across a
-    bundle, and a node need not use all of them.
+    Unknown input dimensions use explicit bindings or `UNBOUND_DIM_DEFAULT`.
+    Inference recomputes symbolic output dimensions except for direct input
+    aliases and explicitly bound Loop scan lengths checked at runtime.
+    Unused bindings are ignored because dimension names span a whole bundle.
     """
     for name, size in dim_bindings.items():
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
@@ -341,13 +337,28 @@ def bind_dims(
             _bind_dim(dim, dim_bindings, applied)
 
     bound_inputs = {value_info.name: value_info.type for value_info in graph.input}
+    checked_lengths = {
+        name
+        for node in graph.node
+        if node.op_type == "Loop" and normalize_domain(node.domain) == STANDARD_DOMAIN
+        for name in node.output[len(node.input) - 2 :]
+    }
     for value_info in graph.output:
         aliased = bound_inputs.get(value_info.name)
         if aliased is not None:
             value_info.type.CopyFrom(aliased)
             continue
-        for dim in _dims(value_info):
-            if dim.WhichOneof("value") == "dim_param":
+        for axis, dim in enumerate(_dims(value_info)):
+            if dim.WhichOneof("value") != "dim_param":
+                continue
+            # A Loop checks the bound before every write and equality at exit.
+            if (
+                axis == 0
+                and value_info.name in checked_lengths
+                and dim.dim_param in dim_bindings
+            ):
+                _bind_dim(dim, dim_bindings, applied)
+            else:
                 dim.ClearField("dim_param")
     del graph.value_info[:]
     return applied
