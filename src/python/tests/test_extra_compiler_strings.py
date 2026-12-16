@@ -1,4 +1,5 @@
 import ctypes
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -420,3 +421,142 @@ def test_split_empty_tensor_needs_no_bound(tmp_path: Path) -> None:
     result = native.run(x=np.empty((2, 0), object))
     assert result["y"].shape == (2, 0, 0)
     assert result["counts"].shape == (2, 0)
+
+
+def _match_model(pattern: str, extent: int) -> ModelProto:
+    return _model(
+        [helper.make_node("RegexFullMatch", ["x"], ["y"], pattern=pattern)],
+        {"x": (T.STRING, [extent])},
+        {"y": (T.BOOL, [extent])},
+    )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "",
+        r"(^|[^\w])\b(\w+-?){1,3}\b($|\W)",
+        r"(?:🐍|[é-œ]+|.){0,3}?",
+        r"\D+(\d{2,})?",
+        r"([^a-z\d]|a[b-f]*\.)+",
+        r"[\w.\-]{1,8}@(abc|def)\.net",
+        r"((a?|b*)*)*",
+        r"a?|\.\+\[\-",
+        "é\x00b|a(\x00|🦊){2}",
+        r"^a\B[b-z]$",
+        r"(a|b){0}",
+        r"[^\W\w]",
+    ],
+)
+def test_regex_automaton_matches_full_codepoints(tmp_path: Path, pattern: str) -> None:
+    rng = np.random.default_rng(128)
+    alphabet = np.array(list("abc019.-éßš🐍\n\x00_"), object)
+    texts = [
+        "",
+        "\x00",
+        "a\x00",
+        "aa",
+        "ab",
+        "é\x00b",
+        "🦊",
+        "a🦊\x00",
+        "a.\x00",
+        "a-b.",
+        "x-5@abc.net",
+        "abc",
+        "☃a☃",
+        ".+[-",
+        "a\n",
+        "\U0010ffff",
+    ]
+    texts.extend("".join(rng.choice(alphabet, size=n % 6)) for n in range(120))
+    native = compile_onnx(_match_model(pattern, len(texts)), tmp_path).load()
+    reference = re.compile(pattern, re.ASCII)
+    expected = [reference.fullmatch(text) is not None for text in texts]
+    np.testing.assert_array_equal(native.run(x=np.array(texts, object))["y"], expected)
+
+
+def test_regex_linear_scratch_and_no_backtracking(tmp_path: Path) -> None:
+    model = _model(
+        [
+            helper.make_node("RegexFullMatch", ["x"], ["a"], pattern=r"(a+)+b"),
+            helper.make_node("RegexFullMatch", ["x"], ["b"], pattern=r"\s|\d|a+"),
+        ],
+        {"x": (T.STRING, [5])},
+        {"a": (T.BOOL, [5]), "b": (T.BOOL, [5])},
+    )
+    native = compile_onnx(model, tmp_path).load()
+    result = native.run(x=["a" * 10000, "aab", "\v", " ", "９"])
+    np.testing.assert_array_equal(result["a"], [False, True, False, False, False])
+    # RE2's ASCII whitespace class excludes vertical tab.
+    np.testing.assert_array_equal(result["b"], [True, False, False, True, False])
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"[z-a]",
+        "(",
+        ")",
+        "[",
+        "a**",
+        "a{2,1}",
+        "a{1001}",
+        r"a(?=b)",
+        r"(a)\1",
+        r"\p{Greek}",
+        r"[[:alpha:]]",
+        "(?:a{100}){100}",
+        "(?:(?:){1000}){1000}",
+        "(" * 100 + "a" + ")" * 100,
+    ],
+)
+def test_regex_rejects_unsupported_or_excessive_patterns(
+    tmp_path: Path, pattern: str
+) -> None:
+    with pytest.raises(CompileError, match="RegexFullMatch"):
+        compile_onnx(_match_model(pattern, 1), tmp_path)
+
+
+@pytest.mark.parametrize("compiler", [c for c in ("clang", "gcc") if shutil.which(c)])
+def test_regex_rejects_malformed_utf8_in_c(tmp_path: Path, compiler: str) -> None:
+    compile_onnx(_match_model(".", 1), tmp_path)
+    source = tmp_path / "unicode.c"
+    source.write_text(
+        """
+#define WORDS_IMPLEMENTATION
+#include "words.h"
+int main(void) {
+    const unsigned char bytes[][4] = {
+        {0xc2}, {0xe3,0x80}, {0xf0,0x90,0x80}, {0xc0,0x80},
+        {0xe0,0x80,0x80}, {0xed,0xa0,0x80}, {0xf4,0x90,0x80,0x80},
+        {0xe3,0x80,0x61}, {0xf4,0x8f,0xbf,0xbf}
+    };
+    const size_t lengths[] = {1,2,3,2,3,3,4,3,4};
+    fnnx_string_view x;
+    uint8_t y;
+    for (size_t i = 0; i < 9; ++i) {
+        x.data = bytes[i];
+        x.length = lengths[i];
+        if (i < 8) {
+            if (words_run(&x, &y) == WORDS_OK) return 1;
+        } else if (words_run(&x, &y) != WORDS_OK || !y) return 2;
+    }
+    return 0;
+}
+""",
+        encoding="ascii",
+    )
+    binary = tmp_path / "unicode"
+    subprocess.run(
+        [
+            compiler,
+            *harness.STRICT_FLAGS,
+            "-pedantic-errors",
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)

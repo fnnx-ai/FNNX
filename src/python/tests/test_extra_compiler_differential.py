@@ -6174,6 +6174,14 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         ),
         storage_types=frozenset({TensorProto.STRING}),
     ),
+    ("", "RegexFullMatch"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant("optional", ((3, 5),), {"pattern": r"(a(.b)?|[0-9.]+|🦊)?"}),
+            Variant("unicode", ((8,),), {"pattern": r"^([^é]|Café){1,2}$"}),
+        ),
+        storage_types=frozenset({TensorProto.STRING}),
+    ),
     ("", "StringConcat"): Sweep(
         Kind.POINTWISE,
         _BROADCAST_VARIANTS,

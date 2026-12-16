@@ -24,6 +24,7 @@ from fnnx.extras.compilers.c.onnx.ops import (  # noqa: F401
     quantize,
     recurrent,
     reduce,
+    regex,
     resize,
     sampling,
     scatter,
