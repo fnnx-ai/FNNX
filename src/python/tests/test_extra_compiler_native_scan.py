@@ -225,3 +225,43 @@ def test_malformed_scan_refuses_to_write_artifact(tmp_path: Path, error: str) ->
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+def test_scan_intermediate_uses_captured_shape_constants(tmp_path: Path) -> None:
+    body = helper.make_graph(
+        [
+            helper.make_node("Sub", ["v", "bias"], ["centered"]),
+            helper.make_node("Unsqueeze", ["centered", "axes"], ["column"]),
+        ],
+        "make_column",
+        [_tensor("v", 2)],
+        [helper.make_tensor_value_info("column", TensorProto.FLOAT, None)],
+    )
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Scan", ["values"], ["matrix"], body=body, num_scan_inputs=1
+                ),
+                helper.make_node("Transpose", ["matrix"], ["out"], perm=[2, 1, 0]),
+            ],
+            "columns",
+            [_tensor("values", 5, 2), _tensor("bias", 2)],
+            [_tensor("out", 1, 2, 5)],
+            initializer=[helper.make_tensor("axes", TensorProto.INT64, [1], [-1])],
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    compiled = compile_onnx(model, tmp_path / "good").load()
+    values = np.arange(10, dtype=np.float32).reshape(5, 2)
+    for bias in (np.array([2, 4], np.float32), np.array([7, 3], np.float32)):
+        actual = compiled.run({"values": values, "bias": bias})
+        np.testing.assert_array_equal(actual["out"], (values - bias).T[None, ...])
+
+    # The unshaped intermediate has no proven frame layout for a runtime axis.
+    del model.graph.initializer[:]
+    model.graph.input.append(
+        helper.make_tensor_value_info("axes", TensorProto.INT64, [1])
+    )
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path / "unknown")

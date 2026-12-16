@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from onnx import ModelProto, TensorProto
+from onnx import ModelProto, TensorProto, helper
 
 from fnnx.extras.compilers.c.onnx import folding, shapes
 from fnnx.extras.compilers.c.onnx.bounds import (
@@ -21,7 +21,7 @@ from fnnx.extras.compilers.c.onnx.constraints import (
 )
 from fnnx.extras.compilers.c.onnx.extents import constrain_extents
 from fnnx.extras.compilers.c.onnx.layout import infer_layouts
-from fnnx.extras.compilers.c.onnx.loader import LoadedModel
+from fnnx.extras.compilers.c.onnx.loader import LoadedModel, normalize_domain
 from fnnx.extras.compilers.c.onnx.sequence_loops import (
     SequenceLoop,
     mapped_inputs,
@@ -77,6 +77,7 @@ def prepare_model(
         or folding.fold_constants(model, loaded.opsets)
         or inline_constant_branches(model.graph)
         or lower_sequences(model.graph, loaded.opsets, split_totals)
+        or _infer_scan_captures(model)
         or infer_layouts(model.graph)
         or constrain_extents(model.graph, input_checks)
     ):
@@ -109,3 +110,41 @@ def prepare_model(
             model.graph, loaded.opsets, include_initializers=True
         ),
     )
+
+
+def _infer_scan_captures(model: ModelProto) -> bool:
+    # ONNX passes the types of lexical captures into Scan, but can lose their
+    # values. Infer one body with its actual initializers, never one per step.
+    graph = model.graph
+    bodies = [
+        attr.g
+        for node in graph.node
+        if node.op_type == "Scan" and not normalize_domain(node.domain)
+        for attr in node.attribute
+        if attr.name == "body"
+        and any(shapes.static_shape(out.type) is None for out in attr.g.output)
+    ]
+    if not bodies:
+        return False
+    constants = {t.name: t for t in graph.initializer}
+    types = shapes.tensor_types(graph)
+    changed = False
+    for body in bodies:
+        captures = folding.free_names(body)
+        if not captures.intersection(constants) or not captures <= types.keys():
+            continue
+        scoped = helper.make_model(body, opset_imports=model.opset_import)
+        del scoped.graph.value_info[:]
+        for name in sorted(captures):
+            if name in constants:
+                scoped.graph.initializer.append(constants[name])
+            else:
+                scoped.graph.input.append(helper.make_value_info(name, types[name]))
+        inferred = shapes.infer_shapes(scoped)
+        for original, resolved in zip(body.output, inferred.graph.output, strict=True):
+            shape = shapes.static_shape(resolved.type)
+            if shape is not None:
+                changed |= shapes._resolve_alias(
+                    original, resolved.type.tensor_type.elem_type, shape, "Scan body"
+                )
+    return changed
