@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import shutil
 from pathlib import Path
+from typing import Any, TypedDict
 
 import pytest
 
@@ -21,7 +22,7 @@ np = pytest.importorskip("numpy")
 # The harness refuses to import without numpy, so this covers both dependencies.
 harness = pytest.importorskip("fnnx.extras.compilers.c.harness")
 
-from onnx import TensorProto, helper  # noqa: E402
+from onnx import ModelProto, TensorProto, helper  # noqa: E402
 from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
@@ -37,6 +38,13 @@ requires_c_compiler = pytest.mark.skipif(
     not any(shutil.which(name) for name in harness.COMPILER_CANDIDATES),
     reason="no system C compiler available",
 )
+
+
+class _NodeAttrs(TypedDict, total=False):
+    axis: int
+    size: int
+    min: float
+    max: float
 
 
 def _tensor(name, elem_type, shape):
@@ -230,7 +238,7 @@ def test_casting_to_and_from_bool_emits_a_kernel_for_each_direction(tmp_path):
     outputs = result.load().run({"x": values})
 
     assert len(set(_kernels(result.report, "cast"))) == 2
-    expected = ReferenceEvaluator(model).run(None, {"x": values})
+    expected = _reference(model, {"x": values})
     np.testing.assert_array_equal(outputs["y"], expected[0])
 
 
@@ -448,7 +456,7 @@ def test_a_runtime_scan_axis_compiles_to_a_call_per_axis(tmp_path):
     assert header.count("case 0:") == 1 and header.count("case 1:") == 1
     for axis in (0, 1, -1, -2):
         feeds = {"x": values, "axis": np.array(axis, dtype=np.int32)}
-        expected = ReferenceEvaluator(model).run(None, feeds)
+        expected = _reference(model, feeds)
         np.testing.assert_array_equal(compiled.run(feeds)["y"], expected[0])
 
 
@@ -794,7 +802,7 @@ def test_a_normalization_without_a_channel_axis_is_rejected(
     tmp_path, op_type, inputs, shapes
 ):
     """Both read their operand as instances by channels; a vector has no channels."""
-    attributes = {"size": 3} if op_type == "LRN" else {}
+    attributes: _NodeAttrs = {"size": 3} if op_type == "LRN" else {}
     model = _model(
         [helper.make_node(op_type, inputs, ["y"], name="norm", **attributes)],
         [
@@ -1374,14 +1382,12 @@ def test_a_grouped_transposed_convolution_is_its_groups_run_separately(tmp_path)
     channels, filters = x_shape[1] // groups, w_shape[1]
     expected = np.concatenate(
         [
-            ReferenceEvaluator(
+            _reference(
                 _transpose_model(
                     (x_shape[0], channels, *x_shape[2:]),
                     (channels, filters, *w_shape[2:]),
                     **attributes,
-                )
-            ).run(
-                None,
+                ),
                 {
                     "x": x[:, group * channels : (group + 1) * channels],
                     "w": w[group * channels : (group + 1) * channels],
@@ -2958,8 +2964,8 @@ def test_a_run_time_scale_the_artifact_was_not_compiled_for_is_reported(tmp_path
     compiled_output = compiled.run(
         {"x": values, "scales": np.array([1.0, 1.0, 2.0, 3.0], dtype=np.float32)}
     )["y"]
-    expected = ReferenceEvaluator(model).run(
-        None, {"x": values, "scales": np.array([1.0, 1.0, 2.0, 3.0], dtype=np.float32)}
+    expected = _reference(
+        model, {"x": values, "scales": np.array([1.0, 1.0, 2.0, 3.0], dtype=np.float32)}
     )[0]
     np.testing.assert_array_equal(compiled_output, expected)
 
@@ -4003,9 +4009,11 @@ def _tensor_scatter_model(
     )
 
 
-def _reference(model, feeds):
+def _reference(model: ModelProto, feeds: dict[str, Any]) -> list[Any]:
     """What ONNX's own evaluator computes for the model, as the oracle for a kernel test."""
-    return ReferenceEvaluator(model).run(None, feeds)
+    outputs = ReferenceEvaluator(model).run(None, feeds)
+    assert isinstance(outputs, list)
+    return outputs
 
 
 def test_scatters_of_one_fold_and_type_share_a_kernel(tmp_path):
@@ -4674,7 +4682,11 @@ def test_each_opset_gets_the_semantics_of_its_own_revision(tmp_path):
     """
     values = np.arange(-3, 3, dtype=np.float32).reshape(2, 3)
     results = {}
-    for opset, attributes in ((6, {"min": -1.0, "max": 1.0}), (13, {})):
+    cases: tuple[tuple[int, _NodeAttrs], ...] = (
+        (6, {"min": -1.0, "max": 1.0}),
+        (13, {}),
+    )
+    for opset, attributes in cases:
         model = _model(
             [helper.make_node("Clip", ["x"], ["y"], name="clip", **attributes)],
             [_tensor("x", TensorProto.FLOAT, (2, 3))],
@@ -4686,7 +4698,7 @@ def test_each_opset_gets_the_semantics_of_its_own_revision(tmp_path):
             compile_onnx(model, tmp_path / str(opset)).load().run({"x": values})["y"]
         )
 
-        expected = ReferenceEvaluator(model).run(None, {"x": values})[0]
+        expected = _reference(model, {"x": values})[0]
         np.testing.assert_array_equal(results[opset], expected)
     assert not np.array_equal(results[6], results[13])
 
@@ -4815,7 +4827,7 @@ def test_dropout_pinned_to_inference_passes_its_input_and_mask_through(tmp_path)
 
     outputs = compile_onnx(model, tmp_path).load().run({"x": values})
 
-    expected = ReferenceEvaluator(model).run(None, {"x": values})
+    expected = _reference(model, {"x": values})
     np.testing.assert_array_equal(outputs["y"], expected[0])
     np.testing.assert_array_equal(outputs["mask"], expected[1])
 
@@ -5035,6 +5047,7 @@ def test_a_view_revision_no_kernel_claims_names_the_nearest_version(
     # Tile-1 takes a repeat count and the single axis to apply it to, both as operands of
     # the tensor's own element type; Concat takes any number of operands and an axis.
     tiling = op_type == "Tile"
+    attributes: _NodeAttrs = {} if tiling else {"axis": 0}
     model = _model(
         [
             helper.make_node(
@@ -5042,7 +5055,7 @@ def test_a_view_revision_no_kernel_claims_names_the_nearest_version(
                 ["x", "n", "a"] if tiling else ["x", "x"],
                 ["y"],
                 name="view",
-                **({} if tiling else {"axis": 0}),
+                **attributes,
             )
         ],
         [_tensor("x", TensorProto.FLOAT, (2, 3))],
@@ -5244,8 +5257,8 @@ def test_an_axis_named_at_run_time_switches_over_the_axes_it_could_name(tmp_path
     assert f"default:\n        return {prefix}_ERROR_INVALID_ARGUMENT;" in header
     for axis in (0, 1, 2, -2, -3, -4):
         outputs = loaded.run({"x": signal, "axis": np.array(axis, dtype=np.int64)})
-        expected = ReferenceEvaluator(model).run(
-            None, {"x": signal, "axis": np.array(axis, dtype=np.int64)}
+        expected = _reference(
+            model, {"x": signal, "axis": np.array(axis, dtype=np.int64)}
         )
         np.testing.assert_allclose(outputs["y"], expected[0], rtol=1e-3, atol=1e-6)
 
@@ -5345,7 +5358,7 @@ def test_a_window_is_read_at_run_time(tmp_path):
     assert f"{kernel}(\n        y,\n        x,\n        window,\n" in (
         result.header_path.read_text(encoding="utf-8")
     )
-    expected = ReferenceEvaluator(model).run(None, {"x": signal, "window": window})
+    expected = _reference(model, {"x": signal, "window": window})
     np.testing.assert_allclose(outputs["y"], expected[0], rtol=1e-3, atol=1e-6)
 
 
@@ -5749,10 +5762,10 @@ def test_a_filter_zero_point_per_channel_is_read_by_channel_at_any_rank(tmp_path
 
     expected = np.concatenate(
         [
-            ReferenceEvaluator(
-                _conv_integer_model(shape, (1, *filter_shape[1:]), filter_zero_shape=())
-            ).run(
-                None,
+            _reference(
+                _conv_integer_model(
+                    shape, (1, *filter_shape[1:]), filter_zero_shape=()
+                ),
                 {
                     "x": x,
                     "w": w[channel : channel + 1],
@@ -5939,7 +5952,7 @@ def test_a_quantized_model_stays_on_the_grid_between_its_ops(tmp_path):
     header = result.header_path.read_text(encoding="utf-8")
     assert "static uint8_t" in header
     assert not re.search(r"^static (float|double)", header, re.MULTILINE)
-    expected = ReferenceEvaluator(model).run(None, feeds)[0]
+    expected = _reference(model, feeds)[0]
     np.testing.assert_allclose(got, expected, rtol=1e-3, atol=1e-7)
 
 
@@ -6090,7 +6103,7 @@ def test_a_label_the_node_ignores_may_sit_outside_the_class_axis(tmp_path):
 
     outputs = compile_onnx(model, tmp_path).load().run(feeds)
 
-    expected = ReferenceEvaluator(model).run(None, feeds)
+    expected = _reference(model, feeds)
     np.testing.assert_allclose(outputs["loss"], expected[0], rtol=1e-3, atol=1e-7)
 
 
@@ -6154,7 +6167,7 @@ def _linear_attention_operands(
     head or one the heads share for beta -- and leaving either out is how `update_rule`
     reaches a node: the rule forbids the operand it does not read.
     """
-    operands = {
+    operands: dict[str, tuple[int, ...]] = {
         "query": (batch, steps, q_heads * d_k),
         "key": (batch, steps, kv_heads * d_k),
         "value": (batch, steps, kv_heads * d_v),
@@ -6230,6 +6243,7 @@ def _linear_attention_emission(operands, results, **attributes):
         **{"q_num_heads": 2, "kv_num_heads": 2, **attributes},
     )
     spec = KERNELS.select("", "LinearAttention", _LINEAR_ATTENTION_OPSET)
+    assert spec is not None
     context = NodeContext(
         node=node,
         domain="",
@@ -6490,7 +6504,7 @@ def test_a_sequence_decoded_one_token_at_a_time_matches_the_prefill(tmp_path):
     packing = {"decay": "per_key_dim", "beta": "per_head", "past": True}
     prefill = _linear_attention_model(steps=steps, **packing)
     feeds = _linear_attention_feeds(prefill)
-    expected = ReferenceEvaluator(prefill).run(None, feeds)
+    expected = _reference(prefill, feeds)
 
     compiled = compile_onnx(
         _linear_attention_model(steps=1, **packing), tmp_path
@@ -6752,7 +6766,7 @@ def test_a_mask_of_one_axis_reaches_every_query_row(tmp_path):
 
     got = compile_onnx(model, tmp_path).load().run(feeds)["Y"]
 
-    expected = ReferenceEvaluator(model).run(None, feeds)[0]
+    expected = _reference(model, feeds)[0]
     np.testing.assert_allclose(got, expected, rtol=1e-3, atol=1e-7)
 
 
@@ -7022,7 +7036,7 @@ def test_two_losses_ignoring_different_labels_share_one_kernel(tmp_path):
 
     assert len([name for name in report["kernels"] if "crossentropy" in name]) == 1
     outputs = compile_onnx(model, tmp_path / "run").load().run(feeds)
-    expected = ReferenceEvaluator(model).run(None, feeds)
+    expected = _reference(model, feeds)
     np.testing.assert_allclose(outputs["y"], expected[0], rtol=1e-6, atol=1e-6)
 
 
@@ -7158,6 +7172,7 @@ def _tfidf_emission(shape, elem_type, width=7, **attributes):
         },
     )
     spec = KERNELS.select("", "TfIdfVectorizer", _TFIDF_OPSET)
+    assert spec is not None
     context = NodeContext(
         node=node,
         domain="",

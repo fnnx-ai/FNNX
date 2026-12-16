@@ -5261,7 +5261,7 @@ def _regressor_variants() -> tuple[Variant, ...]:
             elem_types=_FLOAT_ONLY,
         )
         for label, shape, attributes in (
-            *((label, shape, {}) for label, shape in _LEGACY_SHAPES[1:]),
+            *((label, shape, dict[str, Any]()) for label, shape in _LEGACY_SHAPES[1:]),
             ("sum", (4, 3), {"aggregate_function": "SUM"}),
             ("average", (4, 3), {"aggregate_function": "AVERAGE"}),
             ("minimum", (4, 3), {"aggregate_function": "MIN"}),
@@ -5348,7 +5348,7 @@ def _classifier_variants() -> tuple[Variant, ...]:
             outputs=2,
         )
         for label, shape, attributes in (
-            *((label, shape, {}) for label, shape in _LEGACY_SHAPES[1:]),
+            *((label, shape, dict[str, Any]()) for label, shape in _LEGACY_SHAPES[1:]),
             ("softmax", (4, 3), {"post_transform": "SOFTMAX"}),
             ("logistic", (4, 3), {"post_transform": "LOGISTIC"}),
             ("softmax_zero", (4, 3), {"post_transform": "SOFTMAX_ZERO"}),
@@ -5423,7 +5423,7 @@ def _tree_ensemble_variants() -> tuple[Variant, ...]:
         ("forest", _FOREST, 2),
         ("membership", _MEMBERSHIP, 2),
     ]
-    aggregations = (
+    aggregations: tuple[tuple[str, tuple[int, ...], dict[str, int]], ...] = (
         # Wider than the special-value list, so every float edge reaches the features.
         ("wide", (5, 3), {}),
         ("average", (4, 3), {"aggregate_function": 0}),
@@ -6847,10 +6847,10 @@ def test_every_operand_of_every_swept_op_is_fed_the_whole_special_set():
         arity = max(len(variant.shapes) for variant in sweep.variants)
         for operand in range(arity):
             drawn = [
-                variant.shapes[operand]
+                shape
                 for variant in sweep.variants
                 if operand < len(variant.shapes)
-                and variant.shapes[operand] is not None
+                and (shape := variant.shapes[operand]) is not None
                 and operand not in variant.values
             ]
             # An operand no variant both draws and shapes — Clip's bounds, Dropout's ratio —
@@ -6961,7 +6961,7 @@ def test_the_two_scatter_revisions_are_one_op():
     # Everything but the document, which gained the notice quoted below.
     assert _signature(older)[1:] == _signature(newer)[1:]
     assert _allowed_type_strings(older, 0) == _allowed_type_strings(newer, 0)
-    assert "Please use ScatterElements" in newer.doc
+    assert newer.doc is not None and "Please use ScatterElements" in newer.doc
 
 
 @pytest.mark.parametrize("op_type", ["TreeEnsembleRegressor", "TreeEnsembleClassifier"])
