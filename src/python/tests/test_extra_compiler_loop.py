@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, helper
+from onnx import ModelProto, TensorProto, defs, helper
 
 from fnnx.extras.compilers.c import compile_onnx
 from fnnx.extras.compilers.c.errors import CompileError, HarnessError
@@ -60,8 +60,11 @@ def _fibonacci(
     )
 
 
-def test_loop_checks_both_termination_conditions(tmp_path: Path) -> None:
-    native = compile_onnx(_fibonacci(6), tmp_path).load()
+@pytest.mark.parametrize("opset", [18, *range(20, defs.onnx_opset_version() + 1)])
+def test_loop_checks_both_termination_conditions(tmp_path: Path, opset: int) -> None:
+    model = _fibonacci(6)
+    model.opset_import[0].version = opset
+    native = compile_onnx(model, tmp_path).load()
     inputs = {
         "seed": np.array(2, dtype=np.int64),
         "stop": np.array(9, dtype=np.int64),

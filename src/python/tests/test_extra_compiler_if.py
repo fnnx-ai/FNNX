@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, helper, numpy_helper
+from onnx import ModelProto, TensorProto, defs, helper, numpy_helper
 
 from fnnx.extras.compilers.c import compile_onnx
 from fnnx.extras.compilers.c.errors import CompileError, HarnessError
@@ -47,8 +47,11 @@ def _conditional() -> ModelProto:
     )
 
 
-def test_if_executes_only_the_selected_branch(tmp_path: Path) -> None:
-    native = compile_onnx(_conditional(), tmp_path).load()
+@pytest.mark.parametrize("opset", [18, *range(20, defs.onnx_opset_version() + 1)])
+def test_if_executes_only_the_selected_branch(tmp_path: Path, opset: int) -> None:
+    model = _conditional()
+    model.opset_import[0].version = opset
+    native = compile_onnx(model, tmp_path).load()
     inputs = {
         "choose": np.array(False),
         "indices": np.array([3, -9], dtype=np.int64),

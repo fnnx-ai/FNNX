@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, ValueInfoProto, helper, numpy_helper
+from onnx import ModelProto, TensorProto, ValueInfoProto, defs, helper, numpy_helper
 
 from fnnx.extras.compilers.c import CompileError, compile_onnx
 
@@ -62,7 +62,7 @@ def _paired_scan(length: int, opset: int) -> ModelProto:
     )
 
 
-@pytest.mark.parametrize("opset", [11, 13, 23])
+@pytest.mark.parametrize("opset", [11, 13, *range(20, defs.onnx_opset_version() + 1)])
 @pytest.mark.parametrize("length", [1, 3, 7])
 def test_scan_axes_directions_and_captures(
     tmp_path: Path, length: int, opset: int
@@ -158,14 +158,14 @@ def test_scan_rejects_a_growing_state(tmp_path: Path) -> None:
 
 
 def test_scan_rejects_unequal_sequence_lengths(tmp_path: Path) -> None:
-    model = _paired_scan(3, 23)
+    model = _paired_scan(3, min(23, defs.onnx_opset_version()))
     model.graph.input[3].type.tensor_type.shape.dim[0].dim_value = 4
     with pytest.raises(CompileError, match="Scan"):
         compile_onnx(model, tmp_path)
 
 
 def test_scan_rejects_invalid_directions(tmp_path: Path) -> None:
-    model = _paired_scan(3, 23)
+    model = _paired_scan(3, min(23, defs.onnx_opset_version()))
     attrs = {a.name: a for a in model.graph.node[0].attribute}
     attrs["scan_input_directions"].ints[1] = 2
     with pytest.raises(CompileError, match="Scan"):
@@ -205,7 +205,7 @@ def test_scan_without_state_stacks_in_reverse(tmp_path: Path) -> None:
 
 
 def test_constant_scan_with_mixed_axes_uses_the_declared_axes(tmp_path: Path) -> None:
-    model = _paired_scan(2, 25)
+    model = _paired_scan(2, min(25, defs.onnx_opset_version()))
     attrs = {a.name: a for a in model.graph.node[0].attribute}
     for key in ("scan_input_directions", "scan_output_directions"):
         attrs[key].ints[:] = [0, 0]
