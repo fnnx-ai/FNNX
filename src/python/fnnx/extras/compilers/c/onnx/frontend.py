@@ -10,6 +10,7 @@ from onnx import ModelProto
 from fnnx.extras.compilers.c.onnx import folding, shapes
 from fnnx.extras.compilers.c.onnx.bounds import bound_outputs
 from fnnx.extras.compilers.c.onnx.constraints import constrain_inputs
+from fnnx.extras.compilers.c.onnx.layout import infer_layouts
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
 from fnnx.extras.compilers.c.onnx.scan import ScanBudget, unroll_scans
 from fnnx.extras.compilers.c.onnx.verify import verify_static
@@ -48,8 +49,10 @@ def prepare_model(
     model = shapes.infer_shapes(model)
     input_checks = constrain_inputs(model.graph)
     scan_budget = ScanBudget()
-    while folding.fold_constants(model, loaded.opsets) or unroll_scans(
-        model, loaded.opsets, scan_budget
+    while (
+        folding.fold_constants(model, loaded.opsets)
+        or unroll_scans(model, loaded.opsets, scan_budget)
+        or infer_layouts(model.graph)
     ):
         model = shapes.infer_shapes(model)
     applied.update(
