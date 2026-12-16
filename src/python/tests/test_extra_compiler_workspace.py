@@ -1,6 +1,7 @@
 from pathlib import Path
 import re
 
+import numpy as np
 import pytest
 
 pytest.importorskip("onnx")
@@ -8,7 +9,7 @@ pytest.importorskip("onnx")
 from onnx import ModelProto, TensorProto, helper
 from test_extra_compiler_bundle import _Node, _manifest_tensor, _spec, _write_bundle
 
-from fnnx.extras.compilers.c import compile_bundle, compile_onnx
+from fnnx.extras.compilers.c import compile_bundle, compile_onnx, load_compiled
 
 T = TensorProto
 
@@ -131,3 +132,35 @@ def test_pipeline_shares_the_final_planned_workspace(tmp_path: Path) -> None:
         == result.report["memory"]["arena_bytes"]
     )
     assert result.report["memory_plan"]["saved_bytes"] > 0
+
+
+def test_dimension_name_collision_maps_all_entrypoints(tmp_path: Path) -> None:
+    model = _graph((T.FLOAT,), width="workspace_t")
+    dims = {"workspace_t": 5}
+    direct = compile_onnx(model, tmp_path / "direct", prefix="dim", runtime_dims=dims)
+    spec = _spec(["workspace_t"])
+    bundle = _write_bundle(
+        tmp_path / "wrap.fnnx",
+        [
+            _Node(
+                "layer", model, ("workspace",), ("result",), (spec,), (spec,), opset=18
+            )
+        ],
+        [_manifest_tensor("workspace")],
+        [_manifest_tensor("result")],
+    )
+    pipeline = compile_bundle(
+        bundle, tmp_path / "pipeline", prefix="dim", runtime_dims=dims
+    )
+    for artifact in (direct, pipeline):
+        dim = artifact.report["runtime_dims"][0]
+        assert dim["name"] == "workspace_t"
+        assert dim["parameter"] == "dim_workspace_t_2"
+        assert "int32_t dim_workspace_t_2" in artifact.header_path.read_text()
+    x = np.arange(2, dtype=np.float32)
+    np.testing.assert_array_equal(
+        load_compiled(direct.header_path).run({"x0": x})["y0"], x
+    )
+    native = load_compiled(pipeline.header_path)
+    np.testing.assert_array_equal(native.run({"workspace": x})["result"], x)
+    np.testing.assert_array_equal(native.run_node("layer", {"x0": x})["y0"], x)

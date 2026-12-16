@@ -6,7 +6,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.emit import sanitize_identifier
+from fnnx.extras.compilers.c.onnx.emit import (
+    UniqueNames,
+    reserve_workspace,
+    sanitize_identifier,
+)
 
 
 @dataclass(frozen=True)
@@ -47,11 +51,16 @@ class ShapeTerm:
 
 
 def resolve_runtime_dims(
-    runtime_dims: Mapping[str, int] | None, dim_bindings: Mapping[str, int] | None
+    runtime_dims: Mapping[str, int] | None,
+    dim_bindings: Mapping[str, int] | None,
+    *,
+    prefix: str = "",
 ) -> tuple[RuntimeDim, ...]:
     """Validate the requested runtime dimensions, in the order they were declared."""
     identifiers: dict[str, str] = {}
     macros: dict[str, str] = {}
+    names = UniqueNames()
+    reserve_workspace(names, sanitize_identifier(prefix, fallback="fnnx_model"))
     resolved = []
     for name, maximum in (runtime_dims or {}).items():
         if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < 1:
@@ -88,5 +97,6 @@ def resolve_runtime_dims(
             )
         macros[macro] = name
         identifiers[identifier] = name
-        resolved.append(RuntimeDim(name, maximum, identifier))
+        parameter = names.assign(f"dim_{identifier}", fallback="dim")
+        resolved.append(RuntimeDim(name, maximum, parameter.removeprefix("dim_")))
     return tuple(resolved)

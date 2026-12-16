@@ -113,6 +113,17 @@ class UniqueNames:
         return candidate
 
 
+def reserve_workspace(names: UniqueNames, prefix: str) -> None:
+    names.assign("workspace", fallback="workspace")
+    for suffix in (
+        "workspace_t",
+        "workspace_bytes",
+        "workspace_alignment",
+        "total_bytes",
+    ):
+        names.assign(f"{prefix}_{suffix}", fallback=suffix)
+
+
 def scalar_literal(value: Any, elem_type: int) -> str:
     """A C literal that reads back as exactly `value` at element type `elem_type`."""
     if elem_type == TensorProto.FLOAT:

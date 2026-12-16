@@ -58,8 +58,12 @@ def compile_onnx(
     other symbolic dimension is fixed at compile time. Compilation is all-or-nothing:
     nothing is written unless the whole model compiles.
     """
-    dims = resolve_runtime_dims(runtime_dims, dim_bindings)
     loaded = load_model(source)
+    dims = resolve_runtime_dims(
+        runtime_dims,
+        dim_bindings,
+        prefix=prefix if prefix is not None else loaded.model.graph.name,
+    )
 
     def build(bindings: Mapping[str, int]) -> Program:
         prepared = prepare_model(loaded, dim_bindings=bindings)

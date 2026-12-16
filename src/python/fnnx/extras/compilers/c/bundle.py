@@ -84,13 +84,17 @@ def compile_bundle(
     leaving the actual size to each call. Compilation is all-or-nothing: nothing is written
     unless the whole bundle compiles.
     """
-    dims = resolve_runtime_dims(runtime_dims, dim_bindings)
     source = Path(bundle_path)
     if not source.exists():
         raise CompileError(f"FNNX bundle not found: `{source}`.")
     directory, temporary = _unpack(source)
     try:
         bundle = read_bundle(directory, source_name=source.name)
+        dims = resolve_runtime_dims(
+            runtime_dims,
+            dim_bindings,
+            prefix=prefix if prefix is not None else bundle.name,
+        )
 
         def build(bindings: Mapping[str, int]) -> Program:
             return _PipelineBuilder(bundle, dict(bindings), prefix, dims).build()

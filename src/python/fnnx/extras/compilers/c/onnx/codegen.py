@@ -15,6 +15,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_size, element_ty
 from fnnx.extras.compilers.c.onnx.emit import (
     INVALID_ARGUMENT_STATUS,
     UniqueNames,
+    reserve_workspace,
     sanitize_identifier,
 )
 from fnnx.extras.compilers.c.onnx.folding import free_names, outer_scope_names
@@ -228,14 +229,7 @@ def reserve_entry_parameters(
 ) -> None:
     """Reserve shared ABI names before assigning tensor and pipeline identifiers."""
     names = scope.symbols
-    names.assign("workspace", fallback="workspace")
-    for suffix in (
-        "workspace_t",
-        "workspace_bytes",
-        "workspace_alignment",
-        "total_bytes",
-    ):
-        names.assign(f"{scope.prefix}_{suffix}", fallback=suffix)
+    reserve_workspace(names, scope.prefix)
     for dim in runtime_dims:
         taken = names.assign(dim.c_name, fallback=dim.c_name)
         if taken != dim.c_name:
