@@ -442,6 +442,12 @@ def _tensor_macros(
                 lines.append(
                     f"#define {tensor.macro}_LENGTH_MAX {tensor.shape[tensor.length_axis]}"
                 )
+                if not tensor.elem_count and tensor.shape[tensor.length_axis]:
+                    # Zero-width rows have a length but no byte-count check.
+                    lines.append(
+                        f"typedef char {tensor.macro}_length_fits_size_t["
+                        f"{tensor.macro}_LENGTH_MAX <= SIZE_MAX ? 1 : -1];"
+                    )
             lines.append("")
     return lines
 

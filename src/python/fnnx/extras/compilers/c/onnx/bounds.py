@@ -106,6 +106,50 @@ def _capacities(
     return ()
 
 
+def _bound_loop_scans(
+    graph: GraphProto,
+    node: NodeProto,
+    types: Mapping[str, TypeProto],
+    constants: Mapping[str, TensorProto],
+    terminal: set[str],
+) -> dict[str, int]:
+    if len(node.input) < 2:
+        return {}
+    count = constants.get(node.input[0])
+    if count is None or count.data_type != TensorProto.INT64 or count.dims:
+        return {}
+    scans = node.output[len(node.input) - 2 :]
+    maximum = max(0, int(to_array(count).item()))
+    # A fixed sibling enforces the same iteration count for every row stream.
+    fixed = next(
+        (known[0] for name in scans if (known := static_shape(types.get(name)))),
+        None,
+    )
+    capacity = maximum if fixed is None else fixed
+    axes = {}
+    for name in scans:
+        actual = types.get(name)
+        if name not in terminal or actual is None or not actual.HasField("tensor_type"):
+            continue
+        tensor = actual.tensor_type
+        dims = tensor.shape.dim
+        if not dims or dims[0].HasField("dim_value"):
+            continue
+        if not tensor.elem_type or any(not d.HasField("dim_value") for d in dims[1:]):
+            continue
+        shape = [capacity, *(d.dim_value for d in dims[1:])]
+        if capacity > maximum or math.prod(shape) > sys.maxsize // element_size(
+            tensor.elem_type
+        ):
+            raise CompileError(f"Node `{node.name}`: invalid Loop scan capacity.")
+        _set_tensor_type(
+            graph, name, helper.make_tensor_type_proto(tensor.elem_type, shape)
+        )
+        if node.input[1] and fixed is None and maximum:
+            axes[name] = 0
+    return axes
+
+
 def bound_outputs(graph: GraphProto) -> dict[str, int]:
     """Record capacities only where no downstream operation could use them as lengths."""
     types = tensor_types(graph)
@@ -115,8 +159,14 @@ def bound_outputs(graph: GraphProto) -> dict[str, int]:
         name for node in graph.node for name in (*node.input, *outer_scope_names(node))
     }
     axes: dict[str, int] = {}
+    terminal = outputs - consumed
     for node in graph.node:
-        if normalize_domain(node.domain) or node.op_type not in _BOUNDED_OUTPUT_OPS:
+        if normalize_domain(node.domain):
+            continue
+        if node.op_type == "Loop":
+            axes.update(_bound_loop_scans(graph, node, types, constants, terminal))
+            continue
+        if node.op_type not in _BOUNDED_OUTPUT_OPS:
             continue
         inputs = [
             operand
@@ -150,7 +200,7 @@ def bound_outputs(graph: GraphProto) -> dict[str, int]:
                 node, name, types.get(name), expected, capacity, axis
             )
             if axis is not None:
-                if name not in outputs or name in consumed:
+                if name not in terminal:
                     continue
                 axes[name] = axis
             _set_tensor_type(

@@ -152,8 +152,9 @@ def plan_loop(
         before.append(f"if ({current} >= {length}) {{ return {status}; }}")
 
     results = [next_condition, *carried.results]
-    for out in outputs[len(states) :]:
-        row = replace(out, shape=out.shape[1:])
+    scans = outputs[len(states) :]
+    for out in scans:
+        row = replace(out, shape=out.shape[1:], length_expr=None)
         if out.elem_count:
             target = names.assign(f"{prefix}_loop_row", fallback="scan_row")
             referenced.add(out.expr)
@@ -167,8 +168,11 @@ def plan_loop(
         referenced.add(next_condition.expr)
         after.append(f"{active} = {next_condition.expr}[0];")
     after.extend((f"++{current};", "}"))
-    if length is not None:
+    if length is not None and any(not out.length_expr for out in scans):
         after.append(f"if ({current} != {length}) {{ return {status}; }}")
+    for out in scans:
+        if out.length_expr:
+            after.append(f"*{out.length_expr} = (size_t){current};")
     after.extend(carried.finish)
     return LoopPlan(
         (counter, condition, *carried.arguments),
