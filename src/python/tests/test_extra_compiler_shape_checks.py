@@ -123,3 +123,93 @@ def test_onehot_truncates_runtime_depth_before_comparison(tmp_path: Path) -> Non
     for depth in (2, np.inf, np.nan):
         with pytest.raises(HarnessError, match="status 1"):
             native.run(x=x, depth=np.array(depth, np.float32), values=values)
+
+
+@pytest.mark.parametrize("op", ["HannWindow", "HammingWindow", "BlackmanWindow"])
+def test_window_folding_checks_length_and_preserves_input(
+    tmp_path: Path, op: str
+) -> None:
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node(op, ["length"], ["y"], periodic=0)],
+            "window",
+            [_tensor("length", (), TensorProto.INT32)],
+            [_tensor("y", (7,)), _tensor("length", (), TensorProto.INT32)],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    native = compile_onnx(model, tmp_path).load()
+    result = native.run(length=np.array(7, np.int32))
+    # ONNX uses the exact Hamming coefficients, NumPy rounds them to 0.54 and 0.46.
+    expected = {
+        "HannWindow": np.hanning(7),
+        "HammingWindow": (25 - 21 * np.cos(np.arange(7) * np.pi / 3)) / 46,
+        "BlackmanWindow": np.blackman(7),
+    }[op]
+    np.testing.assert_allclose(result["y"], expected, atol=1e-6)
+    assert result["length"].item() == 7
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(length=np.array(6, np.int32))
+
+
+def test_crop_constraints_follow_unsorted_axes(tmp_path: Path) -> None:
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("CenterCropPad", ["x", "dims"], ["y"], axes=[-1, 0])],
+            "crop",
+            [_tensor("x", (6, 8)), _tensor("dims", (2,), TensorProto.INT64)],
+            [_tensor("y", (4, 2))],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    native = compile_onnx(model, tmp_path).load()
+    x = np.arange(48, dtype=np.float32).reshape(6, 8)
+    result = native.run({"x": x, "dims": np.array([2, 4], np.int64)})
+    np.testing.assert_array_equal(result["y"], x[1:5, 3:5])
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run({"x": x, "dims": np.array([4, 2], np.int64)})
+
+
+def test_constant_of_shape_stores_one_element(tmp_path: Path) -> None:
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "ConstantOfShape",
+                    ["fill"],
+                    ["y"],
+                    value=helper.make_tensor("c", TensorProto.INT32, [1], [-7]),
+                )
+            ],
+            "filled",
+            [_tensor("fill", (2,), TensorProto.INT64)],
+            [_tensor("y", (12, 16), TensorProto.INT32)],
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    artifact = compile_onnx(model, tmp_path)
+    assert artifact.report["memory"]["weights_bytes"] == 4
+    native = artifact.load()
+    result = native.run(fill=np.array([12, 16], np.int64))
+    np.testing.assert_array_equal(result["y"], np.full((12, 16), -7))
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(fill=np.array([16, 12], np.int64))
+
+
+def test_grid_checks_spatial_extents_and_allows_any_channels(tmp_path: Path) -> None:
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("AffineGrid", ["theta", "size"], ["y"], align_corners=1)],
+            "grid",
+            [_tensor("theta", (1, 2, 3)), _tensor("size", (4,), TensorProto.INT64)],
+            [_tensor("y", (1, 3, 5, 2))],
+        ),
+        opset_imports=[helper.make_opsetid("", 20)],
+    )
+    native = compile_onnx(model, tmp_path).load()
+    theta = np.eye(2, 3, dtype=np.float32)[None, ...]
+    for channels in [1, 7]:
+        result = native.run(theta=theta, size=np.array([1, channels, 3, 5], np.int64))
+        np.testing.assert_allclose(result["y"][0, 0, :, 0], np.linspace(-1, 1, 5))
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(theta=theta, size=np.array([1, 1, 5, 3], np.int64))

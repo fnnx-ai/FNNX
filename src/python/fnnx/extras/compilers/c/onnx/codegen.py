@@ -11,7 +11,11 @@ from onnx import GraphProto, NodeProto, TensorProto, TypeProto, helper
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import element_type_name
-from fnnx.extras.compilers.c.onnx.emit import UniqueNames, sanitize_identifier
+from fnnx.extras.compilers.c.onnx.emit import (
+    INVALID_ARGUMENT_STATUS,
+    UniqueNames,
+    sanitize_identifier,
+)
 from fnnx.extras.compilers.c.onnx.frontend import PreparedModel
 from fnnx.extras.compilers.c.onnx.functions import (
     MAX_EXPANSION_DEPTH,
@@ -251,6 +255,7 @@ class _ProgramBuilder:
 
     def build(self) -> Program:
         inputs = self._plan_inputs()
+        self._check_extents()
         self._plan_weights()
         outputs, copies = self._plan_outputs()
         labels = self._plan_labels(outputs)
@@ -327,6 +332,19 @@ class _ProgramBuilder:
                 self._io_tensor(entry.name, c_name, "INPUT", elem_type, shape)
             )
         return tuple(inputs)
+
+    def _check_extents(self) -> None:
+        for name, expected in self.prepared.input_checks.items():
+            slot = self.slots[name]
+            if not expected:
+                continue
+            self._mark_used(slot)
+            self.buffer_uses.append((slot.expr,))
+            status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+            comparisons = " || ".join(
+                f"{slot.expr}[{i}] != {value}" for i, value in enumerate(expected)
+            )
+            self._emit((f"if ({comparisons}) {{\n    return {status};\n}}",), name)
 
     def _plan_weights(self) -> None:
         """Embed the initializers the emitted code actually reads, in graph order.
@@ -529,6 +547,7 @@ class _ProgramBuilder:
         try:
             for name, index in expansion.inputs:
                 self.slots[name] = _slot_for(_bound(inputs[index]))
+            self._check_extents()
             self._plan_weights()
             for name, index in expansion.outputs:
                 self._bind_body_output(name, _bound(outputs[index]))

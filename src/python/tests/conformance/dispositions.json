@@ -70,7 +70,7 @@
     },
     "BlackmanWindow": {
       "disposition": "folding-or-graph-pass",
-      "note": "A window is the `size` operand and nothing else, so the folding pass resolves every node whose `size` the graph fixes into an initializer; a `size` that is only known at run time makes the window's own extent data-dependent."
+      "note": "The window folds when its size is constant or checked against the fixed output length."
     },
     "Cast": {
       "disposition": "native-kernel"
@@ -115,7 +115,7 @@
     },
     "ConstantOfShape": {
       "disposition": "folding-or-graph-pass",
-      "note": "Reads the extent of its result out of its operand, so a node the graph fixes that operand for folds into an initializer and one that does not has a data-dependent shape."
+      "note": "A constant shape folds into an initializer. A runtime shape checked against a fixed output broadcasts one scalar."
     },
     "Conv": {
       "disposition": "native-kernel"

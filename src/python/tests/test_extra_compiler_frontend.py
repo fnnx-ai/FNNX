@@ -857,14 +857,13 @@ class StaticVerificationTest(unittest.TestCase):
         A window is `size` samples and nothing else, a mel matrix is its bin counts, a
         short-time transform is one frame per step of `frame_step` each `frame_length`
         long, and a `dft_length` is the extent of the axis it transforms — so an operand
-        nothing fixes leaves a buffer the compiler cannot size. Each is declared with the
-        result shape it would have had, since ONNX's own inference stops at the same
-        operands and would otherwise report an unknown shape instead.
+        nothing fixes leaves a buffer the compiler cannot size. A window with a fixed result
+        length has a checked input instead, so leave that extent unknown here.
         """
         cases: tuple[tuple[str, list[str], list[ValueInfoProto], _AxisAttrs], ...] = (
-            ("HannWindow", ["n"], [_tensor("y", TensorProto.FLOAT, [8])], {}),
-            ("HammingWindow", ["n"], [_tensor("y", TensorProto.FLOAT, [8])], {}),
-            ("BlackmanWindow", ["n"], [_tensor("y", TensorProto.FLOAT, [8])], {}),
+            ("HannWindow", ["n"], [_tensor("y", TensorProto.FLOAT, ["samples"])], {}),
+            ("HammingWindow", ["n"], [_tensor("y", TensorProto.FLOAT, ["samples"])], {}),
+            ("BlackmanWindow", ["n"], [_tensor("y", TensorProto.FLOAT, ["samples"])], {}),
             (
                 "MelWeightMatrix",
                 ["n", "n", "n", "f", "f"],

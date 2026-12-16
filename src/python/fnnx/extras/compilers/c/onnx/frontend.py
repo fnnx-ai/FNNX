@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from onnx import ModelProto
 
 from fnnx.extras.compilers.c.onnx import folding, shapes
+from fnnx.extras.compilers.c.onnx.constraints import constrain_inputs
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
 from fnnx.extras.compilers.c.onnx.verify import verify_static
 from fnnx.extras.compilers.c.onnx.zipmap import ClassLabels, remove_zipmap
@@ -21,6 +22,7 @@ class PreparedModel:
     opsets: dict[str, int]
     dim_bindings: dict[str, int]
     class_labels: tuple[ClassLabels, ...] = ()
+    input_checks: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
 
 def prepare_model(
@@ -41,6 +43,7 @@ def prepare_model(
     shapes.drop_empty_shape_operands(model)
     shapes.state_stft_onesided(model)
     model = shapes.infer_shapes(model)
+    input_checks = constrain_inputs(model.graph)
     while folding.fold_constants(model, loaded.opsets):
         model = shapes.infer_shapes(model)
     applied.update(
@@ -55,4 +58,5 @@ def prepare_model(
         opsets=dict(loaded.opsets),
         dim_bindings=applied,
         class_labels=class_labels,
+        input_checks=input_checks,
     )

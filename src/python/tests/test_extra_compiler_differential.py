@@ -7050,13 +7050,6 @@ def test_the_ops_resting_on_the_sweep_alone_are_spelled_out():
     soon as a test of it compiles -- at which point the pass list has to cover the op and
     this expectation shrinks in the same change.
 
-    `AffineGrid`, `Col2Im` and `STFT` join the first for the same reason the rest of it is
-    there: every node test of them hands the op the extents that decide the shape of its
-    result as a run-time input — for `STFT`, the frame step every frame of the result is one
-    of, and the frame length each of those transforms. `LabelEncoder` joins it for a reason
-    of its own: every node test of it maps to or from a string tensor, which is a run-time
-    string whatever the kernel does, and all four are ledgered as exactly that.
-
     The second list is where the ONNX-ML preprocessing ops, the two legacy tree ensembles and
     the four support-vector and linear predictors sit, alongside `GlobalLpPool` and
     `MaxRoiPool`: the corpus carries a node test for three of the fifteen ONNX-ML ops this
@@ -7069,14 +7062,8 @@ def test_the_ops_resting_on_the_sweep_alone_are_spelled_out():
     exercised, ledgered_only, mentioned = _corpus_op_types()
 
     assert sorted(set(KERNELS.registered_ops()) & ledgered_only) == [
-        ("", "AffineGrid"),
         ("", "Col2Im"),
-        ("", "Expand"),
-        ("", "OneHot"),
-        ("", "Pad"),
         ("", "STFT"),
-        ("", "Tile"),
-        ("", "TopK"),
         (ML_DOMAIN, "LabelEncoder"),
     ]
     assert sorted(set(KERNELS.registered_ops()) - mentioned) == [

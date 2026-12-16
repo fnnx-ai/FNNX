@@ -47,6 +47,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.shape_checks import reject_if
 
 # GridSample arrived at 16, 20 generalized it past two spatial axes and renamed its modes,
 # and 22 widened the element types; RoiAlign arrived at 10, 16 added the coordinate
@@ -723,23 +724,37 @@ def _affine_grid(context: NodeContext) -> NodeEmission:
     theta = context.require_input(0)
     result = context.require_output(0)
     size = context.constant_input(1)
-    if size is None:
-        raise CompileError(
-            f"Node `{context.label}`: `AffineGrid` takes the grid's shape from "
-            f"`{context.require_input(1).name}`, which is not known at compile time; the "
-            "shape of the result then depends on input data, which the C compiler cannot "
-            "compile."
-        )
     _require_float(context, theta)
-    spatial = tuple(int(extent) for extent in size.reshape(-1))[2:]
-    rank = len(spatial)
-    if rank < 1 or any(extent < 0 for extent in spatial):
-        raise CompileError(
-            f"Node `{context.label}`: `AffineGrid` was given a size of "
-            f"{[int(extent) for extent in size.reshape(-1)]}; ONNX defines it as a batch, "
-            "a channel count and one nonnegative extent per spatial axis."
+    checks: tuple[str, ...] = ()
+    if size is None:
+        operand = context.require_input(1)
+        if len(result.shape) < 3 or operand.shape != (len(result.shape),):
+            raise CompileError(
+                f"Node `{context.label}`: incompatible AffineGrid ranks."
+            )
+        batch, spatial = result.shape[0], result.shape[1:-1]
+        # The channel count does not affect the grid.
+        checks = reject_if(
+            context,
+            [
+                f"{operand.expr}[0] != {batch}",
+                f"{operand.expr}[1] < 0",
+                *(
+                    f"{operand.expr}[{i + 2}] != {extent}"
+                    for i, extent in enumerate(spatial)
+                ),
+            ],
         )
-    batch = int(size.reshape(-1)[0])
+    else:
+        sizes = tuple(int(extent) for extent in size.reshape(-1))
+        if len(sizes) < 3 or any(extent < 0 for extent in sizes[2:]):
+            raise CompileError(
+                f"Node `{context.label}`: `AffineGrid` was given a size of "
+                f"{list(sizes)}; ONNX defines it as a batch, "
+                "a channel count and one nonnegative extent per spatial axis."
+            )
+        batch, spatial = sizes[0], sizes[2:]
+    rank = len(spatial)
     if theta.shape != (batch, rank, rank + 1):
         raise CompileError(
             f"Node `{context.label}`: `AffineGrid` maps {rank} spatial axis/axes of a "
@@ -749,7 +764,7 @@ def _affine_grid(context: NodeContext) -> NodeEmission:
         )
     verify_shape(context, result, (batch, *spatial, rank))
     if result.elem_count == 0:
-        return NodeEmission(functions=(), statements=())
+        return NodeEmission(functions=(), statements=checks)
 
     element = c_type(result.elem_type)
     coordinate = CFunction(
@@ -775,7 +790,7 @@ def _affine_grid(context: NodeContext) -> NodeEmission:
         ],
     )
     return NodeEmission(
-        functions=(coordinate, CFunction(name, definition)), statements=(call,)
+        functions=(coordinate, CFunction(name, definition)), statements=(*checks, call)
     )
 
 

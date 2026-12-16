@@ -171,6 +171,7 @@ def runtime_shape_operand(
         "Tile",
         "TopK",
         "OneHot",
+        "AffineGrid",
     } and all(static_shape(types.get(name)) is not None for name in node.output):
         return None
     for index in indices:

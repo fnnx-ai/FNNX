@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import re
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -4974,13 +4975,7 @@ def test_reversing_what_onnx_does_not_define_is_rejected(
     assert expected in message
 
 
-def test_an_op_only_folding_serves_is_refused_where_folding_declines(tmp_path):
-    """`ConstantOfShape` carries no kernel: a graph that fixes its shape folds it away.
-
-    That rests on the reference evaluator being a valid oracle for the revision, which it is
-    only from 25 on. Below it the node survives folding and dispatch refuses it by name,
-    rather than a kernel serving semantics nothing can vouch for.
-    """
+def test_constant_of_shape_folds_at_earlier_revisions(tmp_path: Path) -> None:
     model = _model(
         [
             helper.make_node(
@@ -4997,13 +4992,9 @@ def test_an_op_only_folding_serves_is_refused_where_folding_declines(tmp_path):
         opset=21,
     )
 
-    with pytest.raises(CompileError) as error:
-        compile_onnx(model, tmp_path)
-
-    message = str(error.value)
-    assert "`ConstantOfShape`" in message
-    assert "opset version 21" in message
-    assert "no kernel is registered" in message
+    compiled = compile_onnx(model, tmp_path)
+    assert compiled.report["kernels"] == []
+    np.testing.assert_array_equal(compiled.load().run({})["y"], np.full((2, 3), 1.5))
 
 
 def test_the_pad_revision_onnx_infers_no_shape_for_names_the_nearest_version(tmp_path):
