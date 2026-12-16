@@ -425,8 +425,7 @@
       "note": "Draws from a uniform distribution, so its result is not a function of its inputs."
     },
     "Range": {
-      "disposition": "folding-or-graph-pass",
-      "note": "The folding pass evaluates constant ranges at supported revisions. For Range-11 it can also compute integer ranges exactly when the trip count is representable."
+      "disposition": "native-kernel"
     },
     "Reciprocal": {
       "disposition": "native-kernel"
