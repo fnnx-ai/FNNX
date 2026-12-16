@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left, insort
+from collections import Counter
 from dataclasses import dataclass, replace
 from heapq import heappop, heappush
 from itertools import count
 
+from onnx import GraphProto, TensorProto
+
 from fnnx.extras.compilers.c.onnx.codegen import IndexTable, Program, StaticBuffer
+from fnnx.extras.compilers.c.onnx.folding import outer_scope_names
+from fnnx.extras.compilers.c.onnx.kernels import TensorRef, copy_tensor
+from fnnx.extras.compilers.c.onnx.loader import normalize_domain
 
 
 @dataclass
@@ -161,6 +167,96 @@ def _coalesce(
 
 
 _TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\b[A-Za-z_]\w*\b')
+
+
+def _state_ports(graph: GraphProto, opset: int) -> tuple[set[str], set[str]]:
+    initial: set[str] = set()
+    final: set[str] = set()
+    for node in graph.node:
+        if normalize_domain(node.domain):
+            continue
+        if node.op_type == "Loop":
+            names = node.input[2:]
+        elif node.op_type == "Scan":
+            count = next(a.i for a in node.attribute if a.name == "num_scan_inputs")
+            names = node.input[int(opset == 8) : -count]
+        else:
+            continue
+        initial.update(names)
+        final.update(node.output[: len(names)])
+    return initial, final
+
+
+def forward_state_copies(graph: GraphProto, program: Program) -> Program:
+    """Bind private state copies directly to fixed, standalone tensor arguments."""
+    initial, final = _state_ports(graph, program.opsets.get("", 0))
+    if not initial:
+        return program
+    uses = Counter(v.name for v in graph.output)
+    for node in graph.node:
+        uses.update(node.input)
+        uses.update(outer_scope_names(node))
+    inputs = {t.name: t for t in program.inputs}
+    outputs = {t.name: t for t in program.outputs}
+    scratch = {b.name: b for b in program.scratch}
+    counts = Counter(b.name for b in program.scratch)
+    statements = Counter(program.body)
+    aliases: dict[str, str] = {}
+    copies: dict[str, str] = {}
+    for node in graph.node:
+        if (
+            normalize_domain(node.domain)
+            or node.op_type not in {"Cast", "CastLike", "Identity"}
+            or not node.input
+            or len(node.output) != 1
+        ):
+            continue
+        source, result = node.input[0], node.output[0]
+        if source in inputs and result in initial:
+            port, name = inputs[source], result
+        elif source in final and result in outputs:
+            port, name = outputs[result], source
+        else:
+            continue
+        if counts[name] != 1 or uses[name] != 1:
+            continue
+        temp = scratch[name]
+        if (
+            temp.call_local
+            or not temp.elem_count
+            or (temp.elem_type, temp.shape) != (port.elem_type, port.shape)
+            or port.elem_type == TensorProto.STRING
+            or port.nullable
+            or port.length_count
+            or port.view is not None
+        ):
+            continue
+        # The kernel (including any function expansion) must have emitted
+        # exactly the byte copy for these two symbols. Keep all other checks.
+        local = TensorRef(name, temp.elem_type, temp.shape, temp.symbol)
+        external = TensorRef(port.name, port.elem_type, port.shape, port.c_name)
+        copy = (
+            copy_tensor(local, external)
+            if name == source
+            else copy_tensor(external, local)
+        )
+        if len(copy.statements) == 1 and statements[copy.statements[0]] == 1:
+            aliases[temp.symbol] = port.c_name
+            # A single-step body can ignore its initial state entirely.
+            copies[copy.statements[0]] = f"(void){port.c_name};"
+    if not aliases:
+        return program
+    return replace(
+        program,
+        scratch=tuple(b for b in program.scratch if b.symbol not in aliases),
+        body=tuple(
+            copies.get(line) or _TOKEN.sub(lambda m: aliases.get(m[0], m[0]), line)
+            for line in program.body
+        ),
+        buffer_uses=tuple(
+            tuple(aliases.get(s, s) for s in step) for step in program.buffer_uses
+        ),
+    )
 
 
 def plan_memory(program: Program) -> Program:

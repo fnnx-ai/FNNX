@@ -17,15 +17,19 @@ from fnnx.extras.compilers.c.onnx.dtypes import element_size, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model
 from fnnx.extras.compilers.c.onnx.header import buffer_bytes, render_header
 from fnnx.extras.compilers.c.onnx.loader import display_domain, load_model
-from fnnx.extras.compilers.c.onnx.memory import plan_memory, share_index_tables
+from fnnx.extras.compilers.c.onnx.memory import (
+    forward_state_copies,
+    plan_memory,
+    share_index_tables,
+)
 from fnnx.extras.compilers.c.onnx.runtime_dims import ShapeTerm, resolve_runtime_dims
 from fnnx.extras.compilers.c.onnx.scan_time import direct_scan
 from fnnx.extras.compilers.c.onnx.specialize import specialize
 from fnnx.extras.compilers.c.result import CompileResult
 from fnnx.extras.compilers.c.sequence_view import (
+    SequenceBuffer,
     SequencePart,
     SequenceView,
-    SequenceBuffer,
     TensorView,
 )
 
@@ -52,11 +56,17 @@ def compile_onnx(
     loaded = load_model(source)
 
     def build(bindings: Mapping[str, int]) -> Program:
-        return build_program(
-            prepare_model(loaded, dim_bindings=bindings),
-            prefix=prefix,
-            runtime_dims=dims,
-        )
+        prepared = prepare_model(loaded, dim_bindings=bindings)
+        program = build_program(prepared, prefix=prefix, runtime_dims=dims)
+        if dims:
+            return program
+        forwarded = forward_state_copies(prepared.model.graph, program)
+        # Removing a live interval can change the planner's greedy placement.
+        if forwarded is not program and buffer_bytes(
+            plan_memory(forwarded).scratch
+        ) < buffer_bytes(plan_memory(program).scratch):
+            return forwarded
+        return program
 
     bindings = dim_bindings or {}
     program = direct_scan(loaded, dims, prefix=prefix, dim_bindings=bindings)
