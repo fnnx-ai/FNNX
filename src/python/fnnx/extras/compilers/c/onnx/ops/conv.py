@@ -66,7 +66,7 @@ from fnnx.extras.compilers.c.onnx.ops.window import (
 
 # The geometry every walk of a sliding window takes, in the order `Geometry.arguments` fills
 # it; the quantized convolutions take the same block after their own operands.
-WINDOW_PARAMETERS = """\
+_WINDOW_COUNTS = """\
     size_t batch_count,
     size_t groups,
     size_t group_channels,
@@ -74,6 +74,11 @@ WINDOW_PARAMETERS = """\
     size_t input_size,
     size_t output_size,
     size_t window_size,
+"""
+
+WINDOW_PARAMETERS = (
+    _WINDOW_COUNTS
+    + """\
     int spatial_rank,
     const size_t* input_shape,
     const size_t* output_shape,
@@ -81,6 +86,23 @@ WINDOW_PARAMETERS = """\
     const size_t* strides,
     const size_t* dilations,
     const ptrdiff_t* pads"""
+)
+
+_IMAGE_PARAMETERS = (
+    _WINDOW_COUNTS
+    + """\
+    size_t height,
+    size_t width,
+    size_t rows,
+    size_t columns,
+    size_t window_width,
+    size_t row_step,
+    size_t step,
+    size_t row_spacing,
+    size_t spacing,
+    ptrdiff_t pad_y,
+    ptrdiff_t pad_x"""
+)
 
 _TEMPLATE = Template("""\
 static void $name(
@@ -114,28 +136,23 @@ $accumulate
 # For each tap, first is the first nonnegative source coordinate’s output
 # index. Clipping the right end too keeps bounds checks out of the inner loop.
 _IMAGE = Template("""\
-                const int last = spatial_rank - 1;
-                const size_t width = input_shape[last];
-                const size_t rows = last ? output_shape[0] : 1;
-                const size_t columns = output_shape[last];
-                const size_t step = strides[last];
                 const $element initial = bias != NULL ? $bias : $zero;
                 for (position = 0; position < output_size; ++position) {
                     result[position] = initial;
                 }
                 for (tap = 0; tap < window_size; ++tap) {
-                    const size_t shift = tap % window_shape[last] * dilations[last];
-                    const size_t pad = pads[last] > 0 ? (size_t)pads[last] : 0;
+                    const size_t shift = tap % window_width * spacing;
+                    const size_t pad = pad_x > 0 ? (size_t)pad_x : 0;
                     const size_t first = pad > shift ? 1 + (pad - shift - 1) / step : 0;
-                    const size_t start = shift + first * step - (size_t)pads[last];
+                    const size_t start = shift + first * step - (size_t)pad_x;
                     size_t span;
                     if (first >= columns || start >= width) continue;
                     span = 1 + (width - start - 1) / step;
                     if (span > columns - first) span = columns - first;
                     for (size_t row = 0; row < rows; ++row) {
-                        const size_t y = last ? row * strides[0]
-                            + tap / window_shape[last] * dilations[0] - (size_t)pads[0] : 0;
-                        if (y >= input_shape[0]) continue;
+                        const size_t y = row * row_step
+                            + tap / window_width * row_spacing - (size_t)pad_y;
+                        if (y >= height) continue;
                         $element* dst = result + row * columns + first;
                         for (channel = 0; channel < group_channels; ++channel) {
                             const $element scale = $weight;
@@ -510,9 +527,7 @@ class Geometry:
             *self.output_shape,
         )
 
-    @property
-    def arguments(self) -> list[str]:
-        """Call-site literals for the geometry parameters a window kernel takes."""
+    def _counts(self) -> list[str]:
         return [
             f"{self.batch_count}u",
             f"{self.groups}u",
@@ -521,6 +536,32 @@ class Geometry:
             f"{math.prod(self.input_shape)}u",
             f"{math.prod(self.output_shape)}u",
             f"{math.prod(self.window_shape)}u",
+        ]
+
+    @property
+    def image_arguments(self) -> list[str]:
+        # A signal is one image row. Scalars avoid call-site shape arrays
+        # and let C compilers propagate shared dimensions across layers.
+        leading = (1,) if len(self.input_shape) == 1 else ()
+        values = (
+            *leading,
+            *self.input_shape,
+            *leading,
+            *self.output_shape,
+            self.window_shape[-1],
+            *leading,
+            *self.strides,
+            *leading,
+            *self.dilations,
+        )
+        pads = (0, *self.pads) if leading else self.pads
+        return [*self._counts(), *(f"{v}u" for v in values), str(pads[0]), str(pads[1])]
+
+    @property
+    def arguments(self) -> list[str]:
+        """Call-site literals for the geometry parameters a window kernel takes."""
+        return [
+            *self._counts(),
             str(len(self.output_shape)),
             extents(self.input_shape),
             extents(self.output_shape),
@@ -636,7 +677,7 @@ def _conv(context: NodeContext) -> NodeEmission:
         name=name,
         element=element,
         accumulate=accumulate,
-        parameters=WINDOW_PARAMETERS,
+        parameters=_IMAGE_PARAMETERS if image else WINDOW_PARAMETERS,
     )
     call = call_kernel(
         name,
@@ -647,7 +688,7 @@ def _conv(context: NodeContext) -> NodeEmission:
             "NULL" if bias is None else bias.expr,
             "0u" if weights.uniform else "1u",
             "0u" if bias is not None and bias.uniform else "1u",
-            *geometry.arguments,
+            *(geometry.image_arguments if image else geometry.arguments),
         ],
     )
     return NodeEmission(

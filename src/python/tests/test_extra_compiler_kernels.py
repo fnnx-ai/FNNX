@@ -1173,7 +1173,7 @@ def test_the_resolved_padding_reaches_the_kernel_as_literals(tmp_path):
 
     _, header = _compile(model, tmp_path)
 
-    assert "(const ptrdiff_t[]){2, 1}" in header
+    assert "        2,\n        1);" in header
 
 
 def test_a_valid_convolution_pads_nothing(tmp_path):
@@ -1189,7 +1189,23 @@ def test_a_valid_convolution_pads_nothing(tmp_path):
     )
 
     assert report["entrypoint"]["outputs"][0]["shape"] == [1, 1, 3, 3]
-    assert "(const ptrdiff_t[]){0, 0}" in header
+    assert "        0,\n        0);" in header
+
+
+@requires_c_compiler
+def test_the_image_kernel_clips_the_resolved_edges(tmp_path: Path) -> None:
+    model = _conv_model(
+        (1, 1, 5, 5),
+        (1, 1, 4, 2),
+        auto_pad="SAME_LOWER",
+        strides=[2, 1],
+        dilations=[1, 2],
+    )
+    x = np.ones((1, 1, 5, 5), dtype=np.float32)
+    w = np.ones((1, 1, 4, 2), dtype=np.float32)
+    actual = compile_onnx(model, tmp_path).load().run(x=x, w=w)["y"]
+    expected = np.outer([2, 4, 3], [1, 2, 2, 2, 1])
+    np.testing.assert_array_equal(actual[0, 0], expected)
 
 
 def test_a_convolution_writing_no_elements_emits_no_call(tmp_path):
