@@ -570,8 +570,10 @@ test_dft_axis
 test_dft_axis_opset19
 test_dft_inverse
 test_dft_inverse_opset19
+test_dft_irfft
 test_dft_irfft_opset19
 test_dft_opset19
+test_dft_rfft
 test_dft_rfft_opset19
 test_div
 test_div_bcast
@@ -1508,6 +1510,8 @@ test_sqrt
 test_sqrt_example
 test_squeeze
 test_squeeze_negative_axes
+test_stft
+test_stft_with_window
 test_sub
 test_sub_bcast
 test_sub_example
