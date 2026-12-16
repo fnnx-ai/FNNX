@@ -11,6 +11,8 @@ from fnnx.extras.compilers.c.onnx.branches import graph_names
 from fnnx.extras.compilers.c.onnx.loader import STANDARD_DOMAIN, normalize_domain
 from fnnx.extras.compilers.c.onnx.shapes import static_shape, tensor_types
 
+ExtentChecks = dict[str, tuple[int | None, ...]]
+
 _WINDOWS = {"BlackmanWindow", "HammingWindow", "HannWindow"}
 
 
@@ -33,7 +35,29 @@ def _extents(
     return None
 
 
-def constrain_inputs(graph: GraphProto) -> dict[str, tuple[int, ...]]:
+def expand_fill(graph: GraphProto, node: NodeProto, names: set[str]) -> None:
+    fill = next((a.t for a in node.attribute if a.name == "value"), None)
+    scalar = TensorProto()
+    if fill is None:
+        scalar.CopyFrom(helper.make_tensor("", TensorProto.FLOAT, [], [0.0]))
+    elif list(fill.dims) == [1]:
+        scalar.CopyFrom(fill)
+        del scalar.dims[:]
+    else:
+        raise CompileError(f"Node `{node.name}`: expected one ConstantOfShape value.")
+    scalar.name = "fill"
+    while scalar.name in names:
+        scalar.name += "_"
+    names.add(scalar.name)
+    graph.initializer.append(scalar)
+    node.CopyFrom(
+        helper.make_node(
+            "Expand", [scalar.name, node.input[0]], node.output, name=node.name
+        )
+    )
+
+
+def constrain_inputs(graph: GraphProto) -> ExtentChecks:
     """Replace only the constrained operand and retain the original checked input."""
     if not any(
         n.op_type in _WINDOWS or n.op_type in {"CenterCropPad", "ConstantOfShape"}
@@ -43,7 +67,7 @@ def constrain_inputs(graph: GraphProto) -> dict[str, tuple[int, ...]]:
     inputs = {entry.name for entry in graph.input}
     types = tensor_types(graph)
     names = set(types) | {name for node in graph.node for name in node.output}
-    checks: dict[str, tuple[int, ...]] = {}
+    checks: ExtentChecks = {}
     for node in graph.node:
         # Broadcast one scalar instead of embedding an entire filled tensor.
         if (
@@ -52,27 +76,7 @@ def constrain_inputs(graph: GraphProto) -> dict[str, tuple[int, ...]]:
             and len(node.input) == 1
             and node.input[0] in inputs
         ):
-            fill = next((a.t for a in node.attribute if a.name == "value"), None)
-            scalar = TensorProto()
-            if fill is None:
-                scalar.CopyFrom(helper.make_tensor("", TensorProto.FLOAT, [], [0.0]))
-            elif list(fill.dims) == [1]:
-                scalar.CopyFrom(fill)
-                del scalar.dims[:]
-            else:
-                raise CompileError(
-                    f"Node `{node.name}`: expected one ConstantOfShape value."
-                )
-            scalar.name = "fill"
-            while scalar.name in names:
-                scalar.name += "_"
-            names.add(scalar.name)
-            graph.initializer.append(scalar)
-            node.CopyFrom(
-                helper.make_node(
-                    "Expand", [scalar.name, node.input[0]], node.output, name=node.name
-                )
-            )
+            expand_fill(graph, node, names)
             continue
         constraint = _extents(node, types)
         if constraint is None:

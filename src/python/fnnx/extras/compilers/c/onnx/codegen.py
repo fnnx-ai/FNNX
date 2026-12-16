@@ -396,13 +396,15 @@ class _ProgramBuilder:
     def _check_extents(self) -> None:
         for name, expected in self.prepared.input_checks.items():
             slot = self.slots[name]
-            if not expected:
+            if all(value is None for value in expected):
                 continue
             self._mark_used(slot)
             self.buffer_uses.append((slot.expr,))
             status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
             comparisons = " || ".join(
-                f"{slot.expr}[{i}] != {value}" for i, value in enumerate(expected)
+                f"{slot.expr}[{i}] != {value}"
+                for i, value in enumerate(expected)
+                if value is not None
             )
             self._emit((f"if ({comparisons}) {{\n    return {status};\n}}",), name)
 

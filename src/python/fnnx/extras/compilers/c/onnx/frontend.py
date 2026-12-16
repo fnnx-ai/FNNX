@@ -14,7 +14,12 @@ from fnnx.extras.compilers.c.onnx.bounds import (
     pack_sequences,
 )
 from fnnx.extras.compilers.c.onnx.branches import inline_constant_branches
-from fnnx.extras.compilers.c.onnx.constraints import constrain_inputs, scalarize_ranges
+from fnnx.extras.compilers.c.onnx.constraints import (
+    ExtentChecks,
+    constrain_inputs,
+    scalarize_ranges,
+)
+from fnnx.extras.compilers.c.onnx.extents import constrain_extents
 from fnnx.extras.compilers.c.onnx.layout import infer_layouts
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
 from fnnx.extras.compilers.c.onnx.scan import ScanBudget, unroll_scans
@@ -30,7 +35,7 @@ class PreparedModel:
     opsets: dict[str, int]
     dim_bindings: dict[str, int]
     class_labels: tuple[ClassLabels, ...] = ()
-    input_checks: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    input_checks: ExtentChecks = field(default_factory=dict)
     output_axes: dict[str, int] = field(default_factory=dict)
     sequences: dict[str, SequenceLayout] = field(default_factory=dict)
 
@@ -61,6 +66,7 @@ def prepare_model(
         or inline_constant_branches(model.graph)
         or unroll_scans(model, loaded.opsets, scan_budget)
         or infer_layouts(model.graph)
+        or constrain_extents(model.graph, input_checks)
     ):
         model = shapes.infer_shapes(model)
     applied.update(

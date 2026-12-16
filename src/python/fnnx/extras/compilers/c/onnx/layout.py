@@ -1,4 +1,4 @@
-"""Exact extent equations for runtime padding followed by slices."""
+"""Exact integer shape equations for runtime layout operands."""
 
 from __future__ import annotations
 
@@ -18,8 +18,8 @@ from fnnx.extras.compilers.c.onnx.shapes import (
 )
 
 # A linear combination of elements of integer tensors. The empty name represents 1.
-_Element = tuple[str, int]
-_Expression = dict[_Element, int]
+Element = tuple[str, int]
+_Expression = dict[Element, int]
 _Vector = list[_Expression]
 _ONE = ("", 0)
 _MAX_VECTOR = 256
@@ -45,12 +45,50 @@ def _known(expr: _Expression) -> int | None:
 
 
 @dataclass
-class _Equations:
+class ShapeEquations:
     types: Mapping[str, TypeProto]
     values: dict[str, _Vector] = field(default_factory=dict)
     shapes: dict[str, _Vector] = field(default_factory=dict)
-    maxima: dict[_Element, tuple[int, _Expression]] = field(default_factory=dict)
-    divisions: dict[_Element, _Expression] = field(default_factory=dict)
+    maxima: dict[Element, tuple[int, _Expression]] = field(default_factory=dict)
+    divisions: dict[Element, _Expression] = field(default_factory=dict)
+
+    @classmethod
+    def from_graph(cls, graph: GraphProto) -> ShapeEquations:
+        types = tensor_types(graph)
+        equations = cls(types)
+        for tensor in graph.initializer:
+            if (
+                tensor.data_type == TensorProto.INT64
+                and len(tensor.dims) <= 1
+                and math.prod(tensor.dims) <= _MAX_VECTOR
+            ):
+                equations.values[tensor.name] = [
+                    _constant(int(v)) for v in to_array(tensor).reshape(-1)
+                ]
+        for entry in graph.input:
+            shape = static_shape(entry.type)
+            if (
+                shape is not None
+                and len(shape) <= 1
+                and entry.type.tensor_type.elem_type == TensorProto.INT64
+                and math.prod(shape) <= _MAX_VECTOR
+            ):
+                equations.values[entry.name] = [
+                    {(entry.name, i): 1} for i in range(math.prod(shape))
+                ]
+        for node in graph.node:
+            equations.record(node)
+        return equations
+
+    def components(self, name: str) -> list[int | Element | None]:
+        result: list[int | Element | None] = []
+        for expr in self.values.get(name, []):
+            value = _known(expr)
+            if value is None and len(expr) == 1 and next(iter(expr.values())) == 1:
+                result.append(next(iter(expr)))
+            else:
+                result.append(value)
+        return result
 
     def constants(self, name: str) -> list[int] | None:
         if name not in self.values:
@@ -83,8 +121,26 @@ class _Equations:
         operands = [self.values.get(name) for name in node.input]
         if node.op_type == "Shape" and not node.attribute:
             return self.shapes.get(node.input[0])
-        if node.op_type == "Identity":
+        if node.op_type in {"Identity", "Squeeze", "Unsqueeze", "Reshape"}:
             return operands[0]
+        if (
+            node.op_type == "Slice"
+            and operands[0] is not None
+            and 3 <= len(node.input) <= 5
+        ):
+            starts, ends = (self.constants(name) for name in node.input[1:3])
+            if (
+                starts
+                and ends
+                and len(starts) == len(ends) == 1
+                and self._axes(node, 1) == [0]
+                and (
+                    len(node.input) < 5
+                    or not node.input[4]
+                    or self.constants(node.input[4]) == [1]
+                )
+            ):
+                return operands[0][starts[0] : ends[0]]
         if node.op_type == "Concat" and all(
             operand is not None for operand in operands
         ):
@@ -118,6 +174,20 @@ class _Equations:
             return
         if node.op_type == "Pad" and len(node.input) >= 2:
             self._pad(node)
+        if (
+            node.op_type == "Split"
+            and (source := self.values.get(node.input[0])) is not None
+        ):
+            lengths = [static_shape(self.types.get(name)) for name in node.output]
+            widths = [
+                shape[0] for shape in lengths if shape is not None and len(shape) == 1
+            ]
+            if len(widths) == len(node.output) and sum(widths) == len(source):
+                offset = 0
+                for name, width in zip(node.output, widths, strict=True):
+                    self.values[name] = source[offset : offset + width]
+                    offset += width
+                return
         for name in node.output:
             shape = static_shape(self.types.get(name))
             if (
@@ -241,31 +311,10 @@ class _Equations:
 def infer_layouts(graph: GraphProto) -> bool:
     if not any(node.op_type == "Pad" for node in graph.node):
         return False
-    types = tensor_types(graph)
-    equations = _Equations(types)
-    for tensor in graph.initializer:
-        if (
-            tensor.data_type == TensorProto.INT64
-            and len(tensor.dims) <= 1
-            and math.prod(tensor.dims) <= _MAX_VECTOR
-        ):
-            equations.values[tensor.name] = [
-                _constant(int(v)) for v in to_array(tensor).reshape(-1)
-            ]
-    for entry in graph.input:
-        shape = static_shape(entry.type)
-        if (
-            shape is not None
-            and len(shape) <= 1
-            and entry.type.tensor_type.elem_type == TensorProto.INT64
-            and math.prod(shape) <= _MAX_VECTOR
-        ):
-            equations.values[entry.name] = [
-                {(entry.name, i): 1} for i in range(math.prod(shape))
-            ]
+    equations = ShapeEquations.from_graph(graph)
+    types = equations.types
     inferred: dict[str, tuple[int, ...]] = {}
     for node in graph.node:
-        equations.record(node)
         if node.op_type == "Slice" and not normalize_domain(node.domain):
             equations.constrain_slice(node, inferred)
     for name, dims in equations.shapes.items():
