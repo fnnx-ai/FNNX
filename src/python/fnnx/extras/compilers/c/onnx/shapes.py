@@ -432,12 +432,40 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
     strict inference stops at the first node whose operand it cannot type.
     """
     _drop_shapeless_value_info(model.graph)
+    _resolve_constant_outputs(model.graph)
     _infer_ml_types(model.graph)
     inferred = _run_inference(model, strict=strict)
     while _fill_underived_shapes(inferred.graph):
         _drop_shapeless_value_info(inferred.graph)
         inferred = _run_inference(inferred, strict=strict)
     return inferred
+
+
+def _resolve_constant_outputs(graph: GraphProto) -> None:
+    # ONNX can leave a symbolic extent on an output even after folding has
+    # replaced the operation with a concrete initializer.
+    values = {t.name: t for t in graph.initializer}
+    for entry in graph.output:
+        value = values.get(entry.name)
+        if value is None or entry.type.WhichOneof("value") not in (None, "tensor_type"):
+            continue
+        tensor = entry.type.tensor_type
+        if tensor.elem_type not in (0, value.data_type) or (
+            tensor.HasField("shape")
+            and (
+                len(tensor.shape.dim) != len(value.dims)
+                or any(
+                    dim.HasField("dim_value") and dim.dim_value != size
+                    for dim, size in zip(tensor.shape.dim, value.dims, strict=True)
+                )
+            )
+        ):
+            raise CompileError(
+                f"Output `{entry.name}` conflicts with its initializer layout."
+            )
+        entry.type.CopyFrom(
+            helper.make_tensor_type_proto(value.data_type, list(value.dims))
+        )
 
 
 def _fill_underived_shapes(graph: GraphProto) -> bool:
