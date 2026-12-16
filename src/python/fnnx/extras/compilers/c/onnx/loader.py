@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 import onnx
 import onnx.defs
-from onnx import ModelProto
+from onnx import AttributeProto, ModelProto, NodeProto
 
 # onnx exposes no public walker over every tensor of a model (initializers plus the
 # ones nested in subgraph attributes), which is what external-data detection needs.
@@ -101,8 +102,54 @@ def load_model(
             f"({onnx.__version__}) supports (at most {onnx.IR_VERSION}); "
             "upgrade `onnx` to compile this model."
         )
+    _remove_unused_foreign_imports(model)
     _embed_external_data(model, data_dir)
     return LoadedModel(model=model, opsets=resolve_opsets(model))
+
+
+def _attribute_nodes(attributes: Iterable[AttributeProto]) -> Iterable[NodeProto]:
+    for attribute in attributes:
+        if attribute.HasField("g"):
+            yield from attribute.g.node
+        for graph in attribute.graphs:
+            yield from graph.node
+
+
+def _remove_unused_foreign_imports(model: ModelProto) -> None:
+    # Exporters may retain a source domain after expanding every call into
+    # standard nodes. Inspect nested graphs and local functions before removal.
+    pending = list(model.graph.node)
+    domains = set()
+    for function in model.functions:
+        domains.add(normalize_domain(function.domain))
+        pending.extend(function.node)
+        pending.extend(_attribute_nodes(function.attribute_proto))
+    for training in model.training_info:
+        pending.extend(training.initialization.node)
+        pending.extend(training.algorithm.node)
+    while pending:
+        node = pending.pop()
+        domains.add(normalize_domain(node.domain))
+        pending.extend(_attribute_nodes(node.attribute))
+    unsupported = domains.difference(SUPPORTED_DOMAINS)
+    if unsupported:
+        raise CompileError(f"Model uses unsupported opset domain `{min(unsupported)}`.")
+    unused: dict[str, int] = {}
+    for entry in model.opset_import:
+        domain = normalize_domain(entry.domain)
+        if domain in SUPPORTED_DOMAINS:
+            continue
+        if (
+            entry.version < 1
+            or unused.setdefault(domain, entry.version) != entry.version
+        ):
+            raise CompileError(f"Invalid or conflicting opset imports for `{domain}`.")
+    if unused:
+        keep = [
+            i for i in model.opset_import if normalize_domain(i.domain) not in unused
+        ]
+        del model.opset_import[:]
+        model.opset_import.extend(keep)
 
 
 def resolve_opsets(model: ModelProto) -> dict[str, int]:
