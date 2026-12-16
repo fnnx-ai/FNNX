@@ -1,14 +1,5 @@
 """Attention and RotaryEmbedding: the transformer primitives, as one loop nest each.
 
-ONNX defines both as functions, and the compiler's default for a function is to inline its
-body. That was tried and does not work here: both bodies compute the shapes they reshape,
-slice and expand to through `Shape`/`Size`/`Concat`/`Where` chains written at opset 23, and
-constant folding refuses to execute a node whose (op, opset) the reference evaluator is not
-version-faithful for — which, at the opset those bodies are written in, is every one of
-them. The shape operands stay run-time values, the static-shape verifier rejects the body,
-and nothing is compiled. So these two get native kernels, which is exactly the case the
-"native kernels only where expansion proves insufficient" rule is for.
-
 An attention head is one loop nest: for each (batch item, query head, query position) a row
 of scores over the key positions, softmaxed, and read back as a weighted sum of the value
 rows. Everything that differs between two nodes is geometry rather than code — how the
@@ -20,12 +11,6 @@ The two layouts ONNX allows — `(batch, head, sequence, size)` and
 `(batch, sequence, head * size)` — are one tensor at two sets of strides, so they do not
 fork the kernel: the call site passes the batch, head and sequence strides of whichever it
 has, and the head size is contiguous in both.
-
-**The arithmetic is `double` whatever the tensors hold.** The reference evaluator scales `Q`
-and `K` by a numpy float64 scalar, which promotes everything from the QK product through the
-softmax to float64, and rounds back to the tensor's own type only at the very end; a kernel
-computing a float32 model in float32 would be a different operator. `softmax_precision` is
-the one place ONNX narrows that back, and it is what the softmax type is read from.
 
 `past_key`/`past_value` are never concatenated into working storage: the kernel reads a key
 position out of the past cache or out of `K` depending on where it falls. The concatenation
@@ -72,9 +57,8 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
 from fnnx.extras.compilers.c.onnx.ops.broadcast import combiner, extents, math_suffix
 from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
-# Attention arrived at opset 23 and gained `nonpad_kv_seqlen` at 24; the kernel serves both,
-# reading the operand as absent at the older one. RotaryEmbedding has had one revision.
-_ATTENTION_VERSIONS = (23, 24)
+# Revision 24 added external caches and 25 added sliding windows.
+_ATTENTION_VERSIONS = (23, 24, 25)
 _ROTARY_VERSIONS = (23,)
 
 _PAST_KEY_INPUT = 4
@@ -92,9 +76,8 @@ _OUTPUT_MODES = (0, 1, 2, 3)
 # Attention
 # --------------------------------------------------------------------------------------
 
-# Attention-23/24 errata in ONNX 1.23 apply the causal frontier independently
-# of the broadcast mask. For an external cache, j <= i + (valid - q_seq)
-# is written as q_seq - i <= valid - j to handle negative offsets safely.
+# Shift both positions by q_seq - row for an external cache. This keeps
+# negative effective query positions and full-width windows overflow-free.
 _BIAS_TEMPLATE = Template("""\
 static double $name(
     const $mask* mask,
@@ -106,7 +89,8 @@ static double $name(
     size_t row,
     size_t column,
     size_t past_seq,
-    int causal,
+    int64_t left,
+    int64_t right,
     size_t q_seq)
 {
     double bias = 0.0;
@@ -115,12 +99,17 @@ static double $name(
             item * strides[0] + head * strides[1] + row * strides[2];
 $read
     }
+    uint64_t query = (uint64_t)past_seq + row;
+    uint64_t key = column;
     if (nonpad != NULL) {
-        if (nonpad[item] <= 0 || column >= (uint64_t)nonpad[item]
-            || (causal && q_seq - row > (uint64_t)nonpad[item] - column)) {
-            bias += -INFINITY;
+        if (nonpad[item] <= 0 || column >= (uint64_t)nonpad[item]) {
+            return bias + -INFINITY;
         }
-    } else if (causal && column >= past_seq && column - past_seq > row) {
+        query = (uint64_t)nonpad[item];
+        key += q_seq - row;
+    }
+    if ((left >= 0 && query > key && query - key > (uint64_t)left)
+        || (right >= 0 && key > query && key - query > (uint64_t)right)) {
         bias += -INFINITY;
     }
     return bias;
@@ -168,10 +157,12 @@ static void $name(
     size_t mask_len,
     double scale,
     double softcap,
-    int causal,
+    int64_t left,
+    int64_t right,
     int mode)
 {
     const size_t total = past_seq + kv_seq;
+    const double factor = $factor;
     size_t item, head, row, column, lane;
     for (item = 0; item < batch; ++item) {
         for (head = 0; head < q_heads; ++head) {
@@ -196,23 +187,22 @@ static void $name(
                         : k_head + (column - past_seq) * k_strides[2];
                     double score = 0.0;
                     for (lane = 0; lane < head_size; ++lane) {
-                        score += ((double)$query * scale)
-                            * ((double)$key * scale);
+                        score += ($query) * ($key);
                     }
-                    if (softcap > 0.0) {
-                        score = tanh(score / softcap) * softcap;
+$round_dot                    if (softcap > 0.0) {
+                        score = $capped;
                     }
                     if (qk_out != NULL && mode <= 1) {
                         qk_out[reported + column] = $stored_score;
                     }
                     const double bias = $bias(mask, mask_strides, mask_len, nonpad,
-                        item, head, row, column, past_seq, causal, q_seq);
+                        item, head, row, column, past_seq, left, right, q_seq);
                     if (bias != -INFINITY) masked = 0;
-                    score += bias;
+                    score = $biased;
                     if (qk_out != NULL && mode == 2) {
                         qk_out[reported + column] = $stored_score;
                     }
-                    scores[column] = ($soft)score;
+                    scores[column] = ($soft)($logit);
                 }
                 for (column = 0; column < total; ++column) {
                     largest = $maximum(largest, scores[column]);
@@ -230,11 +220,11 @@ static void $name(
                     continue;
                 }
                 for (column = 0; column < total; ++column) {
-                    scores[column] = exp$soft_suffix(scores[column] - largest);
+                    scores[column] = ($soft)($exponential);
                     weight += scores[column];
                 }
-                for (column = 0; column < total; ++column) {
-                    scores[column] /= weight;
+$round_sum                for (column = 0; column < total; ++column) {
+                    scores[column] = ($soft)($probability);
                     if (qk_out != NULL && mode == 3) {
                         qk_out[reported + column] = $stored_weight;
                     }
@@ -350,6 +340,14 @@ class _Geometry:
 
 
 def _attention(context: NodeContext) -> NodeEmission:
+    for attr in ("left_window_size", "right_window_size"):
+        size = context.attribute(attr, None)
+        if size is not None and (
+            context.since_version < 25 or not isinstance(size, int) or size < -1
+        ):
+            raise CompileError(
+                f"Node `{context.label}`: {attr} requires Attention-25 and a value >= -1."
+            )
     geometry = _geometry(context)
     element = _element_type(context)
     results = tuple(
@@ -427,8 +425,9 @@ def _scoring_emission(
     """The attention itself: the kernel, the row of scores it works in, and the call."""
     mask = context.optional_input(3)
     mask_type = _mask_type(context, mask, element)
-    soft = _softmax_type(context)
-    product = _product_type(soft, element)
+    precision = _softmax_type(context)
+    soft = TensorProto.FLOAT if precision in HALF_TYPES else precision
+    product = _product_type(soft if context.since_version < 25 else element, element)
     mode = _output_mode(context)
     reported = results[3]
     if reported is not None:
@@ -444,7 +443,7 @@ def _scoring_emission(
         element_type_name(element).lower()
         if element in HALF_TYPES
         else c_type(element),
-        f"soft{c_type(soft)}",
+        f"soft{element_type_name(precision).lower() if precision in HALF_TYPES else c_type(soft)}",
         f"mask{c_type(mask_type)}",
     )
     definition = _ATTENTION_TEMPLATE.substitute(
@@ -455,11 +454,9 @@ def _scoring_emission(
         product=c_type(product),
         soft_zero=scalar_literal(0, soft),
         product_zero=scalar_literal(0, product),
-        soft_suffix=math_suffix(soft),
         maximum=largest.name,
         bias=bias.name,
-        query=conversions.read(element, "q_row[lane]"),
-        key=conversions.read(element, "k_row[lane]"),
+        **_score_expressions(context, element, precision, conversions),
         value=conversions.read(element, "v_row[lane]"),
         stored_score=conversions.write(element, "score"),
         stored_weight=conversions.write(element, "scores[column]"),
@@ -476,6 +473,56 @@ def _scoring_emission(
     )
 
 
+def _score_expressions(
+    context: NodeContext, element: int, precision: int, conversions: Conversions
+) -> dict[str, str]:
+    # The Attention-25 function casts the scale to Q's dtype, rounds each
+    # primitive there and casts probabilities back before contracting with V.
+    def rounded(value: str) -> str:
+        if context.since_version < 25:
+            return value
+        return conversions.rounded(element, value)
+
+    def scaled(operand: str) -> str:
+        value = conversions.read(element, operand)
+        return rounded(f"(double){value} * factor")
+
+    dot = rounded("score")
+    capped = "tanh(score / softcap) * softcap"
+    biased = "score + bias"
+    if context.since_version >= 25 and element != TensorProto.DOUBLE:
+        # The float softcap attribute promotes reduced inputs through bias addition.
+        capped = "tanhf((float)score / (float)softcap) * (float)softcap"
+        biased = f"softcap > 0.0 ? (float)(score + bias) : {rounded(biased)}"
+    shift = "scores[column] - largest"
+    probability = "scores[column] / weight"
+    logit = "score"
+    exponential = f"exp{math_suffix(precision)}({shift})"
+    round_sum = ""
+    if precision in HALF_TYPES:
+        logit = conversions.rounded(precision, logit)
+        shift = conversions.rounded(precision, shift)
+        exponential = conversions.rounded(precision, f"exp({shift})")
+        total = conversions.rounded(precision, "weight")
+        condition = (
+            "if (weight <= 65504.0f) " if precision == TensorProto.FLOAT16 else ""
+        )
+        round_sum = f"                {condition}weight = (float){total};\n"
+        probability = conversions.rounded(precision, probability)
+    return {
+        "factor": rounded("scale"),
+        "logit": logit,
+        "exponential": exponential,
+        "round_sum": round_sum,
+        "query": scaled("q_row[lane]"),
+        "key": scaled("k_row[lane]"),
+        "round_dot": "" if dot == "score" else f"                    score = {dot};\n",
+        "capped": capped,
+        "biased": biased,
+        "probability": probability if precision == element else rounded(probability),
+    }
+
+
 def _scoring_arguments(
     context: NodeContext,
     geometry: _Geometry,
@@ -488,7 +535,10 @@ def _scoring_arguments(
         index: context.optional_input(index)
         for index in (_PAST_KEY_INPUT, _PAST_VALUE_INPUT, _NONPAD_INPUT)
     }
-    causal = int(context.int_attribute("is_causal") != 0)
+    left = int(context.attribute("left_window_size", -1))
+    right = int(context.attribute("right_window_size", -1))
+    if context.int_attribute("is_causal"):
+        right = 0
     return [
         context.require_output(0).expr,
         "NULL" if reported is None else reported.expr,
@@ -526,7 +576,8 @@ def _scoring_arguments(
         f"{0 if mask is None else mask.shape[-1]}u",
         scalar_literal(_scale(context, geometry.head_size), TensorProto.DOUBLE),
         scalar_literal(context.float_attribute("softcap"), TensorProto.DOUBLE),
-        str(causal),
+        scalar_literal(left, TensorProto.INT64),
+        scalar_literal(right, TensorProto.INT64),
         str(mode),
     ]
 
@@ -616,6 +667,10 @@ def _head_count(context: NodeContext, name: str, inferred: int | None) -> int:
     is no telling which of them it meant.
     """
     declared = context.attribute(name, None)
+    if context.since_version >= 25 and inferred is not None and declared is not None:
+        raise CompileError(
+            f"Node `{context.label}`: {name} is only valid for 3-D Attention-25 inputs."
+        )
     if inferred is None:
         if declared is None:
             raise CompileError(
@@ -782,23 +837,21 @@ def _mask_type(context: NodeContext, mask: TensorRef | None, element: int) -> in
 
 
 def _softmax_type(context: NodeContext) -> int:
-    """The element type the softmax runs in.
-
-    `double` by default, and not the tensors' own type: the reference evaluator's scaling of
-    `Q` and `K` is by a numpy float64 scalar, so everything the softmax reads has already
-    been promoted to float64 whatever the model holds. `softmax_precision` is what narrows
-    it back.
-    """
+    """Keep earlier revisions' double accumulator, using input precision from 25."""
     declared = context.attribute("softmax_precision", None)
     if declared is None:
-        return TensorProto.DOUBLE
+        return (
+            context.require_input(0).elem_type
+            if context.since_version >= 25
+            else TensorProto.DOUBLE
+        )
     precision = int(declared)
-    if precision not in FLOAT_TYPES:
+    allowed = FLOAT_TYPES | HALF_TYPES if context.since_version >= 25 else FLOAT_TYPES
+    if precision not in allowed:
         raise CompileError(
             f"Node `{context.label}`: `Attention` states a `softmax_precision` of "
-            f"`{element_type_name(precision)}`, but ONNX defines the attribute as the "
-            "floating-point precision the softmax runs in, and this compiler computes in "
-            f"{' and '.join(sorted(element_type_name(t) for t in FLOAT_TYPES))}."
+            f"`{element_type_name(precision)}`, but this compiler computes softmax in "
+            f"{' and '.join(sorted(element_type_name(t) for t in allowed))}."
         )
     return precision
 
