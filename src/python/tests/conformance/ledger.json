@@ -26,7 +26,5 @@
   "test_training_dropout": "random-op",
   "test_training_dropout_default": "random-op",
   "test_training_dropout_default_mask": "random-op",
-  "test_training_dropout_mask": "random-op",
-  "test_training_dropout_zero_ratio": "random-op",
-  "test_training_dropout_zero_ratio_mask": "random-op"
+  "test_training_dropout_mask": "random-op"
 }
