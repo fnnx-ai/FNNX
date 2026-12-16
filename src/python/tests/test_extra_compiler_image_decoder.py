@@ -28,7 +28,9 @@ def _decode(
     tmp_path: Path, payload: bytes, shape: tuple[int, ...], mode: str = "RGB"
 ) -> np.ndarray:
     artifact = compile_onnx(_model(len(payload), shape, mode), tmp_path)
-    assert artifact.report["memory"]["static_bytes"] == 0
+    # PNG is possible only once the fixed input can hold its envelope.
+    scratch = 706 + 2 * ((shape[0] + 3) // 4) if len(payload) >= 65 else 0
+    assert artifact.report["memory"]["static_bytes"] == scratch
     assert artifact.report["entrypoint"]["outputs"][0]["bytes"] == int(np.prod(shape))
     result = artifact.load().run(x=np.frombuffer(payload, np.uint8))["y"]
     assert isinstance(result, np.ndarray)

@@ -1,4 +1,4 @@
-"""Checked decoders for uncompressed images with a fixed HWC output contract."""
+"""Checked image decoders with a fixed HWC output contract."""
 
 from __future__ import annotations
 
@@ -12,9 +12,15 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
     NodeEmission,
+    ScratchBuffer,
     register_kernel,
 )
 from fnnx.extras.compilers.c.onnx.ops.axes import checked_call, kernel_name
+from fnnx.extras.compilers.c.onnx.ops.png import (
+    MIN_PNG_BYTES,
+    PNG,
+    PNG_TABLE_WORDS,
+)
 
 
 _PIXELS = Template("""\
@@ -298,11 +304,11 @@ _DECODE = Template("""\
    Accepts uncompressed 24/32-bit BMP, P1-P6 Netpbm (PGM up to 8 bits), and
    single-page uncompressed TIFF with upright interleaved 8-bit RGB or gray strips. */
 static int $decode(uint8_t* out, const uint8_t* x, size_t n,
-                   size_t height, size_t width, int format)
+                   size_t height, size_t width, int format$extra)
 {
     if (!out || !x || n < 3 || !width || !height ||
         height > SIZE_MAX / width / (format == 1 ? 1 : 3)) return 1;
-    if (x[0] == 66 && x[1] == 77) return $bmp(out, x, n, height, width, format);
+$dispatch    if (x[0] == 66 && x[1] == 77) return $bmp(out, x, n, height, width, format);
     if (x[0] == 80) return $pnm(out, x, n, height, width, format);
     if (x[0] == x[1] && (x[0] == 73 || x[0] == 77))
         return $tiff(out, x, n, height, width, format);
@@ -344,9 +350,30 @@ def _image_decoder(context: NodeContext) -> NodeEmission:
         "pnm": _PNM,
         "tiff_value": _TIFF_VALUE,
         "tiff": _TIFF,
-        "decode": _DECODE,
     }
+    scratch: tuple[ScratchBuffer, ...] = ()
+    extra = dispatch = ""
+    if source.elem_count >= MIN_PNG_BYTES and max(height, width) <= 0x7FFFFFFF:
+        templates["png"] = PNG
+        scratch = (
+            ScratchBuffer(
+                kernel_name(context, "trees"),
+                TensorProto.UINT16,
+                PNG_TABLE_WORDS + (height + 3) // 4,
+            ),
+        )
+        extra = ", uint16_t* trees"
+        dispatch = (
+            "    /* Non-interlaced PNG8 without transparency or animation.\n"
+            "       Gray to any output, RGB to RGB/BGR. Keep input separate\n"
+            "       from output and discard partial output on error. */\n"
+            f"    if (x[0] == 137) return {kernel_name(context, 'png')}("
+            "out, x, n, height, width, format, trees);\n"
+        )
+    templates["decode"] = _DECODE
     names = {role: kernel_name(context, role) for role in templates}
+    if scratch:
+        names["decode"] += "_with_png"
     args = [
         result.expr,
         source.expr,
@@ -354,13 +381,24 @@ def _image_decoder(context: NodeContext) -> NodeEmission:
         str(height),
         str(width),
         str(mode),
+        *(buffer.symbol for buffer in scratch),
     ]
     return NodeEmission(
         tuple(
-            CFunction(names[key], body.substitute(names))
+            CFunction(
+                names[key],
+                body.substitute(
+                    names,
+                    extra=extra,
+                    dispatch=dispatch,
+                    png_min=MIN_PNG_BYTES,
+                    png_words=PNG_TABLE_WORDS,
+                ),
+            )
             for key, body in templates.items()
         ),
         (checked_call(context, names["decode"], args),),
+        scratch=scratch,
     )
 
 
