@@ -41,7 +41,6 @@
   "test_loop13_seq": "non-tensor-io",
   "test_loop16_seq_none": "non-tensor-io",
   "test_maxunpool_export_with_output_shape": "data-dependent-shape",
-  "test_melweightmatrix": "data-dependent-shape",
   "test_momentum": "out-of-scope-domain",
   "test_momentum_multiple": "out-of-scope-domain",
   "test_nesterov_momentum": "out-of-scope-domain",

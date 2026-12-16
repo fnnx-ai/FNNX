@@ -997,6 +997,7 @@ test_maxunpool_export_without_output_shape
 test_mean_example
 test_mean_one_input
 test_mean_two_inputs
+test_melweightmatrix
 test_min_example
 test_min_float16
 test_min_float32

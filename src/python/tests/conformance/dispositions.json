@@ -326,8 +326,7 @@
       "disposition": "native-kernel"
     },
     "MelWeightMatrix": {
-      "disposition": "folding-or-graph-pass",
-      "note": "Both extents of the matrix come from operands, so the folding pass resolves the nodes whose operands the graph fixes and the rest have a data-dependent shape."
+      "disposition": "native-kernel"
     },
     "Min": {
       "disposition": "native-kernel"
