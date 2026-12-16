@@ -346,6 +346,23 @@ def _constant_inputs(
             target = constants.get(node.input[1])
             if target is not None and target.data_type == E8M0:
                 return None
+    if (
+        domain == STANDARD_DOMAIN
+        and node.op_type == "QuantizeLinear"
+        and len(node.input) == 3
+    ):
+        # ml_dtypes may widen BF16 + FP6 to float32. Leave the shift in C
+        # so constant and runtime inputs both use BF16 before the FP6 cast.
+        scale = constants.get(node.input[1])
+        zero = constants.get(node.input[2])
+        if (
+            scale is not None
+            and scale.data_type == TensorProto.BFLOAT16
+            and zero is not None
+        ):
+            fmt = BINARY_FORMATS.get(zero.data_type)
+            if fmt is not None and fmt.bits == 6:
+                return None
     opset_version = opsets.get(domain)
     if opset_version is None or not evaluator_is_version_faithful(
         domain, node.op_type, opset_version

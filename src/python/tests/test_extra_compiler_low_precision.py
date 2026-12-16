@@ -757,7 +757,16 @@ def test_six_bit_grids_honor_fractional_offsets_and_signed_zero(
             z[0] = 0
             x[0, 0] = -0.0
         feeds = {"x": x, "s": s, "z": z}
-        expected = oracle.run(None, feeds)
+        if scalar == T.BFLOAT16:
+            # Explicitly add at BF16 precision. Some ml_dtypes releases
+            # otherwise promote BF16 + FP6 to float32 in the reference.
+            q = (x / s + z.astype(dtype)).astype(grid_dtype)
+            y = (q.astype(np.float32) - z.astype(np.float32)) * s.astype(np.float32)
+            expected = [q, y.astype(dtype)]
+        else:
+            reference = oracle.run(None, feeds)
+            assert isinstance(reference, list)
+            expected = reference
         result = native.run(feeds)
         for name, value in zip(("q", "y"), expected, strict=True):
             np.testing.assert_array_equal(
@@ -881,3 +890,30 @@ def test_packed_initializers_and_unpacked_runtime_io(
         del weight.int32_data[-1]
     with pytest.raises(CompileError, match="Packed tensor `w`"):
         compile_onnx(model, tmp_path / "invalid")
+
+
+@pytest.mark.parametrize(
+    "grid", sorted(t for t, fmt in BINARY_FORMATS.items() if fmt.bits == 6)
+)
+def test_constant_bfloat16_quantization_rounds_before_float6_cast(
+    grid: int, tmp_path: Path
+) -> None:
+    step = 2.0 ** -BINARY_FORMATS[grid].fraction
+    dtype = helper.tensor_dtype_to_np_dtype(T.BFLOAT16)
+    grid_dtype = helper.tensor_dtype_to_np_dtype(grid)
+    model = _affine_model(grid, T.BFLOAT16)
+    below_midpoint = np.nextafter(
+        np.array(1.5 * step, dtype=dtype), np.array(0, dtype=dtype)
+    )
+    feeds = {
+        "x": np.full((4, 3), below_midpoint, dtype=dtype),
+        "s": np.ones(3, dtype=dtype),
+        "z": np.ones(3, dtype=grid_dtype),
+    }
+    del model.graph.input[:]
+    model.graph.initializer.extend(
+        numpy_helper.from_array(value, name) for name, value in feeds.items()
+    )
+    outputs = compile_onnx(model, tmp_path).load().run({})
+    np.testing.assert_array_equal(outputs["q"].astype(np.float32), 1.0 + 2.0 * step)
+    np.testing.assert_array_equal(outputs["y"].astype(np.float32), 2.0 * step)
