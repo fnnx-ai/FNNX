@@ -32,6 +32,7 @@ from onnx.reference.ops.aionnxml._op_list import (
 from fnnx.extras.compilers.c.onnx.dtypes import E8M0
 from fnnx.extras.compilers.c.onnx.loader import (
     ML_DOMAIN,
+    OPTIMIZER_DOMAIN,
     STANDARD_DOMAIN,
     normalize_domain,
 )
@@ -359,6 +360,10 @@ def _constant_inputs(
 
 def _unsafe_to_evaluate(node: NodeProto) -> bool:
     """Reject random draws and operations the evaluator cannot execute faithfully."""
+    # The reference evaluator changes Adam's output dtype depending on the
+    # step count and number of parameters. Keep the validated native kernels.
+    if node.domain == OPTIMIZER_DOMAIN:
+        return True
     if normalize_domain(node.domain) == STANDARD_DOMAIN:
         # Loop termination may depend on the body even for constant operands.
         # A tensor sequence must retain its item boundaries even when every

@@ -5871,7 +5871,63 @@ def _as_float_predictor(case: Case) -> ModelProto:
     return _cast_inputs_to_float(_as_transformed_scores(case))
 
 
+def _optimizer_variants(op: str) -> tuple[Variant, ...]:
+    width = 4 if op == "Adam" else 3
+    settings: dict[str, dict[str, float | str]] = {
+        "Momentum": {
+            "mode": "standard",
+            "alpha": 0.75,
+            "beta": 0.3,
+            "norm_coefficient": 0.125,
+        },
+        "Adam": {
+            "alpha": 0.75,
+            "beta": 0.98,
+            "epsilon": 0.01,
+            "norm_coefficient_post": 0.02,
+        },
+        "Adagrad": {"epsilon": 0.01, "decay_factor": 0.03},
+    }
+    variants = []
+    for step, shapes in [(0, ((4, 8),)), (7, ((4, 8),)), (5, ((4, 8), (3, 5)))]:
+        attrs = settings[op].copy()
+        if op == "Momentum" and step == 7:
+            attrs["mode"] = "nesterov"
+        if op != "Momentum" and step == 0:
+            attrs.clear()
+        # ONNX 1.22 promotes single-parameter bias-corrected Adam to float64
+        # and casts every multi-parameter Adam result to float32.
+        types = None
+        if op == "Adam" and step:
+            types = (TensorProto.FLOAT,) if len(shapes) > 1 else (TensorProto.DOUBLE,)
+        domains = {}
+        if op != "Momentum":
+            domains = {
+                2 + (width - 1) * len(shapes) + i: Domain.NONNEGATIVE
+                for i in range(len(shapes))
+            }
+        variants.append(
+            Variant(
+                f"step_{step}",
+                ((), (), *(shapes * width)),
+                attributes=attrs,
+                values={0: 0.125, 1: step},
+                operand_types={1: TensorProto.INT64},
+                outputs=(width - 1) * len(shapes),
+                elem_types=types,
+                domains=domains,
+            )
+        )
+    return tuple(variants)
+
+
 SWEEP: dict[tuple[str, str], Sweep] = {
+    **{
+        ("ai.onnx.preview.training", op): Sweep(
+            Kind.POINTWISE, _optimizer_variants(op), type_operand=2
+        )
+        for op in ("Adagrad", "Adam", "Momentum")
+    },
     **{
         ("", op_type): Sweep(Kind.POINTWISE, _UNARY_VARIANTS)
         for op_type in _POINTWISE_UNARY_OPS

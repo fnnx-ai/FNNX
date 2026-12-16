@@ -24,6 +24,8 @@ from fnnx.extras.compilers.c.errors import CompileError
 
 STANDARD_DOMAIN = ""
 ML_DOMAIN = "ai.onnx.ml"
+OPTIMIZER_DOMAIN = "ai.onnx.preview.training"
+_OPTIMIZER_INPUT_GROUPS = {"Adagrad": 3, "Adam": 4, "Momentum": 3}
 SUPPORTED_DOMAINS = (STANDARD_DOMAIN, ML_DOMAIN)
 
 _DOMAIN_ALIASES = {"ai.onnx": STANDARD_DOMAIN}
@@ -146,6 +148,41 @@ def _attribute_nodes(attributes: Iterable[AttributeProto]) -> Iterable[NodeProto
             yield from graph.node
 
 
+def _model_domains(model: ModelProto) -> tuple[str, ...]:
+    """Admit only explicit, caller-owned optimizer steps in the preview domain."""
+    steps = [node for node in model.graph.node if node.domain == OPTIMIZER_DOMAIN]
+    if not steps:
+        return SUPPORTED_DOMAINS
+    versions = {i.version for i in model.opset_import if i.domain == OPTIMIZER_DOMAIN}
+    if versions != {1} or model.functions or model.training_info:
+        raise CompileError(
+            "Optimizer steps require preview training opset 1 and a graph without "
+            "local functions or training bodies."
+        )
+    for node in steps:
+        width = _OPTIMIZER_INPUT_GROUPS.get(node.op_type)
+        if width is None or node.overload:
+            raise CompileError(f"Unsupported `{OPTIMIZER_DOMAIN}` op `{node.op_type}`.")
+        count, remainder = divmod(len(node.input) - 2, width)
+        if (
+            count < 1
+            or remainder
+            or len(node.output) != (width - 1) * count
+            or not all(node.input)
+            or not all(node.output)
+        ):
+            raise CompileError(
+                f"Node `{node.name}`: incomplete {node.op_type} parameter groups."
+            )
+    pending = list(model.graph.node)
+    while pending:
+        for child in _attribute_nodes(pending.pop().attribute):
+            if child.domain == OPTIMIZER_DOMAIN:
+                raise CompileError("Nested optimizer steps are not supported.")
+            pending.append(child)
+    return (*SUPPORTED_DOMAINS, OPTIMIZER_DOMAIN)
+
+
 def _remove_unused_foreign_imports(model: ModelProto) -> None:
     # Exporters may retain a source domain after expanding every call into
     # standard nodes. Inspect nested graphs and local functions before removal.
@@ -162,13 +199,14 @@ def _remove_unused_foreign_imports(model: ModelProto) -> None:
         node = pending.pop()
         domains.add(normalize_domain(node.domain))
         pending.extend(_attribute_nodes(node.attribute))
-    unsupported = domains.difference(SUPPORTED_DOMAINS)
+    allowed = _model_domains(model)
+    unsupported = domains.difference(allowed)
     if unsupported:
         raise CompileError(f"Model uses unsupported opset domain `{min(unsupported)}`.")
     unused: dict[str, int] = {}
     for entry in model.opset_import:
         domain = normalize_domain(entry.domain)
-        if domain in SUPPORTED_DOMAINS:
+        if domain in allowed:
             continue
         if (
             entry.version < 1
@@ -186,9 +224,10 @@ def _remove_unused_foreign_imports(model: ModelProto) -> None:
 def resolve_opsets(model: ModelProto) -> dict[str, int]:
     """Map every imported domain, normalized, to the opset version the model requests."""
     opsets: dict[str, int] = {}
+    allowed = _model_domains(model)
     for imported in model.opset_import:
         domain = normalize_domain(imported.domain)
-        if domain not in SUPPORTED_DOMAINS:
+        if domain not in allowed:
             supported = " and ".join(display_domain(d) for d in SUPPORTED_DOMAINS)
             raise CompileError(
                 f"Model imports unsupported opset domain `{imported.domain}`; "
