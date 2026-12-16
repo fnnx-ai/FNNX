@@ -673,7 +673,11 @@ def _check_capacity(
     sized = {buffer.symbol: buffer for buffer in base}
     for buffer in other:
         capacity = sized.get(buffer.symbol)
-        if capacity is None or capacity.elem_type != buffer.elem_type:
+        if (
+            capacity is None
+            or capacity.elem_type != buffer.elem_type
+            or capacity.call_local != buffer.call_local
+        ):
             raise _untrackable(
                 f"the buffer `{buffer.symbol}` it reserves depends on the dimension's "
                 "value",

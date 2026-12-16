@@ -75,7 +75,7 @@ def _pack(
     slots: list[_Slot],
 ) -> tuple[StaticBuffer, dict[str, str]] | None:
     """Place larger arrays first, in gaps between their already placed neighbors."""
-    if len(slots) == 1 or len({b.declared_count for b in buffers}) == 1:
+    if len(slots) < 2 or len({b.declared_count for b in buffers}) == 1:
         return None
     overlaps = _conflicts(buffers, first, last)
     if overlaps is None:
@@ -105,7 +105,7 @@ def _pack(
     return replace(root, name="packed arena", shape=(capacity,)), aliases
 
 
-def _layout(
+def _place(
     buffers: list[StaticBuffer], first: dict[str, int], last: dict[str, int]
 ) -> tuple[int, StaticBuffer | None, dict[str, str]]:
     slots = _slots(buffers, first, last)
@@ -119,14 +119,31 @@ def _layout(
         for symbol in slot.symbols
         if symbol != slot.buffer.symbol
     }
-    return sum(slot.buffer.declared_count for slot in slots), None, aliases
+    return sum(s.buffer.declared_count for s in slots), None, aliases
+
+
+def _layout(
+    buffers: list[StaticBuffer], first: dict[str, int], last: dict[str, int]
+) -> tuple[int, StaticBuffer | None, dict[str, str]]:
+    combined = _place(buffers, first, last)
+    work = sum(b.declared_count for b in buffers if b.call_local)
+    if work:
+        # A shared workspace spans all its calls. Its conservative lifetime can
+        # worsen placement, so retain the tensor-only plan unless RAM decreases.
+        tensors = [b for b in buffers if not b.call_local]
+        size, arena, ranges = _place(tensors, first, last)
+        if size + work <= combined[0]:
+            return size + work, arena, ranges
+    return combined
 
 
 def _coalesce(
     program: Program, first: dict[str, int], last: dict[str, int]
 ) -> tuple[dict[str, str], dict[str, int]]:
     """Join whole lifetimes before packing: partial overlap is never safe in place."""
-    scratch = {b.symbol: b for b in program.scratch if b.symbol in first}
+    scratch = {
+        b.symbol: b for b in program.scratch if b.symbol in first and not b.call_local
+    }
     roots: dict[str, str] = {}
     extended = last.copy()
     for source, target in program.inplace_pairs:

@@ -438,7 +438,7 @@ def _dft(context: NodeContext) -> NodeEmission:
             f"Node `{context.label}`: no DFT axis and length produce the declared shape {list(result.shape)}."
         )
     scratch = (
-        (ScratchBuffer(workspace, result.elem_type, max_work),)
+        (ScratchBuffer(workspace, result.elem_type, max_work, call_local=True),)
         if workspace is not None and max_work
         else ()
     )

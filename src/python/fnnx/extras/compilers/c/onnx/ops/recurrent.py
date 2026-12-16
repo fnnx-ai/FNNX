@@ -893,7 +893,10 @@ def _scratch(
     }
     return tuple(
         ScratchBuffer(
-            f"{context.prefix}_{layer.symbol}_{role}_{element}", elem_type, counts[role]
+            f"{context.prefix}_{layer.symbol}_{role}_{element}",
+            elem_type,
+            counts[role],
+            call_local=True,
         )
         for role in layer.scratch
     )

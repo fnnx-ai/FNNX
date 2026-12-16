@@ -151,6 +151,9 @@ class ScratchBuffer:
     symbol: str
     elem_type: int
     elem_count: int
+    # True only for scratch passed as an argument and fully initialized inside
+    # each call. Persistent state and arrays named by kernel definitions stay private.
+    call_local: bool = False
 
 
 @dataclass(frozen=True)

@@ -911,6 +911,10 @@ def _merged_buffers(
     for group in groups:
         for buffer in group:
             reserved = merged.get(buffer.symbol)
+            if reserved is not None and reserved.call_local != buffer.call_local:
+                raise CompileError(
+                    f"Kernel scratch `{buffer.symbol}` has conflicting lifetimes."
+                )
             if reserved is None or reserved.elem_count < buffer.elem_count:
                 merged[buffer.symbol] = buffer
     return tuple(merged.values())

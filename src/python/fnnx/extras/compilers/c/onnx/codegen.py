@@ -108,6 +108,7 @@ class StaticBuffer:
     elem_type: int
     shape: tuple[int, ...]
     tensor: TensorProto | None
+    call_local: bool = False
 
     @property
     def elem_count(self) -> int:
@@ -1091,6 +1092,7 @@ class _ProgramBuilder:
                 for ref in (*context.inputs, *context.outputs)
                 if ref is not None
             )
+            + tuple(work.symbol for work in emission.scratch if work.call_local)
         )
         if not self.depth:
             self.inplace_pairs.extend(emission.inplace_pairs)
@@ -1369,6 +1371,10 @@ class _ProgramBuilder:
                 f"Kernel scratch `{buffer.symbol}` was reserved at two element types; a "
                 "scratch symbol must encode everything its storage depends on."
             )
+        if reserved is not None and reserved.call_local != buffer.call_local:
+            raise CompileError(
+                f"Kernel scratch `{buffer.symbol}` has conflicting lifetimes."
+            )
         if reserved is None and self.names.is_taken(buffer.symbol):
             # Composed from the prefix rather than handed out by `self.names`, for the
             # reason kernel names are; a tensor sanitizing to the same identifier would
@@ -1385,6 +1391,7 @@ class _ProgramBuilder:
                 buffer.elem_type,
                 (buffer.elem_count,),
                 None,
+                call_local=buffer.call_local,
             )
             if reserved is None:
                 self.scratch.append(grown)
