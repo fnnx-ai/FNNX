@@ -1,5 +1,5 @@
 {
-    "version": "0.1.0",
+    "version": "0.2.0",
     "manifest": {
         "$defs": {
             "JSON": {
@@ -17,6 +17,18 @@
                         "title": "Dtype",
                         "type": "string"
                     },
+                    "description": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Description"
+                    },
                     "tags": {
                         "anyOf": [
                             {
@@ -31,6 +43,21 @@
                         ],
                         "default": null,
                         "title": "Tags"
+                    },
+                    "annotations": {
+                        "anyOf": [
+                            {
+                                "additionalProperties": {
+                                    "type": "string"
+                                },
+                                "type": "object"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Annotations"
                     }
                 },
                 "required": [
@@ -58,6 +85,18 @@
                         "title": "Dtype",
                         "type": "string"
                     },
+                    "description": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Description"
+                    },
                     "tags": {
                         "anyOf": [
                             {
@@ -72,6 +111,21 @@
                         ],
                         "default": null,
                         "title": "Tags"
+                    },
+                    "annotations": {
+                        "anyOf": [
+                            {
+                                "additionalProperties": {
+                                    "type": "string"
+                                },
+                                "type": "object"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Annotations"
                     },
                     "shape": {
                         "items": {
@@ -121,6 +175,33 @@
                         ],
                         "default": null,
                         "title": "Tags"
+                    },
+                    "annotations": {
+                        "anyOf": [
+                            {
+                                "additionalProperties": {
+                                    "type": "string"
+                                },
+                                "type": "object"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Annotations"
+                    },
+                    "default_value": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Default Value"
                     }
                 },
                 "required": [
@@ -186,6 +267,21 @@
                 },
                 "title": "Producer Tags",
                 "type": "array"
+            },
+            "annotations": {
+                "anyOf": [
+                    {
+                        "additionalProperties": {
+                            "type": "string"
+                        },
+                        "type": "object"
+                    },
+                    {
+                        "type": "null"
+                    }
+                ],
+                "default": null,
+                "title": "Annotations"
             },
             "inputs": {
                 "items": {
@@ -377,6 +473,21 @@
                 },
                 "title": "Producer Tags",
                 "type": "array"
+            },
+            "annotations": {
+                "anyOf": [
+                    {
+                        "additionalProperties": {
+                            "type": "string"
+                        },
+                        "type": "object"
+                    },
+                    {
+                        "type": "null"
+                    }
+                ],
+                "default": null,
+                "title": "Annotations"
             },
             "payload": {
                 "additionalProperties": true,

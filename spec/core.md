@@ -10,7 +10,7 @@ An FNNX artifact is a tree of files that describes itself. The files declare the
 
 An artifact carries no global format-version field, and consumers MUST NOT expect one. Meaning comes from the construct names the artifact itself carries: `manifest.variant`, the operation type names in `ops.json`, the environment kind keys in `env.json`, and the dtype names. A consumer checks which of those names it implements. It never compares version numbers.
 
-Core itself has no versioned name. An artifact cannot state which revision of Core it targets. A Stable Core rule therefore never changes incompatibly. An incompatible revision is published as a new named construct, not as a change to an established rule.
+Core itself has no versioned name. An artifact cannot state which revision of Core it targets. A Core rule therefore never changes incompatibly. An incompatible revision is published as a new named construct, not as a change to an established rule.
 
 *Note: the version in [schemas/combined.json](schemas/combined.json) identifies that schema bundle and the specification revision it came from. It is not part of an artifact. Where a schema and this document disagree, this document is normative.*
 
@@ -89,6 +89,7 @@ Three directories are reserved. `ops_artifacts/` holds one subdirectory per oper
 | `producer_name` | string | yes | Identifier of the tool or system that produced the artifact. |
 | `producer_version` | string | yes | Version of that producer. |
 | `producer_tags` | array of string | yes | Tags describing the artifact, possibly empty. |
+| `annotations` | object, string to string, or null | no | [Annotations](#annotations) describing the artifact. |
 | `inputs` | array of IO entries | yes | Ordered declaration of the computation's inputs. |
 | `outputs` | array of IO entries | yes | Ordered declaration of the computation's outputs. |
 | `dynamic_attributes` | array of Var | yes | Declared per-invocation attributes, possibly empty. |
@@ -100,7 +101,9 @@ An IO entry declares one named value crossing the artifact boundary. Every entry
 | --- | --- | --- | --- |
 | `name` | string | yes | The name callers use for this value. Names MUST be unique within `inputs` and within `outputs`. |
 | `content_type` | string | yes | The content type of the value. |
-| `tags` | array of string | no | Tags describing this value. |
+| `description` | string or null | no | Human-readable description. |
+| `tags` | array of string or null | no | Tags describing this value. |
+| `annotations` | object, string to string, or null | no | [Annotations](#annotations) describing this value. |
 
 The content type decides the remaining fields of the entry. [Content types](#content-types) defines the two content types and the fields each one adds.
 
@@ -110,9 +113,43 @@ A Var declares an out-of-band parameter of the computation.
 | --- | --- | --- | --- |
 | `name` | string | yes | The name of the dynamic attribute or environment variable. |
 | `description` | string | yes | Human-readable description, possibly empty. |
-| `tags` | array of string | no | Tags describing this parameter. |
+| `tags` | array of string or null | no | Tags describing this parameter. |
+| `annotations` | object, string to string, or null | no | [Annotations](#annotations) describing this parameter. |
+| `default_value` | string or null | no | Value suggested for this parameter when none is supplied, see [Default values](#default-values). |
 
 `dynamic_attributes` and `env_vars` document which parameters exist and what they mean. They do not gate execution. Attribute and environment variable values are strings. A caller MAY pass an attribute that `manifest.dynamic_attributes` does not declare, and consumers MUST pass it on. A caller MAY omit a declared attribute, and consumers MUST NOT reject the invocation for that reason. The operation instance declarations or the variant decide whether an attribute is required.
+
+### Default values
+
+A Var MAY declare a `default_value`. What the default does depends on the list that holds the Var. A `default_value` of null is the same as no `default_value`.
+
+| Declared in | Effect of `default_value` |
+| --- | --- |
+| `dynamic_attributes` | The consumer MUST apply it when the caller omits the attribute. |
+| `env_vars` | A suggestion. The execution environment decides whether and how to apply it. |
+
+**Dynamic attributes.** Before it starts the computation, the consumer adds the default of every declared attribute that the caller omitted. Only absence triggers the default. A supplied empty string MUST be passed through unchanged. An omitted attribute without a default stays absent. This step is the same for every variant. Where a variant or an operation refers to the attributes supplied by the caller, it means the result of this step.
+
+An operation instance can declare a `default_value` of its own for the same attribute. The caller's value comes first, then the `default_value` in the manifest, then the `default_value` of the operation instance.
+
+**Environment variables.** A default in `env_vars` informs whoever sets up the environment, for example a deployment form that prefills the value. Producers SHOULD NOT assume that every execution environment applies it.
+
+*Note: the two lists differ because their scope differs. A dynamic attribute belongs to one invocation. An environment variable is shared by the whole process, so setting one can affect other artifacts loaded in it, and can race with them. An execution environment that gives the artifact its own process can apply the defaults safely. It would normally keep a value that is already set.*
+
+For example, an artifact declares one parameter of each kind:
+
+```json
+{
+    "dynamic_attributes": [
+        {"name": "temperature", "description": "Sampling temperature.", "default_value": "0.1"}
+    ],
+    "env_vars": [
+        {"name": "LLM_BASE_URL", "description": "Endpoint of the model provider.", "default_value": "https://llm.example.org/v1"}
+    ]
+}
+```
+
+A caller that omits `temperature` gets the same result as one that passes `"0.1"`. If `LLM_BASE_URL` is not set, the computation may or may not see the default, depending on where it runs.
 
 A minimal manifest for a pipeline artifact:
 
@@ -278,6 +315,7 @@ An entry is a JSON object.
 | `producer` | string | yes | Identifier of the tool or system that wrote the entry. |
 | `producer_version` | string | yes | Version of that producer. |
 | `producer_tags` | array of string | yes | Tags describing the entry's payload, possibly empty. |
+| `annotations` | object, string to string, or null | no | [Annotations](#annotations) describing the entry. |
 | `payload` | object | yes | The metadata itself, whose shape is defined by whoever writes it. |
 
 Additional top-level keys are permitted. Consumers MUST ignore keys they do not understand, and MUST preserve them when they rewrite an entry. An entry that lacks a required key does not conform. Consumers MAY ignore such an entry. They MUST NOT let it abort the reading of the remaining metadata.
@@ -302,6 +340,29 @@ The RECOMMENDED grammar for tags intended to be recognized outside the producing
 
 This specification standardizes the grammar and the comparison rule only. It never assigns meaning to a particular tag.
 
+## Annotations
+
+An annotation is a tag that carries a value: a key and a string. Annotations appear in the `annotations` field of every object that can carry tags, which are the manifest, its IO entries, its Vars, and metadata entries. The field is optional everywhere. Its absence, null and an empty object mean the same.
+
+An annotation key works like a [tag](#tags). It is an opaque string compared by exact equality, and consumers MUST ignore keys they do not recognize.
+
+The RECOMMENDED grammar for annotation keys is the same as for tags: `<namespace>::<name>`, as in `example.org::docs_url:v1`. The namespace, the name and the qualifiers follow the conventions described in [Tags](#tags), including the version qualifier. A changed meaning needs a new key rather than a redefinition.
+
+Values are strings, and whoever defines the key defines their meaning. Data with more structure belongs in the `payload` of a metadata entry.
+
+```json
+{
+    "name": "LLM_BASE_URL",
+    "description": "Endpoint of the model provider.",
+    "tags": ["example.org::endpoint:v1"],
+    "annotations": {"example.org::docs_url:v1": "https://example.org/docs/endpoint"}
+}
+```
+
+Annotations describe. They do not change how a consumer executes the artifact. This specification never assigns meaning to a particular key.
+
+*Note: annotations and defaults are stored as plain text, and anyone who can read the artifact can read them. They are not a place for secrets.*
+
 ## Manifest patches
 
 A manifest can be amended after production, without rewriting `manifest.json`. Root files matching `^manifest-[^/]+\.patch\.json$` each hold a patch document as defined by [RFC 6902](https://www.rfc-editor.org/rfc/rfc6902), that is a JSON array of operation objects.
@@ -309,6 +370,8 @@ A manifest can be amended after production, without rewriting `manifest.json`. R
 Only the `add` and `replace` operations are permitted. Producers and appenders MUST NOT emit `remove`, `move`, `copy` or `test`. Consumers MUST reject a patch document that contains them, rather than skip the offending operation. Pointers MUST be absolute JSON Pointers into the manifest document, beginning with `/`.
 
 The effective manifest is `manifest.json` with every patch applied. Consumers apply the patch files in ascending lexicographic (byte order) filename order. Within one file, they apply the operations in document order. The result MUST be a valid manifest. Every consumer that reads the manifest reads the effective manifest.
+
+*Note: an `add` operation needs an existing parent. Where `annotations` is absent or null, a patch adds the whole object instead of a single key. A `/` inside a key is written as `~1` in the pointer.*
 
 ## Extending an artifact
 
@@ -324,7 +387,7 @@ Appending metadata is the canonical extension mechanism. An appender adds a root
 
 Consumers MUST ignore members that this specification, the artifact's variant and its operation types do not define, rather than treat them as errors. This covers extra root files, extra directories, and extra files inside reserved directories. Consumers SHOULD likewise ignore object keys they do not understand instead of rejecting the containing document, except where a construct's definition states otherwise.
 
-An extension takes one of two forms. It mints a new versioned name: a variant, an operation type, an environment kind, a content type, a dtype or a tag. Or it adds members and metadata to an artifact. An extension MUST NOT add flags to an established construct, and MUST NOT reinterpret an existing file. A consumer that predates an extension can still read the artifact, but cannot act on the extension.
+An extension takes one of two forms. It mints a new versioned name: a variant, an operation type, an environment kind, a content type, a dtype, a tag or an annotation key. Or it adds members and metadata to an artifact. An extension MUST NOT add flags to an established construct, and MUST NOT reinterpret an existing file. A consumer that predates an extension can still read the artifact, but cannot act on the extension.
 
 ## Variant dispatch
 

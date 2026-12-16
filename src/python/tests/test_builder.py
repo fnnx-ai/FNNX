@@ -258,6 +258,44 @@ class TestPyfuncArchive(unittest.TestCase):
 
         self.assertEqual(digest, self.ARCHIVE_SHA256)
 
+    def test_fields_added_in_spec_0_2_are_written_only_when_set(self) -> None:
+        annotations = {"example.org::owner:v1": "team-a"}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "pyfunc_source.py"
+            source.write_text("class Model:\n    pass\n")
+            builder = PyfuncBuilder(PyFuncSpec(str(source), "Model"))
+            builder.define_dtype("ext::record", {"type": "object"})
+            builder.add_input(
+                JSON(
+                    name="x",
+                    content_type="JSON",
+                    dtype="ext::record",
+                    description="The record.",
+                    annotations=annotations,
+                )
+            )
+            builder.add_output(
+                JSON(name="y", content_type="JSON", dtype="ext::record")
+            )
+            builder.add_env_var(Var(name="SET", description="", default_value=""))
+            builder.add_env_var(Var(name="UNSET", description=""))
+            archive = Path(directory) / "model.fnnx"
+            builder.save(str(archive))
+            with tarfile.open(archive) as tar:
+                manifest_file = tar.extractfile("manifest.json")
+                assert manifest_file is not None
+                manifest = json.load(manifest_file)
+
+        self.assertNotIn("annotations", manifest)
+        x, y = manifest["inputs"][0], manifest["outputs"][0]
+        self.assertEqual(x["description"], "The record.")
+        self.assertEqual(x["annotations"], annotations)
+        self.assertNotIn("description", y)
+        self.assertNotIn("annotations", y)
+        with_default, without_default = manifest["env_vars"]
+        self.assertEqual(with_default["default_value"], "")
+        self.assertNotIn("default_value", without_default)
+
 
 class TestOnnxBuilderWithoutOnnx(unittest.TestCase):
     def test_missing_onnx_package_names_what_to_install(self) -> None:

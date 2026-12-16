@@ -15,9 +15,9 @@ Open the document with the header table below. Then define, at minimum: the decl
 ```markdown
 # The `<key>` environment kind
 
-| Key | Added in | Updated in | Schema |
-| --- | --- | --- | --- |
-| `<key>` | <spec version> | <spec version> | [`env.json`](../schemas/env.json) |
+| Key | Added in | Updated in | Maturity | Schema |
+| --- | --- | --- | --- | --- |
+| `<key>` | <spec version> | <spec version> | <maturity> | [`env.json`](../schemas/env.json) |
 ```
 
 Also: add the kind to the table above, and add its schema to [`env.json`](../schemas/env.json), which maps each kind to its schema.

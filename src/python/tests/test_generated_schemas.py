@@ -3,8 +3,13 @@ import json
 import tarfile
 import unittest
 from pathlib import Path
+from typing import Any
 
+from fnnx.extras.pydantic_models.manifest import Manifest
+from fnnx.extras.pydantic_models.meta import MetaEntry
 from fnnx.spec import schema
+from fnnx.validators.jsonschema import validate_jsonschema
+from fnnx.validators.model_schema import validate_manifest
 
 PYTHON_ROOT = Path(__file__).parents[1]
 PYDANTIC_MODELS_ROOT = PYTHON_ROOT / "fnnx" / "extras" / "pydantic_models"
@@ -25,7 +30,7 @@ class TestGeneratedSchemas(unittest.TestCase):
                 importlib.import_module(module_name)
 
     def test_schema_and_fixtures_do_not_use_removed_attributes(self) -> None:
-        self.assertEqual(schema["version"], "0.1.0")
+        self.assertEqual(schema["version"], "0.2.0")
 
         roots = (
             PYTHON_ROOT / "fnnx",
@@ -52,6 +57,84 @@ class TestGeneratedSchemas(unittest.TestCase):
             for attribute in REMOVED_ATTRIBUTES:
                 with self.subTest(op=op["id"], attribute=attribute):
                     self.assertNotIn(attribute, op["attributes"])
+
+
+def _manifest(**extra: Any) -> dict[str, Any]:
+    return {
+        "variant": "pyfunc",
+        "producer_name": "producer",
+        "producer_version": "1",
+        "producer_tags": [],
+        "inputs": [{"name": "x", "content_type": "JSON", "dtype": "ext::x"}],
+        "outputs": [
+            {
+                "name": "y",
+                "content_type": "NDJSON",
+                "dtype": "Array[float32]",
+                "shape": [],
+            }
+        ],
+        "dynamic_attributes": [{"name": "temperature", "description": ""}],
+        "env_vars": [{"name": "LLM_BASE_URL", "description": ""}],
+        **extra,
+    }
+
+
+_META_ENTRY: dict[str, Any] = {
+    "id": "entry",
+    "producer": "producer",
+    "producer_version": "1",
+    "producer_tags": [],
+    "payload": {},
+}
+
+
+class TestAnnotationsAndDefaults(unittest.TestCase):
+    def _annotated_manifests(self, annotations: Any) -> list[dict[str, Any]]:
+        manifests = [_manifest(annotations=annotations)]
+        for field in ("inputs", "outputs", "dynamic_attributes", "env_vars"):
+            manifest = _manifest()
+            manifest[field][0]["annotations"] = annotations
+            manifests.append(manifest)
+        return manifests
+
+    def test_every_tagged_object_accepts_annotations(self) -> None:
+        for annotations in ({"example.org::owner:v1": "team-a"}, {}, None):
+            for manifest in self._annotated_manifests(annotations):
+                with self.subTest(manifest=manifest):
+                    validate_manifest(manifest)
+                    round_trip = Manifest.model_validate(manifest).model_dump(
+                        exclude_unset=True
+                    )
+                    self.assertEqual(round_trip, manifest)
+
+            entry = {**_META_ENTRY, "annotations": annotations}
+            validate_jsonschema(entry, schema["meta_entry"])
+            self.assertEqual(
+                MetaEntry.model_validate(entry).model_dump(exclude_unset=True), entry
+            )
+
+    def test_annotation_values_must_be_strings(self) -> None:
+        for manifest in self._annotated_manifests({"example.org::owner:v1": 1}):
+            with self.subTest(manifest=manifest), self.assertRaises(Exception):
+                validate_manifest(manifest)
+
+    def test_var_default_is_an_optional_string(self) -> None:
+        for field in ("dynamic_attributes", "env_vars"):
+            for default in ("0.1", "", None):
+                with self.subTest(field=field, default=default):
+                    manifest = _manifest()
+                    manifest[field][0]["default_value"] = default
+                    validate_manifest(manifest)
+
+            manifest = _manifest()
+            manifest[field][0]["default_value"] = 0.1
+            with self.subTest(field=field), self.assertRaises(Exception):
+                validate_manifest(manifest)
+
+    def test_documents_without_the_new_fields_stay_valid(self) -> None:
+        validate_manifest(_manifest())
+        validate_jsonschema(_META_ENTRY, schema["meta_entry"])
 
 
 if __name__ == "__main__":

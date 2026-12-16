@@ -8,7 +8,7 @@ A stable FNNX artifact MUST NOT become ambiguous. A future runtime can lose the 
 
 ## Specification maturity
 
-Every FNNX construct carries an explicit maturity state. The state determines what the specification guarantees about the construct.
+Every named construct carries an explicit maturity state: each variant, each operation and each environment kind. The state determines what the specification guarantees about the construct. Core has no maturity state, because an artifact does not refer to it by name. Core changes only through compatible additions.
 
 An **Experimental** construct MAY change incompatibly, and MAY be removed. The guarantees that apply to stable constructs do not cover artifacts that depend on experimental semantics. The state lets a new variant, operation or representation change before FNNX commits to permanent semantics.
 
@@ -65,7 +65,7 @@ A construct MUST NOT be published as Strong when its implementation hides a weak
 | `pipeline` | Strong | Strong |
 | `pyfunc` | Weak | Weak |
 
-The table omits semantic stability. Semantic stability is mandatory and immutable for every Stable construct, so constructs do not differ on it.
+Both variants are Stable. The table omits semantic stability, because it is mandatory and immutable for every Stable construct.
 
 `pyfunc` packages an implementation instead of a specified computation. Its FNNX packaging semantics are stable, but its portability stays Weak: an FNNX consumer cannot be required to recreate a compatible Python execution environment. Its execution durability depends on how far that environment can be reconstructed, which makes it Weak rather than Medium. Producers that can express a model as a `pipeline` SHOULD do so.
 

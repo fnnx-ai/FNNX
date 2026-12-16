@@ -1,6 +1,6 @@
 # FNNX Specification
 
-Version 0.1.0.
+Version 0.2.0.
 
 FNNX is a packaging format for machine learning models. An FNNX artifact carries a model, an explicit statement of how to execute it, and the compatibility expectations that apply to it. FNNX does not serialize every possible model representation. It assigns explicit compatibility expectations to the representations it standardizes.
 
@@ -10,7 +10,7 @@ One artifact is one model. An artifact contains a manifest, a variant, op instan
 
 ## Specification version
 
-This document set is version 0.1.0. The version matches the `SPEC_VERSION` constant used to generate the machine-readable schemas in [`schemas/`](schemas/). It governs the whole document set: the core artifact model, the variants, the operations, the environment kinds, and the generated schemas. A change to any of them advances the specification version.
+This document set is version 0.2.0. The version matches the `SPEC_VERSION` constant used to generate the machine-readable schemas in [`schemas/`](schemas/). It governs the whole document set: the core artifact model, the variants, the operations, the environment kinds, and the generated schemas. A change to any of them advances the specification version.
 
 The specification version is not a compatibility handle for artifacts. Artifacts carry no global specification-version field. Constructs are versioned by name instead. A consumer interprets an artifact through the construct names it carries: the variant name, the op names in its op instance declarations, and the environment kind keys in its environment specification. `ONNX_v1` is a distinct operation from any future `ONNX_v2`, and the two may coexist in one artifact. A consumer that does not recognize a name knows which construct it is missing. A specification-version field would add a second and coarser compatibility axis over these names.
 
@@ -23,7 +23,7 @@ The specification version is not a compatibility handle for artifacts. Artifacts
 - [`envs/`](envs/README.md) — the environment kind collection: [`python3::conda_pip`](envs/python3_conda_pip.md).
 - [`schemas/`](schemas/) — machine-readable JSON Schema definitions, generated from the specification's source models. `schemas/combined.json` aggregates the individual schema files. Where a schema and the prose of this specification disagree, the prose is normative. The relevant document records the divergence in a note.
 
-Each collection directory has a README that indexes its documents and holds the template for new ones. Each construct document opens with a header table. The table gives the construct key, the specification version that introduced the construct (Added in), the version of its last normative change (Updated in), its classification where one applies, and its machine-readable schema. A variant's table also names the operations it admits.
+Each collection directory has a README that indexes its documents and holds the template for new ones. Each construct document opens with a header table. The table gives the construct key, the specification version that introduced the construct (Added in), the version of its last normative change (Updated in), its maturity state, its classification where one applies, and its machine-readable schema. A variant's table also names the operations it admits.
 
 ## Notation
 
@@ -35,7 +35,9 @@ Material marked with an italic *Note:* is non-normative. It records rationale, h
 
 ## Maturity states
 
-Every construct — the core format, the variants, the operations and the environment kinds — carries a maturity state. An **Experimental** construct may change incompatibly or be removed. A **Stable** construct has an immutable normative meaning within its published version. A **Deprecated** construct keeps its guarantees, but SHOULD NOT be used in new artifacts.
+**Core** is the format itself: the files of an artifact, the manifest, the data types and the metadata. It has no maturity state. It changes only through compatible additions.
+
+**Named constructs** plug into Core: the variants, the operations and the environment kinds. An artifact refers to them by name, and new ones can be added without changing Core. Each one carries a maturity state, given in the table at the top of its page. An **Experimental** construct may change incompatibly or be removed. A **Stable** construct has an immutable normative meaning within its published version. A **Deprecated** construct keeps its guarantees, but SHOULD NOT be used in new artifacts.
 
 [`compatibility.md`](compatibility.md) defines the states and their normative force in full, together with the portability and execution durability classifications of the defined constructs.
 

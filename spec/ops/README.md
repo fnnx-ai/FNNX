@@ -15,9 +15,9 @@ Open the document with the header table below. Then define, at minimum: the layo
 ```markdown
 # The `<Key>` operation
 
-| Key | Added in | Updated in | Schema |
-| --- | --- | --- | --- |
-| `<Key>` | <spec version> | <spec version> | [`op_<key_lowercase>.json`](../schemas/op_<key_lowercase>.json) |
+| Key | Added in | Updated in | Maturity | Schema |
+| --- | --- | --- | --- | --- |
+| `<Key>` | <spec version> | <spec version> | <maturity> | [`op_<key_lowercase>.json`](../schemas/op_<key_lowercase>.json) |
 ```
 
 Also: add the operation to the table above, and add its schema under [`../schemas/`](../schemas/).
