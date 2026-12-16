@@ -957,6 +957,7 @@ test_logsoftmax_negative_axis
 test_logsoftmax_negative_axis_expanded
 test_logsoftmax_negative_axis_expanded_ver18
 test_loop11
+test_loop13_seq
 test_lpnormalization_default
 test_lppool_1d_default
 test_lppool_2d_default
