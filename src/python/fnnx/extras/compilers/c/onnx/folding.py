@@ -76,6 +76,14 @@ def evaluator_is_version_faithful(
     revision = _schema_revision(normalized, op_type, opset_version)
     if revision is None:
         return False
+    # Gemm-6 ignores beta for a matrix bias when broadcast=0. BatchNorm-6
+    # returns a nested tuple in training, and -9 uses training statistics
+    # even for inference whenever momentum has its default value.
+    if normalized == STANDARD_DOMAIN and (
+        (op_type == "Gemm" and revision == 6)
+        or (op_type == "BatchNormalization" and revision in (6, 9))
+    ):
+        return False
     implemented = _implemented_revisions(normalized, op_type)
     if implemented and revision in implemented:
         return True

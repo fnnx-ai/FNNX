@@ -8,6 +8,7 @@ pytest.importorskip("onnx")
 from onnx import ModelProto, TensorProto, helper
 
 from fnnx.extras.compilers.c import CompileError, compile_onnx
+from fnnx.extras.compilers.c.onnx.folding import evaluator_is_version_faithful
 
 
 def _model(
@@ -133,3 +134,65 @@ def test_legacy_modes_require_explicit_support(tmp_path: Path) -> None:
     ]:
         with pytest.raises(CompileError):
             compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("transpose_a", [0, 1])
+@pytest.mark.parametrize("transpose_b", [0, 1])
+@pytest.mark.parametrize("broadcast", [0, 1])
+@pytest.mark.parametrize("beta", [0.0, 1.0, 2.0])
+def test_legacy_gemm_bias_scaling(
+    tmp_path: Path, transpose_a: int, transpose_b: int, broadcast: int, beta: float
+) -> None:
+    assert not evaluator_is_version_faithful("", "Gemm", 6)
+    rng = np.random.default_rng(814)
+    a = rng.normal(size=(3, 5)).astype(np.float32)
+    b = rng.normal(size=(5, 2)).astype(np.float32)
+    bias = rng.normal(size=(2,) if broadcast else (3, 2)).astype(np.float32)
+    left = a.T if transpose_a else a
+    right = b.T if transpose_b else b
+    model = _model(
+        "Gemm",
+        left.shape,
+        right.shape,
+        bias.shape,
+        transA=transpose_a,
+        transB=transpose_b,
+        broadcast=broadcast,
+    )
+    model.graph.node[0].attribute.extend(
+        [helper.make_attribute("alpha", 0.5), helper.make_attribute("beta", beta)]
+    )
+    native = compile_onnx(model, tmp_path).load()
+    result = native.run(
+        x0=np.ascontiguousarray(left), x1=np.ascontiguousarray(right), x2=bias
+    )
+    np.testing.assert_allclose(
+        result["y"], 0.5 * (a @ b) + beta * bias, rtol=1e-5, atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("opset", [6, 9])
+def test_legacy_batchnorm_constants_use_inference_statistics(
+    tmp_path: Path, opset: int
+) -> None:
+    assert not evaluator_is_version_faithful("", "BatchNormalization", opset)
+    attrs = {"is_test": 1} if opset == 6 else {}
+    model = _model("BatchNormalization", (2, 1, 2), *[(1,)] * 4, opset=opset, **attrs)
+    values = [
+        np.arange(4, dtype=np.float32).reshape(2, 1, 2),
+        np.array([3], np.float32),
+        np.array([2], np.float32),
+        np.array([7], np.float32),
+        np.array([4], np.float32),
+    ]
+    for entry, value in zip(model.graph.input, values, strict=True):
+        model.graph.initializer.append(
+            helper.make_tensor(
+                entry.name, TensorProto.FLOAT, value.shape, value.flatten().tolist()
+            )
+        )
+    del model.graph.input[:]
+    outputs = compile_onnx(model, tmp_path).load().run({})
+    np.testing.assert_allclose(
+        outputs["y"], (values[0] - 7) * 3 / np.sqrt(4.00001) + 2, rtol=1e-6
+    )
