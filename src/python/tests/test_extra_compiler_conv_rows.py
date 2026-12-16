@@ -48,11 +48,11 @@ def test_grouped_dilated_rows_preserve_tap_then_channel_order(
     width = (7 + pads[1] + pads[3] - 4) // 3 + 1
     expected = np.empty((2, 6, height, width), dtype=dtype)
     for n, f, i, j in np.ndindex(expected.shape):
-        total = bias[f]
+        total = dtype(bias[f])
         for u, v, c in np.ndindex(3, 2, 2):
             row, col = 2 * i + 2 * u - pads[0], 3 * j + 3 * v - pads[1]
             if 0 <= row < 5 and 0 <= col < 7:
-                total += x[n, f // 3 * 2 + c, row, col] * w[f, c, u, v]
+                total = dtype(total + x[n, f // 3 * 2 + c, row, col] * w[f, c, u, v])
         expected[n, f, i, j] = total
     np.testing.assert_array_equal(actual, expected)
 
@@ -98,3 +98,41 @@ def test_runtime_width_includes_one_spatial_position(tmp_path: Path) -> None:
     model.graph.node[0].attribute.append(helper.make_attribute("strides", [0]))
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path, runtime_dims={"width": 5})
+
+
+@pytest.mark.parametrize("stride", [0, -2])
+def test_invalid_nested_convolution_stride_fails_before_inference(
+    stride: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tensor = helper.make_tensor_value_info
+    shape = [1, 1, 3]
+    branch = helper.make_graph(
+        [helper.make_node("Conv", ["x", "w"], ["z"], name="inner", strides=[stride])],
+        "branch",
+        [],
+        [tensor("z", TensorProto.FLOAT, shape)],
+    )
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "If", ["cond"], ["y"], then_branch=branch, else_branch=branch
+                )
+            ],
+            "outer",
+            [
+                tensor("x", TensorProto.FLOAT, shape),
+                tensor("w", TensorProto.FLOAT, [1, 1, 1]),
+                tensor("cond", TensorProto.BOOL, []),
+            ],
+            [tensor("y", TensorProto.FLOAT, shape)],
+        ),
+        opset_imports=[helper.make_opsetid("", 17)],
+    )
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("Unsafe native shape inference reached")
+
+    monkeypatch.setattr("onnx.shape_inference.infer_shapes", unexpected)
+    with pytest.raises(CompileError, match="inner.*strides.*positive"):
+        compile_onnx(model, tmp_path)

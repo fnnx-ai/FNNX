@@ -109,7 +109,7 @@ def load_model(
         )
     _embed_external_data(model, data_dir)
     _validate_packed_tensors(model)
-    _validate_equations(model)
+    _validate_inference_inputs(model)
     model = _inline_preview_attention(model)
     if any(i.domain == OPTIMIZER_DOMAIN for i in model.opset_import):
         from fnnx.extras.compilers.c.onnx.gradients import lower_gradients
@@ -206,10 +206,26 @@ def _model_nodes(model: ModelProto) -> Iterable[NodeProto]:
         pending.extend(_attribute_nodes(node.attribute))
 
 
-def _validate_equations(model: ModelProto) -> None:
-    # ONNX 1.23 shape inference can fail to advance past malformed Einsum tokens.
+def _validate_inference_inputs(model: ModelProto) -> None:
     for node in _model_nodes(model):
-        if node.op_type != "Einsum" or normalize_domain(node.domain) != STANDARD_DOMAIN:
+        if normalize_domain(node.domain) != STANDARD_DOMAIN:
+            continue
+        # ONNX 1.16 can divide by zero in native convolution shape inference.
+        if node.op_type in {
+            "Conv",
+            "ConvInteger",
+            "QLinearConv",
+            "ConvTranspose",
+            "DeformConv",
+        }:
+            for attr in node.attribute:
+                if attr.name == "strides" and any(step <= 0 for step in attr.ints):
+                    raise CompileError(
+                        f"Node `{node.name or node.op_type}`: invalid `strides`; "
+                        "ONNX defines them as positive."
+                    )
+        # ONNX 1.23 can fail to advance past malformed Einsum tokens.
+        if node.op_type != "Einsum":
             continue
         label = node.name or "<unnamed Einsum>"
         for attr in node.attribute:
