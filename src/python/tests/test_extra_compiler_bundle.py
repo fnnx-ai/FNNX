@@ -88,7 +88,7 @@ class _Node:
 def _affine_model(weight: NDArray[Any], bias: float, *, name: str) -> ModelProto:
     """`y = x * weight + bias` over a symbolic batch, with weights of its own."""
     width = int(weight.size)
-    return helper.make_model(
+    return helper.make_model_gen_version(
         helper.make_graph(
             [
                 helper.make_node("Mul", ["x", "w"], ["scaled"], name="mul"),
@@ -112,7 +112,7 @@ def _difference_model(name: str):
     Subtraction rather than addition so that the two operands are not interchangeable: a
     join wired to its inputs in the wrong order has to show up in the result.
     """
-    return helper.make_model(
+    return helper.make_model_gen_version(
         helper.make_graph(
             [helper.make_node("Sub", ["a", "b"], ["y"], name="sub")],
             name,
@@ -507,7 +507,7 @@ DET_OPSET = 22
 
 def _determinant_model(order: int, *, name: str):
     """`Det`, whose kernel works on scratch storage its call sites share."""
-    return helper.make_model(
+    return helper.make_model_gen_version(
         helper.make_graph(
             [helper.make_node("Det", ["x"], ["y"], name="det")],
             name,

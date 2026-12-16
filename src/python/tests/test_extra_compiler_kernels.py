@@ -785,6 +785,7 @@ def test_the_l1_norm_sums_absolute_values(tmp_path):
     )
     feeds = {"x": np.array([[1.0, -2.0, 3.0], [-1.0, -1.0, 2.0]], dtype=np.float32)}
 
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
     outputs = compile_onnx(model, tmp_path).load().run(feeds)
 
     path = tmp_path / "lpnormalization.onnx"
@@ -2119,6 +2120,7 @@ def _assert_matches_onnxruntime(tmp_path, model, feeds):
     """
     runtime = pytest.importorskip("onnxruntime")
     runtime.set_default_logger_severity(3)
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
     session = runtime.InferenceSession(
         model.SerializeToString(), providers=["CPUExecutionProvider"]
     )
@@ -3551,6 +3553,7 @@ def test_an_affine_grid_maps_the_same_coordinates_at_either_precision(tmp_path):
         dtype=np.float64,
     )
 
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
     outputs = compile_onnx(model, tmp_path).load().run({"theta": theta})
 
     session = runtime.InferenceSession(

@@ -3762,7 +3762,9 @@ def _onnxruntime_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[An
 
 def _at_the_oracle_opset(case: Case) -> ModelProto:
     """The case's node at the newest opset its oracle implements it at."""
-    return _model(replace(case, version=_MAX_ROI_POOL_ORACLE_VERSION))
+    model = _model(replace(case, version=_MAX_ROI_POOL_ORACLE_VERSION))
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
+    return model
 
 
 # --------------------------------------------------------------------------------------
