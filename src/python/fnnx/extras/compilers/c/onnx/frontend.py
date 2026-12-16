@@ -23,6 +23,11 @@ from fnnx.extras.compilers.c.onnx.extents import constrain_extents
 from fnnx.extras.compilers.c.onnx.layout import infer_layouts
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
 from fnnx.extras.compilers.c.onnx.scan import ScanBudget, unroll_scans
+from fnnx.extras.compilers.c.onnx.sequence_loops import (
+    SequenceLoop,
+    mapped_inputs,
+    plan_sequence_loops,
+)
 from fnnx.extras.compilers.c.onnx.sequence_views import SequenceViewSpec, borrowed_views
 from fnnx.extras.compilers.c.onnx.sequences import lower_sequences
 from fnnx.extras.compilers.c.onnx.verify import verify_static
@@ -39,6 +44,7 @@ class PreparedModel:
     class_labels: tuple[ClassLabels, ...] = ()
     input_checks: ExtentChecks = field(default_factory=dict)
     output_axes: dict[str, int] = field(default_factory=dict)
+    sequence_loops: dict[str, SequenceLoop] = field(default_factory=dict)
     views: dict[str, SequenceViewSpec] = field(default_factory=dict)
     sequences: dict[str, SequenceLayout] = field(default_factory=dict)
     split_totals: dict[str, int] = field(default_factory=dict)
@@ -59,7 +65,7 @@ def prepare_model(
     # back on.
     class_labels = remove_zipmap(model)
     declared_outputs = shapes.declared_output_types(model.graph)
-    applied = shapes.bind_dims(model, bindings)
+    applied = shapes.bind_dims(model, bindings, mapped=mapped_inputs(model.graph))
     folding.prune_unused_dropout_masks(model.graph)
     shapes.drop_empty_shape_operands(model)
     shapes.state_stft_onesided(model)
@@ -87,6 +93,7 @@ def prepare_model(
     output_axes = bound_outputs(model.graph)
     sequences = pack_sequences(model.graph)
     views = borrowed_views(model.graph, loaded.opsets.get("", 0))
+    sequence_loops = plan_sequence_loops(model.graph, loaded.opsets.get("", 0), views)
     verify_static(model, views)
     return PreparedModel(
         model=model,
@@ -97,6 +104,7 @@ def prepare_model(
         output_axes=output_axes,
         sequences=sequences,
         views=views,
+        sequence_loops=sequence_loops,
         split_totals=split_totals,
         scalar_weights=folding.uniform_weights(
             model.graph, loaded.opsets, include_initializers=True

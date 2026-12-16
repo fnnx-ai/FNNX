@@ -289,7 +289,12 @@ def state_stft_onesided(model: ModelProto) -> None:
         node.attribute.append(helper.make_attribute("onesided", declared.i))
 
 
-def bind_dims(model: ModelProto, dim_bindings: Mapping[str, int]) -> dict[str, int]:
+def bind_dims(
+    model: ModelProto,
+    dim_bindings: Mapping[str, int],
+    *,
+    mapped: set[str] | None = None,
+) -> dict[str, int]:
     """Give every graph input a concrete shape and return the bindings that were applied.
 
     Symbolic (and unnamed unknown) input dimensions take their value from `dim_bindings`,
@@ -310,18 +315,7 @@ def bind_dims(model: ModelProto, dim_bindings: Mapping[str, int]) -> dict[str, i
     graph = model.graph
     initializer_names = {initializer.name for initializer in graph.initializer}
     applied: dict[str, int] = {}
-    mapped = {
-        name
-        for node in graph.node
-        if not normalize_domain(node.domain) and node.op_type == "SequenceMap"
-        for name in node.input
-    }
-    mapped.difference_update(
-        name
-        for node in graph.node
-        if normalize_domain(node.domain) or node.op_type != "SequenceMap"
-        for name in node.input
-    )
+    mapped = mapped or set()
     for value_info in graph.input:
         if value_info.name in initializer_names:
             continue

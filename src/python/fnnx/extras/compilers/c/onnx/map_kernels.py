@@ -9,16 +9,18 @@ from fnnx.extras.compilers.c.onnx.sequence_views import SequenceViewSpec
 
 
 _KERNEL = Template("""\
-static int $symbol(fnnx_sequence_buffer* out, size_t count,
+static int $symbol(fnnx_sequence_buffer* out, size_t count, const fnnx_sequence_view* prefix,
                    const fnnx_sequence_view* left$rhs)
 {
     size_t i, dims = 0, elements = 0;
+    size_t base = prefix ? prefix->count : 0;
     int write, execute;
-    if (!out) return 1;
+    if (!out || count > SIZE_MAX / sizeof(*out->items) - base) return 1;
     execute = out->items || out->shapes || out->data;
-    if (execute && (!out->items || count > out->item_capacity)) return 1;
+    if (execute && (!out->items || base + count > out->item_capacity)) return 1;
     for (write = 0; write <= execute; ++write) {
         dims = elements = 0;
+        if (write && base) memcpy(out->items, prefix->items, base * sizeof(*out->items));
         for (i = 0; i < count; ++i) {
             const fnnx_tensor_view* a = left->items + $left_index;
             $right
@@ -38,16 +40,16 @@ static int $symbol(fnnx_sequence_buffer* out, size_t count,
             if (write) {
                 $dtype* dst;
                 dst = n ? ($dtype*)out->data + elements : NULL;
-                out->items[i].shape = rank ? out->shapes + dims : NULL;
-                out->items[i].rank = rank;
-                out->items[i].data = dst;
+                out->items[base + i].shape = rank ? out->shapes + dims : NULL;
+                out->items[base + i].rank = rank;
+                out->items[base + i].data = dst;
                 $compute
             }
             dims += rank;
             elements += n;
         }
     }
-    out->count = count;
+    out->count = base + count;
     out->dims = dims;
     out->elements = elements;
     return 0;

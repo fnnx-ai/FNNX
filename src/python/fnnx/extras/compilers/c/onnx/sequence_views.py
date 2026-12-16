@@ -285,20 +285,34 @@ def _plan_map(
         result = _tensor_item(entry.type)
         shape = _merge_shapes(target.shape, result.shape)
         operands = tuple(node.input[index] for index in action.operands)
-        dtype = views[operands[0]].dtype
-        if action.op == "Identity":
-            first = views[operands[0]]
-            views[operands[0]] = replace(first, shape=_merge_shapes(first.shape, shape))
-        elif action.op == "Shape":
-            dtype = TensorProto.INT64
-            shape = _merge_shapes(shape, (None,))
-        elif dtype not in (TensorProto.FLOAT, TensorProto.DOUBLE) or any(
-            views[key].dtype != dtype for key in operands
-        ):
-            raise CompileError("Mapped arithmetic requires matching floating types.")
-        if target.dtype != dtype or result.dtype != dtype:
-            raise CompileError("SequenceMap output has the wrong element type.")
-        views[name] = replace(target, shape=shape, action=action)
+        if result.dtype != target.dtype:
+            raise CompileError("SequenceMap body and output types disagree.")
+        views[name] = bind_map_result(
+            replace(target, shape=shape), action, operands, views
+        )
+
+
+def bind_map_result(
+    target: SequenceViewSpec,
+    action: MapAction,
+    operands: tuple[str, ...],
+    views: dict[str, SequenceViewSpec],
+) -> SequenceViewSpec:
+    shape = target.shape
+    dtype = views[operands[0]].dtype
+    if action.op == "Identity":
+        first = views[operands[0]]
+        views[operands[0]] = replace(first, shape=_merge_shapes(first.shape, shape))
+    elif action.op == "Shape":
+        dtype = TensorProto.INT64
+        shape = _merge_shapes(shape, (None,))
+    elif dtype not in (TensorProto.FLOAT, TensorProto.DOUBLE) or any(
+        views[key].dtype != dtype for key in operands
+    ):
+        raise CompileError("Mapped arithmetic requires matching floating types.")
+    if target.dtype != dtype:
+        raise CompileError("SequenceMap output has the wrong element type.")
+    return replace(target, shape=shape, action=action)
 
 
 def borrowed_views(graph: GraphProto, opset: int) -> dict[str, SequenceViewSpec]:
@@ -329,6 +343,20 @@ def borrowed_views(graph: GraphProto, opset: int) -> dict[str, SequenceViewSpec]
             and opset >= 17
         ):
             _plan_map(node, graph, types, views, outputs - consumed)
+            continue
+        if not normalize_domain(node.domain) and node.op_type == "Loop":
+            continue
+        if (
+            not normalize_domain(node.domain)
+            and node.op_type == "SequenceLength"
+            and opset >= 11
+        ):
+            if (
+                len(node.input) != 1
+                or len(node.output) != 1
+                or inputs[node.input[0]].optional
+            ):
+                raise CompileError("SequenceLength requires one sequence.")
             continue
         name = next(iter(sources))
         source = views[name]

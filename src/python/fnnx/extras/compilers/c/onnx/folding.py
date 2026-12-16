@@ -349,6 +349,7 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
             "Loop",
             "Optional",
             "SequenceConstruct",
+            "SequenceEmpty",
             "SplitToSequence",
         }:
             return True

@@ -595,6 +595,35 @@ class _ProgramBuilder:
             and node.output[0] in self.prepared.scalar_weights
         ):
             return
+        if (
+            domain == ""
+            and node.op_type == "Loop"
+            and node.output
+            and node.output[0] in self.prepared.sequence_loops
+        ):
+            self._emit_sequence_loop(node, label)
+            return
+        if (
+            domain == ""
+            and node.op_type == "SequenceEmpty"
+            and len(node.output) == 1
+            and node.output[0] in self.prepared.views
+        ):
+            name = node.output[0]
+            if any(out.name == name for out in self.graph.output):
+                target = _bound(self._write_ref(name)).expr
+                self.referenced.add(target)
+                status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+                self._emit(
+                    (
+                        f"if (!{target}) return {status};",
+                        f"{target}->items = NULL;",
+                        f"{target}->count = 0;",
+                        f"{target}->present = 1;",
+                    ),
+                    label,
+                )
+            return
         inputs = tuple(self._read_ref(name, label) for name in node.input)
         outputs = tuple(self._write_ref(name) for name in node.output)
         if (
@@ -681,6 +710,44 @@ class _ProgramBuilder:
                 label,
             )
 
+    def _emit_sequence_loop(self, node: NodeProto, label: str) -> None:
+        loop = self.prepared.sequence_loops[node.output[0]]
+        sources = tuple(_bound(self._read_ref(name, label)) for name in loop.sources)
+        limit = _bound(self._read_ref(node.input[0], label))
+        condition = self._read_ref(node.input[1], label)
+        guard = f"{condition.expr}[0] && " if condition else ""
+        count = self.names.assign("trip_count", fallback="count")
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        self._emit(
+            (
+                "{",
+                f"size_t {count} = 0;",
+                f"if ({guard}{limit.expr}[0] > 0) {{",
+                f"    if ((uint64_t){limit.expr}[0] > SIZE_MAX) return {status};",
+                f"    {count} = (size_t){limit.expr}[0];",
+                "}",
+            ),
+            label,
+        )
+        for ref in sources:
+            if not self.prepared.views[ref.name].singleton:
+                self._emit(
+                    (f"if ({count} > {ref.expr}->count) return {status};",), label
+                )
+        refs = [limit, *sources]
+        if condition:
+            refs.append(condition)
+        for name, initial in zip(node.output, loop.prefixes, strict=True):
+            result = _bound(self._write_ref(name))
+            prefix = _bound(self._read_ref(initial, label)) if initial else None
+            if prefix:
+                refs.append(prefix)
+            refs.append(result)
+            self._emit_map_result(sources, result, count, prefix, label)
+        self._emit(("}",), label)
+        self.referenced.update(t.expr for t in refs)
+        self.buffer_uses.append(tuple(t.expr for t in refs))
+
     def _emit_map(
         self, inputs: tuple[TensorRef, ...], outputs: tuple[TensorRef, ...], label: str
     ) -> None:
@@ -694,34 +761,58 @@ class _ProgramBuilder:
                     (f"if ({ref.expr}->count != {count}) return {status};",), label
                 )
         for out in outputs:
-            target = views[out.name]
-            action = target.action
-            assert action is not None
-            args = tuple(inputs[i] for i in action.operands)
-            specs = tuple(views[t.name] for t in args)
-            if action.op == "Identity":
-                if specs[0].singleton:
-                    self._emit(
-                        (
-                            f"if (!{out.expr}) return {status};",
-                            f"{out.expr}->items = NULL;",
-                            f"{out.expr}->count = {count};",
-                            f"{out.expr}->repeat = {args[0].expr}->items[0];",
-                            f"{out.expr}->present = 1;",
-                        ),
-                        label,
-                    )
-                else:
-                    self._emit(
-                        transfer_sequence(args[0].expr, out.expr, True, status), label
-                    )
-            else:
-                symbol = self._storage_symbol("map", out.name)
-                self.functions[symbol] = CFunction(
-                    symbol, map_kernel(symbol, target, specs)
+            self._emit_map_result(inputs, out, count, None, label)
+
+    def _emit_map_result(
+        self,
+        inputs: tuple[TensorRef, ...],
+        out: TensorRef,
+        count: str,
+        prefix: TensorRef | None,
+        label: str,
+    ) -> None:
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        views = self.prepared.views
+        target = views[out.name]
+        action = target.action
+        assert action is not None
+        args = tuple(inputs[i] for i in action.operands)
+        specs = tuple(views[t.name] for t in args)
+        if action.op == "Identity":
+            destination = out.expr
+            self._emit((f"if (!{out.expr}) return {status};",), label)
+            if prefix:
+                self._emit(
+                    transfer_sequence(prefix.expr, out.expr, True, status), label
                 )
-                params = ", ".join((out.expr, count, *(t.expr for t in args)))
-                self._emit((f"if ({symbol}({params})) return {status};",), label)
+                destination = f"({out.expr}+1)"
+            item = args[0].expr
+            if specs[0].singleton:
+                self._emit(
+                    (
+                        f"{destination}->items = NULL;",
+                        f"{destination}->repeat = {item}->items[0];",
+                    ),
+                    label,
+                )
+            else:
+                self._emit((f"{destination}->items = {item}->items;",), label)
+            self._emit(
+                (f"{destination}->count = {count};", f"{destination}->present = 1;"),
+                label,
+            )
+            return
+        symbol = self._storage_symbol("map", out.name)
+        self.functions[symbol] = CFunction(symbol, map_kernel(symbol, target, specs))
+        params = ", ".join(
+            (
+                out.expr,
+                count,
+                prefix.expr if prefix else "NULL",
+                *(t.expr for t in args),
+            )
+        )
+        self._emit((f"if ({symbol}({params})) return {status};",), label)
 
     def _emit_view(
         self,
@@ -735,6 +826,17 @@ class _ProgramBuilder:
         buffers = tuple(ref.expr for ref in (*inputs, result) if ref is not None)
         self.referenced.update(buffers)
         self.buffer_uses.append(buffers)
+        if node.op_type == "SequenceLength":
+            if result.shape or result.elem_type != TensorProto.INT64:
+                raise CompileError("SequenceLength must return a scalar int64.")
+            self._emit(
+                (
+                    f"if ({source.expr}->count > INT64_MAX) return {status};",
+                    f"{result.expr}[0] = (int64_t){source.expr}->count;",
+                ),
+                label,
+            )
+            return
         if node.op_type == "SequenceInsert":
             item = _bound(inputs[1])
             index = inputs[2] if len(inputs) > 2 else None
