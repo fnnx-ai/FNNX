@@ -29,6 +29,7 @@ from onnx.reference.ops.aionnxml._op_list import (
     _build_registered_operators as _ml_implementations,
 )
 
+from fnnx.extras.compilers.c.onnx.dtypes import E8M0
 from fnnx.extras.compilers.c.onnx.loader import (
     ML_DOMAIN,
     STANDARD_DOMAIN,
@@ -172,6 +173,17 @@ def _constant_inputs(
     domain = normalize_domain(node.domain)
     if _unsafe_to_evaluate(node):
         return None
+    # ONNX 1.22's E8M0 conversion rounds via float32 and treats saturated
+    # infinity as NaN. Keep the same schema-based conversion as runtime inputs.
+    if E8M0 is not None and domain == STANDARD_DOMAIN:
+        if node.op_type == "Cast" and any(
+            a.name == "to" and a.i == E8M0 for a in node.attribute
+        ):
+            return None
+        if node.op_type == "CastLike" and len(node.input) == 2:
+            target = constants.get(node.input[1])
+            if target is not None and target.data_type == E8M0:
+                return None
     opset_version = opsets.get(domain)
     if opset_version is None or not evaluator_is_version_faithful(
         domain, node.op_type, opset_version

@@ -11,6 +11,7 @@ from onnx import ModelProto, NodeProto, TensorProto as T, defs, helper, numpy_he
 from fnnx.extras.compilers.c import CompileError, compile_bundle, compile_onnx, harness
 from fnnx.extras.compilers.c.onnx.dtypes import (
     BINARY_FORMATS,
+    E8M0,
     HALF_TYPES,
     STORAGE_TYPES,
     SUBBYTE_INTS,
@@ -375,7 +376,7 @@ def test_matrix_product_rounds_at_the_scale_precision(
     defs.onnx_opset_version() < 25, reason="2-bit grids require opset 25"
 )
 @pytest.mark.parametrize(
-    "grid", sorted(t for t in STORAGE_TYPES if element_bits(t) <= 8)
+    "grid", sorted(t for t in STORAGE_TYPES if element_bits(t) <= 8 and t != E8M0)
 )
 @pytest.mark.parametrize("scalar", [T.FLOAT16, T.BFLOAT16, T.FLOAT])
 def test_affine_quantization_matches_reference_for_varied_scales(

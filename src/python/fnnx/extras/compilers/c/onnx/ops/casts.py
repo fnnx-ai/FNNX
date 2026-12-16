@@ -8,6 +8,7 @@ from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
     BINARY_FORMATS,
     C_TYPES,
+    E8M0,
     FLOAT_TYPES,
     SUBBYTE_INTS,
     STORAGE_TYPES,
@@ -45,7 +46,7 @@ _WIDE_INTS = {
 def _wide_input(conversions: Conversions, elem_type: int) -> str:
     # Preserve a sticky low bit while fitting the magnitude into a double.
     # Otherwise an integer one unit either side of a tie can round twice.
-    name = f"{conversions.prefix}_bf16_integer"
+    name = f"{conversions.prefix}_wide_integer"
     conversions.helpers.append(
         CFunction(
             name,
@@ -98,34 +99,70 @@ def _checked_integer_cast(context: NodeContext) -> NodeEmission:
     )
 
 
+def _encode_e8m0(context: NodeContext, saturate: bool) -> CFunction:
+    mode = context.string_attribute("round_mode")
+    if mode not in ("up", "down", "nearest"):
+        raise CompileError(f"Node `{context.label}`: invalid E8M0 round_mode `{mode}`.")
+    name = f"{context.prefix}_encode_e8m0_{mode}" + ("_sat" if saturate else "")
+    # frexp returns a significand in [0.5, 1). The halfway point between
+    # consecutive powers of two is 0.75, and ONNX resolves ties upwards.
+    rounding = {
+        "up": " + (fraction > 0.5)",
+        "nearest": " + (fraction >= 0.75)",
+        "down": "",
+    }[mode]
+    fraction = "double fraction = " if rounding else "(void)"
+    return CFunction(
+        name,
+        f"""static uint8_t {name}(double value)
+{{
+    int exponent;
+    if (!(value >= 0.0)) return 255u;
+    if (value < ldexp(1.0, -127)) return {0 if saturate else 255}u;
+    if (value > ldexp(1.0, 127)) return {254 if saturate else 255}u;
+    {fraction}frexp(value, &exponent);
+    return (uint8_t)(exponent + 126{rounding});
+}}""",
+    )
+
+
 def _cast(context: NodeContext) -> NodeEmission:
     source = context.require_input(0)
     result = context.require_output(0)
     if source.elem_type == result.elem_type:
         return copy_tensor(source, result)
-    if source.elem_type in BINARY_FORMATS and result.elem_type in _NATIVE_INTS:
+    reduced_float = source.elem_type in BINARY_FORMATS or source.elem_type == E8M0
+    if reduced_float and result.elem_type in _NATIVE_INTS:
         return _checked_integer_cast(context)
     conversions = Conversions(context.prefix)
     value = conversions.read(source.elem_type, "x0")
-    if result.elem_type == TensorProto.BFLOAT16 and source.elem_type in _WIDE_INTS:
+    if (
+        result.elem_type in (TensorProto.BFLOAT16, E8M0)
+        and source.elem_type in _WIDE_INTS
+    ):
         value = _wide_input(conversions, source.elem_type)
     variant = ""
     if result.elem_type == TensorProto.BOOL:
         value = f"({value} != 0)"
         variant = "_to_bool"
     if result.elem_type in SUBBYTE_INTS and (
-        source.elem_type in FLOAT_TYPES or source.elem_type in BINARY_FORMATS
+        source.elem_type in FLOAT_TYPES or reduced_float
     ):
         # Reduce to a representable signed remainder before truncating to integer.
         width, _ = SUBBYTE_INTS[result.elem_type]
         value = f"(isfinite({value}) ? (int)fmod({value}, {1 << width}.0) : 0)"
     fmt = BINARY_FORMATS.get(result.elem_type)
-    saturate = (
-        fmt is not None and fmt.bits == 8 and bool(context.attribute("saturate", 1))
-    )
+    is_float8 = result.elem_type == E8M0 or (fmt is not None and fmt.bits == 8)
+    saturate = is_float8 and bool(context.attribute("saturate", 1))
     if saturate:
         variant = "_sat"
-    expression = conversions.write(result.elem_type, value, saturate=saturate)
+    if result.elem_type == E8M0:
+        encode = _encode_e8m0(context, saturate)
+        conversions.helpers.append(encode)
+        variant += "_" + context.string_attribute("round_mode")
+        expression = f"{encode.name}({value})"
+    else:
+        expression = conversions.write(result.elem_type, value, saturate=saturate)
     if source.elem_type in STORAGE_TYPES or result.elem_type in STORAGE_TYPES:
         # Multiple distinct encodings share the same C storage type.
         variant += f"_{element_type_name(source.elem_type)}_{element_type_name(result.elem_type)}".lower()

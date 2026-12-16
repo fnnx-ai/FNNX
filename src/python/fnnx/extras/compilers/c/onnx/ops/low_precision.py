@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 from fnnx.extras.compilers.c.onnx.dtypes import (
     BINARY_FORMATS,
+    E8M0,
     SUBBYTE_INTS,
     c_type,
     element_type_name,
@@ -21,7 +22,7 @@ class Conversions:
     helpers: list[CFunction] = field(default_factory=list, init=False)
 
     def read(self, elem_type: int, value: str) -> str:
-        if elem_type in BINARY_FORMATS:
+        if elem_type in BINARY_FORMATS or elem_type == E8M0:
             decode = _decoder(self.prefix, elem_type)
             self.helpers.append(decode)
             return f"{decode.name}({value})"
@@ -48,8 +49,16 @@ class Conversions:
 
 
 def _decoder(prefix: str, elem_type: int) -> CFunction:
-    fmt = BINARY_FORMATS[elem_type]
     name = f"{prefix}_decode_{element_type_name(elem_type).lower()}"
+    if elem_type == E8M0:
+        return CFunction(
+            name,
+            f"""static double {name}(uint8_t bits)
+{{
+    return bits == 255u ? NAN : ldexp(1.0, (int)bits - 127);
+}}""",
+        )
+    fmt = BINARY_FORMATS[elem_type]
     sign = 1 << (fmt.bits - 1)
     unit = 1 << fmt.fraction
     special = ""

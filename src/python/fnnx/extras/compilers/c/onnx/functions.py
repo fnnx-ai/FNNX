@@ -274,6 +274,13 @@ def _body_model(
         [_resolved(entry, attributes, omitted) for entry in body.node],
         {name for name, _ in outputs},
     )
+    # ONNX 1.22 expands CastLike without forwarding its E8M0 rounding mode.
+    if node.op_type == "CastLike" and "round_mode" in attributes:
+        for entry in nodes:
+            if entry.op_type == "Cast" and all(
+                a.name != "round_mode" for a in entry.attribute
+            ):
+                entry.attribute.append(attributes["round_mode"])
     initializers = []
     for formal, index in inputs:
         value = values.get(index)

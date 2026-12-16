@@ -71,6 +71,14 @@ STORAGE_TYPES = {
     code: "uint16_t" if fmt.bits == 16 else "uint8_t"
     for code, fmt in BINARY_FORMATS.items()
 } | dict.fromkeys(SUBBYTE_INTS, "uint8_t")
+# E8M0 stores only an unsigned exponent. It can act as a scale in
+# QuantizeLinear and DequantizeLinear, never as the quantized grid.
+E8M0: int | None = getattr(TensorProto, "FLOAT8E8M0", None)
+if E8M0 is not None and helper.tensor_dtype_to_np_dtype(E8M0).name.startswith(
+    "float8_e8m0"
+):
+    STORAGE_TYPES[E8M0] = "uint8_t"
+
 _STORAGE_OPS = frozenset(
     {
         "BitCast",
