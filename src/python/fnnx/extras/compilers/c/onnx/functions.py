@@ -23,6 +23,7 @@ import onnx.defs
 from onnx import (
     AttributeProto,
     FunctionProto,
+    GraphProto,
     ModelProto,
     NodeProto,
     TensorProto,
@@ -32,6 +33,7 @@ from onnx import (
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.frontend import PreparedModel, prepare_model
+from fnnx.extras.compilers.c.onnx.kernels import TensorRef
 from fnnx.extras.compilers.c.onnx.loader import (
     LoadedModel,
     display_domain,
@@ -68,6 +70,34 @@ class Expansion(Binding):
     """The same body once the frontend has made it static."""
 
     prepared: PreparedModel
+
+
+def expand_subgraph(
+    graph: GraphProto,
+    captures: Sequence[TensorRef],
+    opsets: dict[str, int],
+    constants: Mapping[str, TensorProto],
+) -> Expansion:
+    """Prepare a scoped graph with explicit bindings for its lexical captures."""
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid(d, v) for d, v in opsets.items()],
+    )
+    for ref in captures:
+        if ref.name in constants:
+            model.graph.initializer.append(constants[ref.name])
+        else:
+            model.graph.input.append(
+                helper.make_tensor_value_info(ref.name, ref.elem_type, ref.shape)
+            )
+    prepared = prepare_model(LoadedModel(model, opsets))
+    if prepared.class_labels:
+        raise CompileError("Subgraphs cannot produce label maps.")
+    return Expansion(
+        inputs=tuple((ref.name, i) for i, ref in enumerate(captures)),
+        outputs=tuple((out.name, i) for i, out in enumerate(graph.output)),
+        prepared=prepared,
+    )
 
 
 def function_body(

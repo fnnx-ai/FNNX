@@ -345,11 +345,11 @@ def outer_scope_names(node: NodeProto) -> set[str]:
     """Names a node's subgraphs read from the enclosing graph."""
     names: set[str] = set()
     for subgraph in _subgraphs(node):
-        names |= _free_names(subgraph)
+        names |= free_names(subgraph)
     return names
 
 
-def _free_names(graph: GraphProto) -> set[str]:
+def free_names(graph: GraphProto) -> set[str]:
     bound = {entry.name for entry in graph.input} | {
         initializer.name for initializer in graph.initializer
     }

@@ -586,7 +586,7 @@ class ConstantFoldingTest(unittest.TestCase):
         )
 
     def test_subgraph_reading_a_runtime_value_keeps_the_node(self):
-        """An `If` whose branch reads a runtime tensor cannot be folded, so it is rejected."""
+        """An `If` reading a captured runtime tensor must retain the dependency."""
         passthrough = helper.make_graph(
             [helper.make_node("Identity", ["x"], ["t"])], "then", [], [_unshaped("t")]
         )
@@ -607,9 +607,11 @@ class ConstantFoldingTest(unittest.TestCase):
             opset=MAX_OPSET,
         )
 
-        with self.assertRaises(CompileError) as ctx:
-            _prepare(original)
-        self.assertIn("branch", str(ctx.exception))
+        prepared = _prepare(original)
+        self.assertEqual(_op_types(prepared), ["If"])
+        _assert_matches_reference(
+            self, original, prepared, {"x": np.array([3, 5], dtype=np.float32)}
+        )
 
     def test_initializers_left_unused_by_folding_are_dropped(self):
         original = _model(
@@ -1185,7 +1187,7 @@ class StaticVerificationTest(unittest.TestCase):
             _prepare(model)
         self.assertIn("sparse", str(ctx.exception))
 
-    def test_control_flow_that_survives_folding_is_rejected(self):
+    def test_control_flow_with_incompatible_output_shapes_is_rejected(self):
         model = _model(
             [
                 helper.make_node(
@@ -1194,7 +1196,7 @@ class StaticVerificationTest(unittest.TestCase):
                     ["y"],
                     name="branch",
                     then_branch=_constant_branch("then", [1.0]),
-                    else_branch=_constant_branch("else", [2.0]),
+                    else_branch=_constant_branch("else", [2.0, 3.0]),
                 )
             ],
             [_tensor("cond", TensorProto.BOOL, [])],

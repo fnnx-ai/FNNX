@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Container, Mapping
 
-from onnx import GraphProto, ModelProto, NodeProto, TypeProto
+from onnx import GraphProto, ModelProto, NodeProto, TensorProto, TypeProto
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
@@ -13,6 +14,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
     is_supported,
     supports_storage,
 )
+from fnnx.extras.compilers.c.onnx.folding import NONDETERMINISTIC_OPS
 from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
 from fnnx.extras.compilers.c.onnx.scan import MAX_SCAN_BODY_BYTES, MAX_SCAN_NODES
 from fnnx.extras.compilers.c.onnx.shapes import (
@@ -100,6 +102,32 @@ def _verify_node(
             "constant folding fixes; that shape then depends on input data, which the C "
             "compiler requires to be known at compile time."
         )
+    if node.op_type == "If":
+        predicate = types.get(node.input[0]) if len(node.input) == 1 else None
+        shape = static_shape(predicate)
+        branches = {a.name: a.g for a in node.attribute}
+        if (
+            predicate is None
+            or predicate.tensor_type.elem_type != TensorProto.BOOL
+            or shape is None
+            or math.prod(shape) != 1
+            or len(node.attribute) != 2
+            or set(branches) != {"then_branch", "else_branch"}
+            or any(
+                branch.input
+                or len(branch.output) != len(node.output)
+                or any(n.op_type in NONDETERMINISTIC_OPS for n in branch.node)
+                for branch in branches.values()
+            )
+            or not node.output
+            or any(static_shape(types.get(name)) is None for name in node.output)
+        ):
+            raise CompileError(
+                f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
+                "op `If`, which requires a single boolean and deterministic branches "
+                "with matching fixed tensor outputs."
+            )
+        return
     if node.op_type == "Scan":
         raise CompileError(
             f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "

@@ -83,6 +83,7 @@ _STORAGE_OPS = frozenset(
         "Gather",
         "GatherElements",
         "Identity",
+        "If",
         "QLinearMatMul",
         "QuantizeLinear",
         "Reshape",

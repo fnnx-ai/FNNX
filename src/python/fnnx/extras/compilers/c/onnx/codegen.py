@@ -16,10 +16,12 @@ from fnnx.extras.compilers.c.onnx.emit import (
     UniqueNames,
     sanitize_identifier,
 )
+from fnnx.extras.compilers.c.onnx.folding import free_names, outer_scope_names
 from fnnx.extras.compilers.c.onnx.frontend import PreparedModel
 from fnnx.extras.compilers.c.onnx.functions import (
     MAX_EXPANSION_DEPTH,
     Expansion,
+    expand_subgraph,
     expand_function,
 )
 from fnnx.extras.compilers.c.onnx.kernels import (
@@ -354,6 +356,8 @@ class _ProgramBuilder:
         buffer already holds those bytes.
         """
         referenced = {name for node in self.graph.node for name in node.input if name}
+        for node in self.graph.node:
+            referenced.update(outer_scope_names(node))
         referenced |= {entry.name for entry in self.graph.output}
         for initializer in self.graph.initializer:
             if initializer.name not in referenced or initializer.name in self.slots:
@@ -429,6 +433,9 @@ class _ProgramBuilder:
             )
         inputs = tuple(self._read_ref(name, label) for name in node.input)
         outputs = tuple(self._write_ref(name) for name in node.output)
+        if domain == "" and node.op_type == "If":
+            self._emit_if(node, _bound(inputs[0]), outputs, label)
+            return
         spec = KERNELS.select(domain, node.op_type, opset_version)
         if spec is not None:
             self._emit_kernel(spec, node, domain, opset_version, inputs, outputs, label)
@@ -436,6 +443,34 @@ class _ProgramBuilder:
             raise KERNELS.unsupported_op_error(
                 domain, node.op_type, opset_version, node_name=label
             )
+
+    def _emit_if(
+        self,
+        node: NodeProto,
+        condition: TensorRef,
+        outputs: tuple[TensorRef | None, ...],
+        label: str,
+    ) -> None:
+        if self.depth >= MAX_EXPANSION_DEPTH:
+            raise CompileError(f"Node `{label}`: too many nested control-flow bodies.")
+        self.referenced.add(condition.expr)
+        self.buffer_uses.append((condition.expr,))
+        self._emit((f"if ({condition.expr}[0]) {{",), label)
+        branches = {a.name: a.g for a in node.attribute}
+        for key in ("then_branch", "else_branch"):
+            if key == "else_branch":
+                self._emit(("} else {",), label)
+            graph = branches[key]
+            names = sorted(free_names(graph))
+            captures = tuple(_bound(self._read_ref(name, label)) for name in names)
+            try:
+                expansion = expand_subgraph(
+                    graph, captures, self.prepared.opsets, self.constants
+                )
+                self._emit_expansion(expansion, captures, outputs, label)
+            except CompileError as error:
+                raise CompileError(f"Node `{label}`, {key}: {error}") from error
+        self._emit(("}",), label)
 
     def _emit_kernel(
         self,
