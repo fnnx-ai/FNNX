@@ -53,7 +53,9 @@ from fnnx.extras.compilers.c.onnx.folding import NONDETERMINISTIC_OPS  # noqa: E
 from fnnx.extras.compilers.c.onnx.kernels import KERNELS  # noqa: E402
 from fnnx.extras.compilers.c.onnx.loader import (  # noqa: E402
     ML_DOMAIN,
+    OPTIMIZER_DOMAIN,
     SUPPORTED_DOMAINS,
+    _OPTIMIZER_INPUT_GROUPS,
     display_domain,
     max_supported_opset,
     normalize_domain,
@@ -153,6 +155,9 @@ def _schemas() -> dict[tuple[str, str], Any]:
         (schema.domain, schema.name)
         for schema in onnx.defs.get_all_schemas_with_history()
         if schema.domain in SUPPORTED_DOMAINS
+        or (
+            schema.domain == OPTIMIZER_DOMAIN and schema.name in _OPTIMIZER_INPUT_GROUPS
+        )
     }
     return {
         (domain, op_type): onnx.defs.get_schema(

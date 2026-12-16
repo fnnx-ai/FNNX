@@ -707,5 +707,16 @@
       "disposition": "folding-or-graph-pass",
       "note": "Removed by the ZipMap graph pass, which promotes the probability tensor it reads to the graph output in its place and publishes its class labels as header metadata."
     }
+  },
+  "ai.onnx.preview.training": {
+    "Adagrad": {
+      "disposition": "native-kernel"
+    },
+    "Adam": {
+      "disposition": "native-kernel"
+    },
+    "Momentum": {
+      "disposition": "native-kernel"
+    }
   }
 }

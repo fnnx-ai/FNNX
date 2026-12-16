@@ -60,7 +60,7 @@ from fnnx.extras.compilers.c.onnx.functions import (  # noqa: E402
 )
 from fnnx.extras.compilers.c.onnx.kernels import KERNELS  # noqa: E402
 from fnnx.extras.compilers.c.onnx.loader import (  # noqa: E402
-    SUPPORTED_DOMAINS,
+    _model_domains,
     normalize_domain,
     resolve_opsets,
 )
@@ -188,7 +188,11 @@ def _classify(model: ModelProto) -> str | None:
     nodes = list(_nodes(graph))
     domains = {normalize_domain(imported.domain) for imported in model.opset_import}
     domains |= {normalize_domain(node.domain) for node in nodes}
-    if not domains <= set(SUPPORTED_DOMAINS):
+    try:
+        allowed = _model_domains(model)
+    except CompileError:
+        return "out-of-scope-domain"
+    if not domains <= set(allowed):
         return "out-of-scope-domain"
 
     infos = list(_value_infos(graph))

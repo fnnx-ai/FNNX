@@ -1,8 +1,4 @@
 {
-  "test_adagrad": "out-of-scope-domain",
-  "test_adagrad_multiple": "out-of-scope-domain",
-  "test_adam": "out-of-scope-domain",
-  "test_adam_multiple": "out-of-scope-domain",
   "test_bernoulli": "random-op",
   "test_bernoulli_double": "random-op",
   "test_bernoulli_double_expanded": "random-op",
@@ -19,9 +15,6 @@
   "test_image_decoder_decode_tiff_rgb": "external-codec",
   "test_image_decoder_decode_webp_rgb": "external-codec",
   "test_maxunpool_export_with_output_shape": "data-dependent-shape",
-  "test_momentum": "out-of-scope-domain",
-  "test_momentum_multiple": "out-of-scope-domain",
-  "test_nesterov_momentum": "out-of-scope-domain",
   "test_training_dropout": "random-op",
   "test_training_dropout_default": "random-op",
   "test_training_dropout_default_mask": "random-op",
