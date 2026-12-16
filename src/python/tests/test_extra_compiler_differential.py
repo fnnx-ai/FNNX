@@ -47,6 +47,7 @@ from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
 from fnnx.extras.compilers.c.onnx.dtypes import (  # noqa: E402
     C_TYPES,
     FLOAT_TYPES,
+    HALF_TYPES,
     UNSIGNED_TYPES,
     c_type,
     element_size,
@@ -174,6 +175,7 @@ class Variant:
     versions: tuple[int, ...] | None = None
     elem_types: tuple[int, ...] | None = None
     outputs: int = 1
+    output_shape: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -199,6 +201,7 @@ class Sweep:
     type_operand: int = 0
     operand_types: Mapping[int, int] = field(default_factory=dict)
     constant_operands: tuple[int, ...] = ()
+    storage_types: frozenset[int] = frozenset()
     equivalent_model: Callable[[Case], ModelProto] | None = None
     oracle: Callable[[ModelProto, Mapping[str, Any]], list[Any]] | None = None
 
@@ -2666,6 +2669,26 @@ _PAD_VARIANTS = _typed_at(
         ),
     ),
     "wide",
+)
+
+_RANGE_VARIANTS = (
+    Variant("ascending", ((), (), ()), values={0: -9, 1: 7, 2: 3}, output_shape=(6,)),
+    Variant(
+        "descending", ((), (), ()), values={0: 12, 1: -3, 2: -5}, output_shape=(3,)
+    ),
+    Variant("empty", ((), (), ()), values={0: 2, 1: 8, 2: -1}, output_shape=(0,)),
+    *(
+        Variant(
+            f"stash_{numpy_dtype_name(stash)}",
+            ((), (), ()),
+            {"stash_type": stash},
+            values={0: 4096, 1: 4128, 2: 0.5},
+            versions=(27,),
+            elem_types=tuple(sorted(HALF_TYPES)),
+            output_shape=(64,),
+        )
+        for stash in sorted(FLOAT_TYPES)
+    ),
 )
 
 # OneHot's depth is the extent of the axis it inserts, so it is an initializer; the two
@@ -6178,6 +6201,7 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         operand_types={1: TensorProto.INT64, 3: TensorProto.INT64},
         constant_operands=(1, 3),
     ),
+    ("", "Range"): Sweep(Kind.POINTWISE, _RANGE_VARIANTS, storage_types=HALF_TYPES),
     ("", "OneHot"): Sweep(
         Kind.POINTWISE,
         _ONE_HOT_VARIANTS,
@@ -6447,7 +6471,7 @@ def _cases() -> tuple[Case, ...]:
             continue
         for version in _faithful_revisions(domain, op_type):
             schema = get_schema(op_type, version, domain)
-            for elem_type in _swept_element_types(schema, sweep.type_operand):
+            for elem_type in _swept_element_types(schema, sweep):
                 cases.extend(
                     Case(domain, op_type, version, elem_type, sweep.kind, variant)
                     for variant in sweep.variants
@@ -6466,15 +6490,18 @@ def _variant_applies(
     return _schema_takes(schema, variant)
 
 
-def _swept_element_types(schema: OpSchema, operand: int) -> tuple[int, ...]:
+def _swept_element_types(schema: OpSchema, sweep: Sweep) -> tuple[int, ...]:
     """Element types the schema allows for the sweep's type operand and the compiler supports.
 
     Read off the schema's type constraints rather than listed by hand, so a dtype ONNX adds
     to an op is swept from the moment the installed package defines it.
     """
-    allowed = _allowed_type_strings(schema, operand)
+    allowed = _allowed_type_strings(schema, sweep.type_operand)
+    supported = C_TYPES.keys() | sweep.storage_types
     return tuple(
-        elem_type for elem_type in sorted(C_TYPES) if _type_string(elem_type) in allowed
+        elem_type
+        for elem_type in sorted(supported)
+        if _type_string(elem_type) in allowed
     )
 
 
@@ -6516,8 +6543,8 @@ def _schema_takes(schema: OpSchema, variant: Variant) -> bool:
 def _model(case: Case) -> ModelProto:
     """A single-node model importing exactly the opset the case's kernel revision claims.
 
-    The output carries no declared type: shape inference derives it, so the generated model
-    states nothing about the op's result that could disagree with the oracle.
+    Shape inference derives the result unless a runtime operand determines its shape.
+    For those cases the checked output contract is part of the variant.
     """
     names = [
         "" if shape is None else f"in{index}"
@@ -6543,7 +6570,14 @@ def _model(case: Case) -> ModelProto:
             for index, (name, shape) in enumerate(zip(names, case.variant.shapes))
             if shape is not None and index not in constants
         ],
-        [helper.make_empty_tensor_value_info(name) for name in results],
+        [
+            helper.make_empty_tensor_value_info(name)
+            if case.variant.output_shape is None
+            else helper.make_tensor_value_info(
+                name, case.elem_type, case.variant.output_shape
+            )
+            for name in results
+        ],
         initializer=[
             numpy_helper.from_array(_operand(case, index, shape), name)
             for index, (name, shape) in enumerate(zip(names, case.variant.shapes))
