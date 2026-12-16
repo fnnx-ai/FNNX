@@ -151,6 +151,7 @@ _CHECKED_LAYOUTS = frozenset(
         "Tile",
         "TopK",
         "OneHot",
+        "Range",
         "AffineGrid",
         "Col2Im",
         "DFT",

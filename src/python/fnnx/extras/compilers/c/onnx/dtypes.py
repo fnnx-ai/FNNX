@@ -142,6 +142,7 @@ _REDUCED_FORMATS = {
     "Conv": HALF_TYPES,
     "LinearAttention": HALF_TYPES,
     "MatMul": HALF_TYPES,
+    "Range": HALF_TYPES,
     "Softmax": HALF_TYPES,
 }
 
