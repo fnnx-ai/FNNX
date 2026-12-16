@@ -211,3 +211,66 @@ def test_nms_static_limit_bounds_capacity(tmp_path: Path) -> None:
     del model.graph.input[2]
     artifact = compile_onnx(model, tmp_path)
     assert artifact.report["entrypoint"]["outputs"][0]["shape"] == [18, 3]
+
+
+@pytest.mark.parametrize("sorted_flag", [0, 1])
+@pytest.mark.parametrize("axis", [0, 1, -1])
+def test_unique_slice_order_and_optional_outputs(
+    tmp_path: Path, axis: int, sorted_flag: int
+) -> None:
+    shape = [4, 4, 4]
+    outputs = ["y", "indices", "inverse", "counts"]
+    model = _model(
+        [helper.make_node("Unique", ["x"], outputs, axis=axis, sorted=sorted_flag)],
+        [_tensor("x", TensorProto.INT32, shape)],
+        [helper.make_empty_tensor_value_info(name) for name in outputs],
+    )
+    artifact = compile_onnx(model, tmp_path)
+    assert [
+        entry.get("length_axis") for entry in artifact.report["entrypoint"]["outputs"]
+    ] == [axis % 3, 0, None, 0]
+    compiled = artifact.load()
+    x = np.arange(64, dtype=np.int32).reshape(shape)
+    for slices in ([2, 0, 2, 3], [3, 3, 3, 3], [3, 2, 0, 1]):
+        data = np.take(x, slices, axis=axis)
+        result = compiled.run(x=data)
+        y, indices, inverse, counts = np.unique(
+            data, axis=axis, return_index=True, return_inverse=True, return_counts=True
+        )
+        order = np.arange(indices.size) if sorted_flag else np.argsort(indices)
+        np.testing.assert_array_equal(result["y"], np.take(y, order, axis=axis))
+        np.testing.assert_array_equal(result["indices"], indices[order])
+        np.testing.assert_array_equal(result["counts"], counts[order])
+        np.testing.assert_array_equal(
+            result["inverse"], np.argsort(order)[inverse.reshape(-1)]
+        )
+
+
+def test_unique_omitted_outputs_and_mixed_lengths(tmp_path: Path) -> None:
+    model = _model(
+        [helper.make_node("Unique", ["x"], ["y", "", "", "counts"], sorted=0)],
+        [_tensor("x", TensorProto.INT64, [6])],
+        [
+            _tensor("y", TensorProto.INT64, [None]),
+            _tensor("counts", TensorProto.INT64, [2]),
+        ],
+    )
+    compiled = compile_onnx(model, tmp_path).load()
+    result = compiled.run(x=np.array([5, 5, 3, 3, 5, 5], dtype=np.int64))
+    np.testing.assert_array_equal(result["y"], [5, 3])
+    np.testing.assert_array_equal(result["counts"], [4, 2])
+    with pytest.raises(HarnessError, match="status 1"):
+        compiled.run(x=np.arange(6, dtype=np.int64))
+
+
+def test_unique_rejects_conflicting_fixed_lengths(tmp_path: Path) -> None:
+    model = _model(
+        [helper.make_node("Unique", ["x"], ["y", "indices"])],
+        [_tensor("x", TensorProto.INT64, [6])],
+        [
+            _tensor("y", TensorProto.INT64, [2]),
+            _tensor("indices", TensorProto.INT64, [3]),
+        ],
+    )
+    with pytest.raises(CompileError, match="conflicting Unique"):
+        compile_onnx(model, tmp_path)

@@ -19,6 +19,7 @@ from fnnx.extras.compilers.c.onnx.shapes import (
 )
 
 Shape = tuple[int, ...]
+_BOUNDED_OUTPUT_OPS = frozenset({"NonZero", "Compress", "Unique", "NonMaxSuppression"})
 
 
 def selection_shape(node: NodeProto, source: Shape) -> tuple[Shape, int]:
@@ -38,6 +39,10 @@ def _capacities(
     source = inputs[0]
     if node.op_type == "NonZero":
         return (((len(source), math.prod(source)), 1),)
+    if node.op_type == "Unique":
+        shape, axis = selection_shape(node, source)
+        vector = (shape[axis],)
+        return ((shape, axis), (vector, 0), (vector, None), (vector, 0))
     if node.op_type == "Compress":
         shape, axis = selection_shape(node, source)
         if len(inputs) != 2 or len(inputs[1]) != 1:
@@ -81,11 +86,7 @@ def bound_outputs(graph: GraphProto) -> dict[str, int]:
     }
     axes: dict[str, int] = {}
     for node in graph.node:
-        if normalize_domain(node.domain) or node.op_type not in {
-            "NonZero",
-            "Compress",
-            "NonMaxSuppression",
-        }:
+        if normalize_domain(node.domain) or node.op_type not in _BOUNDED_OUTPUT_OPS:
             continue
         inputs = [
             operand
@@ -108,7 +109,7 @@ def bound_outputs(graph: GraphProto) -> dict[str, int]:
             capacity, axis = capacities[index]
             expected = (
                 types[node.input[0]].tensor_type.elem_type
-                if node.op_type == "Compress"
+                if index == 0 and node.op_type in {"Compress", "Unique"}
                 else TensorProto.INT64
             )
             shape, axis = _checked_shape(

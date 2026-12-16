@@ -6051,6 +6051,15 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         ),
         operand_types={2: TensorProto.INT64},
     ),
+    ("", "Unique"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant("flatten", ((4, 8),), outputs=4),
+            Variant("slices", ((2, 8, 3),), {"axis": -2}, outputs=4),
+            Variant("stable", ((32,),), {"sorted": 0}, outputs=4),
+            Variant("empty", ((0,),)),
+        ),
+    ),
     ("", "NonZero"): Sweep(
         Kind.POINTWISE,
         (Variant("matrix", ((4, 8),)), Variant("empty", ((3, 0),))),

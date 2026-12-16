@@ -31,5 +31,6 @@ from fnnx.extras.compilers.c.onnx.ops import (  # noqa: F401
     svm,
     tfidf,
     tree,
+    unique,
     views,
 )
