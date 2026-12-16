@@ -211,8 +211,11 @@ def test_a_cast_kernel_is_emitted_per_target_type(tmp_path):
 
     report, header = _compile(model, tmp_path)
 
-    assert len(set(_kernels(report, "cast"))) == 2
-    assert "(int16_t)x0" in header and "(int32_t)x0" in header
+    narrow, wide = _kernels(report, "checked_cast")
+    assert narrow != wide
+    assert header.count(f"if ({narrow}(") == 1
+    assert header.count(f"if ({wide}(") == 2
+    assert "(int16_t)value" in header and "(int32_t)value" in header
 
 
 @requires_c_compiler
@@ -5131,7 +5134,8 @@ def test_every_transform_of_one_element_type_shares_a_kernel(tmp_path):
 
     report, header = _compile(model, tmp_path)
 
-    (kernel,) = _kernels(report, "dft")
+    reverse, kernel = _kernels(report, "dft")
+    assert header.count(f"static size_t {reverse}(") == 1
     assert header.count(f"static void {kernel}(") == 1
     # The call sites, told from the definition by the indent their arguments carry.
     assert header.count(f"{kernel}(\n        ") == 3
