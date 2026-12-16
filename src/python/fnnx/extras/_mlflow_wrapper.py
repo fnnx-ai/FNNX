@@ -13,6 +13,7 @@ import os
 import sys
 from typing import Any
 
+from fnnx.utils import to_thread
 from fnnx.variants.pyfunc import PyFunc
 
 
@@ -159,4 +160,6 @@ class MLflowModel(PyFunc):
     async def compute_async(
         self, inputs: dict[str, Any], dynamic_attributes: dict[str, str]
     ) -> dict[str, Any]:
-        return self.compute(inputs, dynamic_attributes)
+        return await to_thread(
+            self.fnnx_context.executor, self.compute, inputs, dynamic_attributes
+        )

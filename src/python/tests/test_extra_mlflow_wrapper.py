@@ -6,12 +6,15 @@ model object so the wrapper's input assembly / param passing / output
 normalization logic can be exercised without an actual mlflow install.
 """
 
+import asyncio
+from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import os
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import warnings
 from typing import cast
@@ -32,9 +35,11 @@ class _FakeContext:
         values: dict,
         dirs: dict | None = None,
         accelerator: str = "cpu",
+        executor: Executor | None = None,
     ):
         self._values = values
         self._dirs = dirs or {}
+        self.executor = executor
         self.device_config = DeviceConfig(accelerator=accelerator, device_config=None)
 
     def get_value(self, key):
@@ -56,9 +61,13 @@ class _RecordingModel:
         return self.return_value
 
 
-def _make_wrapper(cfg: dict, model: _RecordingModel) -> MLflowModel:
+def _make_wrapper(
+    cfg: dict, model: object, executor: Executor | None = None
+) -> MLflowModel:
     """Construct an MLflowModel with a fake context and pre-assigned model."""
-    ctx = _FakeContext({"fnnx_mlflow": cfg}, dirs={cfg["model_dir"]: "/tmp/fake"})
+    ctx = _FakeContext(
+        {"fnnx_mlflow": cfg}, dirs={cfg["model_dir"]: "/tmp/fake"}, executor=executor
+    )
     wrapper = MLflowModel(cast(Context, ctx))
     wrapper._cfg = cfg
     wrapper.model = model  # type: ignore[assignment]
@@ -209,20 +218,74 @@ class TestParamPassing(unittest.TestCase):
         self.assertIsNone(model.calls[0]["params"])
 
 
-class TestComputeAsyncDelegates(unittest.TestCase):
-    def test_async_returns_sync_result(self):
-        import asyncio
+_PASSTHROUGH_CFG = {
+    "model_dir": "mlflow_model",
+    "input_mode": "passthrough",
+    "param_names": [],
+}
 
-        model = _RecordingModel(return_value=[1])
-        cfg = {
-            "model_dir": "mlflow_model",
-            "input_mode": "passthrough",
-            "param_names": [],
-        }
-        wrapper = _make_wrapper(cfg, model)
+# Upper bound for a blocked predict; only reached when the event loop is frozen.
+_RELEASE_TIMEOUT_S = 5.0
+
+
+class _HandshakeModel:
+    """Predicts only after a coroutine on the event loop releases it."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        started: asyncio.Event,
+        released: threading.Event,
+    ) -> None:
+        self._loop = loop
+        self._started = started
+        self._released = released
+
+    def predict(self, payload: object, params: dict | None = None) -> list[object]:
+        self._loop.call_soon_threadsafe(self._started.set)
+        if not self._released.wait(timeout=_RELEASE_TIMEOUT_S):
+            raise TimeoutError("predict blocked the event loop")
+        return [payload]
+
+
+class _FailingModel:
+    def predict(self, payload: object, params: dict | None = None) -> None:
+        raise ValueError("predict failed")
+
+
+class TestComputeAsync(unittest.TestCase):
+    def setUp(self) -> None:
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(self.executor.shutdown)
+
+    def test_event_loop_runs_while_predict_runs(self) -> None:
+        async def scenario() -> dict:
+            started = asyncio.Event()
+            released = threading.Event()
+            model = _HandshakeModel(asyncio.get_running_loop(), started, released)
+            wrapper = _make_wrapper(_PASSTHROUGH_CFG, model, self.executor)
+            task = asyncio.create_task(wrapper.compute_async({"data": "x"}, {}))
+            await started.wait()
+            released.set()
+            return await task
+
+        self.assertEqual(asyncio.run(scenario()), {"predictions": ["x"]})
+
+    def test_async_returns_sync_result(self) -> None:
+        wrapper = _make_wrapper(
+            _PASSTHROUGH_CFG, _RecordingModel(return_value=[1]), self.executor
+        )
 
         out = asyncio.run(wrapper.compute_async({"data": "x"}, {}))
+
+        self.assertEqual(out, wrapper.compute({"data": "x"}, {}))
         self.assertEqual(out, {"predictions": [1]})
+
+    def test_predict_exception_reaches_caller(self) -> None:
+        wrapper = _make_wrapper(_PASSTHROUGH_CFG, _FailingModel(), self.executor)
+
+        with self.assertRaisesRegex(ValueError, "predict failed"):
+            asyncio.run(wrapper.compute_async({"data": "x"}, {}))
 
 
 class TestToJsonable(unittest.TestCase):
