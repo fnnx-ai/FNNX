@@ -24,7 +24,10 @@ class Index:
             return f"int64_t {name} = {value};"
         check = ""
         if self.offset > 0:
-            check = f"if (i > (uint64_t)(INT64_MAX - {value})) return 1;\n            "
+            check = (
+                f"const uint64_t {name}_index = i;\n            "
+                f"if ({name}_index > (uint64_t)(INT64_MAX - {value})) return 1;\n            "
+            )
         return f"{check}int64_t {name} = (int64_t)i + {value};"
 
 

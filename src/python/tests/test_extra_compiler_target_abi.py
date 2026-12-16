@@ -10,6 +10,7 @@ pytest.importorskip("onnx")
 from onnx import TensorProto, helper
 
 from fnnx.extras.compilers.c import compile_onnx, harness
+from fnnx.extras.compilers.c.onnx.loop_slices import Index
 from fnnx.extras.compilers.c.sequence_view import (
     SequenceBuffer,
     SequencePart,
@@ -106,3 +107,27 @@ def test_32bit_target_rejects_an_unrepresentable_byte_count(
     proc = subprocess.run([*target, str(header)], capture_output=True)
     assert proc.returncode != 0
     assert b"_fits_size_t" in proc.stderr
+
+
+def test_slice_offsets_are_checked_without_narrow_size_t_comparisons(
+    tmp_path: Path,
+) -> None:
+    command = _compiler(True)
+    source = tmp_path / "bounds.c"
+    source.write_text(
+        f"""
+#include <stdint.h>
+#include <stddef.h>
+
+int bounds(size_t i, int64_t *a, int64_t *b)
+{{
+    {Index(1).assign("first")}
+    {Index(2**63 - 1).assign("last")}
+    *a = first;
+    *b = last;
+    return 0;
+}}
+""",
+        encoding="ascii",
+    )
+    subprocess.run([*command, str(source)], check=True)
