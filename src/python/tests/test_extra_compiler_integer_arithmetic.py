@@ -139,6 +139,49 @@ def test_checked_integer_broadcast_and_mixed_power(tmp_path: Path) -> None:
     np.testing.assert_array_equal(native.run(inputs)["q"], [2, -2])
 
 
+@pytest.mark.parametrize("name", ["int32", "uint32", "int64", "uint64"])
+def test_integer_matrix_products_keep_low_bits_and_endpoints(
+    tmp_path: Path, name: str
+) -> None:
+    dtype = np.dtype(name)
+    info = np.iinfo(dtype)
+    a = np.array([[info.max, info.max - 2], [info.min, info.min + 3]], dtype)
+    b = np.array([[1, 2], [0, info.max]], dtype)
+    bias = np.array([info.min + 1, 7], dtype)
+    nodes = [
+        helper.make_node("MatMul", ["a", "b"], ["matmul"]),
+        helper.make_node("Gemm", ["a", "b"], ["gemm"]),
+        helper.make_node("Gemm", ["a", "b", "bias"], ["scaled"], alpha=3.0, beta=-2.0),
+    ]
+    outputs = dict.fromkeys(
+        ("matmul", "gemm", "scaled"), helper.np_dtype_to_tensor_dtype(dtype)
+    )
+    inputs = {"a": a, "b": b, "bias": bias}
+    native = _compile(tmp_path, nodes, inputs, outputs, (2, 2))
+    actual = native.run(inputs)
+    exact = a.astype(object) @ b.astype(object)
+    scaled = 3 * exact - 2 * bias.astype(object)
+    for result, values in (("gemm", exact), ("matmul", exact), ("scaled", scaled)):
+        expected = np.array([_wrapped(v, dtype) for v in values.flat], dtype).reshape(
+            2, 2
+        )
+        np.testing.assert_array_equal(actual[result], expected)
+
+
+@pytest.mark.parametrize("alpha", [1.5, np.inf, np.nan])
+def test_fractional_integer_gemm_guards_truncation(
+    tmp_path: Path, alpha: float
+) -> None:
+    inputs = {"a": np.array([[2**31 - 1]], np.int32), "b": np.ones((1, 1), np.int32)}
+    nodes = [helper.make_node("Gemm", ["a", "b"], ["out"], alpha=alpha)]
+    native = _compile(tmp_path, nodes, inputs, {"out": T.INT32}, (1, 1))
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(inputs)
+    if np.isfinite(alpha):
+        inputs["a"].fill(-7)
+        np.testing.assert_array_equal(native.run(inputs)["out"], [[-10]])
+
+
 _SANITIZE = "-fsanitize=undefined,float-cast-overflow"
 
 
@@ -177,3 +220,8 @@ if __name__ == "__main__":
         for dtype_name in ("int32", "int64", "uint16"):
             test_integer_pointwise_endpoints(directory, dtype_name)
         test_checked_integer_broadcast_and_mixed_power(directory)
+        for dtype_name in ("int32", "uint32", "int64", "uint64"):
+            test_integer_matrix_products_keep_low_bits_and_endpoints(
+                directory, dtype_name
+            )
+        test_fractional_integer_gemm_guards_truncation(directory, 1.5)
