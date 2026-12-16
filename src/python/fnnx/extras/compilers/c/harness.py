@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -91,10 +92,52 @@ def load_compiled(
     except BaseException:
         _discard(build_dir)
         raise
-    # The library stays mapped once loaded, so the build directory only has to outlive the
-    # load itself; tying it to the model keeps the artifact directory free of build output.
     weakref.finalize(model, _discard, build_dir)
     return model
+
+
+class _MappedLibrary:
+    """Own the mapping across calls without keeping it alive in ctypes cycles."""
+
+    def __init__(self, path: Path) -> None:
+        self.native = ctypes.CDLL(str(path))
+        self.release = _release_on_collection(self)
+
+    def expose(self) -> ctypes.CDLL:
+        # Raw ABI users can retain pointers into the library without retaining
+        # their owner. Keep this explicit escape hatch mapped for process life.
+        if self.release is not None:
+            self.release.detach()
+        return self.native
+
+
+def _release_on_collection(
+    library: _MappedLibrary,
+) -> weakref.finalize[[], _MappedLibrary] | None:
+    # CPython keeps an OS loader reference after a CDLL dies. Unlinking
+    # the file alone therefore retains each compiled model's static arena.
+    if (
+        sys.implementation.name != "cpython"
+        or not sys.platform.startswith("linux")
+        or hasattr(ctypes.CDLL, "close")
+        or hasattr(ctypes.CDLL, "__del__")
+    ):
+        return None
+    try:
+        close = ctypes.CDLL(None)["dlclose"]
+    except (AttributeError, OSError):
+        return None
+    close.argtypes = [ctypes.c_void_p]
+    close.restype = ctypes.c_int
+    owner = weakref.ref(library)
+    handle = library.native._handle
+
+    def release() -> None:
+        # Live handles may still be called by other shutdown hooks.
+        if owner() is None:
+            close(handle)
+
+    return weakref.finalize(library, release)
 
 
 @dataclass(frozen=True)
@@ -156,7 +199,7 @@ class CompiledModel:
         self.report = dict(report)
         self.library_path = library_path
         try:
-            self._library = ctypes.CDLL(str(library_path))
+            self._mapping = _MappedLibrary(library_path)
         except OSError as error:
             raise HarnessError(
                 f"Could not load the built shared library `{library_path}`: {error}"
@@ -221,10 +264,14 @@ class CompiledModel:
             )
         return entry.run(_merge_inputs(inputs, named), dims or {})
 
+    @property
+    def _library(self) -> ctypes.CDLL:
+        return self._mapping.expose()
+
     def _bind(self, description: Mapping[str, Any], label: str) -> _Entrypoint:
         symbol = description["symbol"]
         try:
-            function = getattr(self._library, symbol)
+            function = getattr(self._mapping.native, symbol)
         except AttributeError:
             raise HarnessError(
                 f"The shared library built from `{self.report['header']}` exports no "
@@ -239,7 +286,9 @@ class CompiledModel:
             + sum(spec.length_count > 0 for spec in outputs)
             + sum(spec.string_buffer for spec in outputs)
         )
-        return _Entrypoint(label, symbol, inputs, outputs, function, self._dims)
+        return _Entrypoint(
+            label, symbol, inputs, outputs, function, self._mapping, self._dims
+        )
 
 
 @dataclass
@@ -250,8 +299,18 @@ class _Entrypoint:
     symbol: str
     inputs: tuple[TensorSpec, ...]
     outputs: tuple[TensorSpec, ...]
-    call: Callable[..., int]
+    _invoke: Callable[..., int]
+    _mapping: _MappedLibrary
     dims: tuple[RuntimeDimSpec, ...] = ()
+
+    def call(self, *parameters: Any) -> int:
+        # A raw call can leave a borrowed view in the caller's output buffer.
+        if any(
+            spec.dtype.hasobject or spec.sequence_parts is not None
+            for spec in self.outputs
+        ):
+            self._mapping.expose()
+        return self._invoke(*parameters)
 
     def run(self, values: Mapping[str, Any], dims: Mapping[str, int]) -> dict[str, Any]:
         self._check_names(values)
@@ -275,7 +334,7 @@ class _Entrypoint:
             *[ctypes.byref(length) for length in lengths.values()],
             *[ctypes.byref(item) for item in storage],
         )
-        status = self.call(*parameters)
+        status = self._invoke(*parameters)
         if storage:
             if status != 0:
                 raise HarnessError(
@@ -286,12 +345,12 @@ class _Entrypoint:
                 owners.append(payload)
                 item.data = ctypes.addressof(payload)
                 item.capacity = item.required
-            status = self.call(*parameters)
+            status = self._invoke(*parameters)
         mapped = [spec for spec in self.outputs if spec.sequence_buffer]
         if not status and mapped:
             for spec in mapped:
                 size_sequence(results[spec.name], spec.dtype, owners)
-            status = self.call(*parameters)
+            status = self._invoke(*parameters)
         if status != 0:
             raise HarnessError(
                 f"{self.label}: `{self.symbol}` returned status {status}."
