@@ -2,7 +2,7 @@
 
 Every convolution is the same walk whatever its rank: for each output position, each tap of
 the filter reads the operand at `position * stride + tap * dilation - pad` along each spatial
-axis, skipping the taps that fall outside it. So there is one kernel per element type, taking
+axis, skipping the taps that fall outside it. Each shared kernel takes
 the geometry — the extents, strides, dilations and pads of each axis — as compile-time
 literals, and `group` splits the channels into independent stacks addressed by the same walk.
 
@@ -32,7 +32,12 @@ from onnx import TensorProto
 from onnx.defs import get_schema
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import HALF_TYPES, c_type, element_type_name
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    FLOAT_TYPES,
+    HALF_TYPES,
+    c_type,
+    element_type_name,
+)
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
@@ -98,6 +103,51 @@ $parameters)
                     weights + channel_index * group_channels * window_size * weight_stride;
                 $element* result =
                     out + (batch * groups * group_filters + channel_index) * output_size;
+$accumulate
+            }
+        }
+    }
+}""")
+
+# Keep tap then channel as the reduction order. A whole image row can be
+# updated together because each output position accumulates independently.
+# For each tap, first is the first nonnegative source coordinate’s output
+# index. Clipping the right end too keeps bounds checks out of the inner loop.
+_IMAGE = Template("""\
+                const int last = spatial_rank - 1;
+                const size_t width = input_shape[last];
+                const size_t rows = last ? output_shape[0] : 1;
+                const size_t columns = output_shape[last];
+                const size_t step = strides[last];
+                const $element initial = bias != NULL ? $bias : $zero;
+                for (position = 0; position < output_size; ++position) {
+                    result[position] = initial;
+                }
+                for (tap = 0; tap < window_size; ++tap) {
+                    const size_t shift = tap % window_shape[last] * dilations[last];
+                    const size_t pad = pads[last] > 0 ? (size_t)pads[last] : 0;
+                    const size_t first = pad > shift ? 1 + (pad - shift - 1) / step : 0;
+                    const size_t start = shift + first * step - (size_t)pads[last];
+                    size_t span;
+                    if (first >= columns || start >= width) continue;
+                    span = 1 + (width - start - 1) / step;
+                    if (span > columns - first) span = columns - first;
+                    for (size_t row = 0; row < rows; ++row) {
+                        const size_t y = last ? row * strides[0]
+                            + tap / window_shape[last] * dilations[0] - (size_t)pads[0] : 0;
+                        if (y >= input_shape[0]) continue;
+                        $element* dst = result + row * columns + first;
+                        for (channel = 0; channel < group_channels; ++channel) {
+                            const $element scale = $weight;
+                            const $element* src = plane + channel * input_size + y * width + start;
+                            for (size_t x = 0; x < span; ++x) {
+                                dst[x] += src[x * step] * scale;
+                            }
+                        }
+                    }
+                }""")
+
+_GENERIC = Template("""\
                 for (position = 0; position < output_size; ++position) {
                     $accumulator sum = (bias != NULL) ? $bias : $zero;
                     for (tap = 0; tap < window_size; ++tap) {
@@ -131,11 +181,7 @@ $parameters)
                         }
                     }
                     result[position] = $store;
-                }
-            }
-        }
-    }
-}""")
+                }""")
 
 _TRANSPOSE_TEMPLATE = Template("""\
 static void $name(
@@ -566,8 +612,16 @@ def _conv(context: NodeContext) -> NodeEmission:
     accumulator = TensorProto.FLOAT if half else dtype
     conversions = Conversions(context.prefix)
     name = kernel_name(context, element_type_name(dtype).lower() if half else element)
-    definition = _TEMPLATE.substitute(
-        name=name,
+    # A single spatial position gains nothing from row updates. Keep the
+    # kernel choice stable across sizes when a dimension is runtime-bound.
+    image = (
+        dtype in FLOAT_TYPES
+        and len(geometry.input_shape) <= 2
+        and (context.runtime_shapes or math.prod(geometry.output_shape) > 1)
+    )
+    if image:
+        name += "_image"
+    accumulate = (_IMAGE if image else _GENERIC).substitute(
         element=element,
         accumulator=c_type(accumulator),
         zero=scalar_literal(0, accumulator),
@@ -577,6 +631,11 @@ def _conv(context: NodeContext) -> NodeEmission:
             dtype, "window[(channel * window_size + tap) * weight_stride]"
         ),
         store=conversions.write(dtype, "sum") if half else "sum",
+    )
+    definition = _TEMPLATE.substitute(
+        name=name,
+        element=element,
+        accumulate=accumulate,
         parameters=WINDOW_PARAMETERS,
     )
     call = call_kernel(
