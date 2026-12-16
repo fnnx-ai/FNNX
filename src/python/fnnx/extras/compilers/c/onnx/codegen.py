@@ -422,6 +422,31 @@ class _ProgramBuilder:
             )
             self._emit((f"if ({comparisons}) {{\n    return {status};\n}}",), name)
 
+        for name, total in self.prepared.split_totals.items():
+            slot = self.slots[name]
+            count = slot.shape[0]
+            if not count:
+                continue
+            self._mark_used(slot)
+            self.buffer_uses.append((slot.expr,))
+            status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+            left = self.names.assign("remaining", fallback="remaining")
+            index = self.names.assign("part", fallback="part")
+            value = f"{slot.expr}[{index}]"
+            self._emit(
+                (
+                    f"""{{
+    uint64_t {left} = {total};
+    for (size_t {index} = 0; {index} < {count}u; ++{index}) {{
+        if ({value} < 0 || (uint64_t){value} > {left}) return {status};
+        {left} -= (uint64_t){value};
+    }}
+    if ({left} != 0) return {status};
+}}""",
+                ),
+                name,
+            )
+
     def _plan_weights(self) -> None:
         """Embed the initializers the emitted code actually reads, in graph order.
 

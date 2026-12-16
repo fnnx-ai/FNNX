@@ -24,6 +24,7 @@ from fnnx.extras.compilers.c.onnx.layout import infer_layouts
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
 from fnnx.extras.compilers.c.onnx.scan import ScanBudget, unroll_scans
 from fnnx.extras.compilers.c.onnx.sequence_views import SequenceViewSpec, borrowed_views
+from fnnx.extras.compilers.c.onnx.sequences import lower_sequences
 from fnnx.extras.compilers.c.onnx.verify import verify_static
 from fnnx.extras.compilers.c.onnx.zipmap import ClassLabels, remove_zipmap
 
@@ -40,6 +41,7 @@ class PreparedModel:
     output_axes: dict[str, int] = field(default_factory=dict)
     views: dict[str, SequenceViewSpec] = field(default_factory=dict)
     sequences: dict[str, SequenceLayout] = field(default_factory=dict)
+    split_totals: dict[str, int] = field(default_factory=dict)
 
 
 def prepare_model(
@@ -59,6 +61,8 @@ def prepare_model(
     applied = shapes.bind_dims(model, bindings)
     shapes.drop_empty_shape_operands(model)
     shapes.state_stft_onesided(model)
+    split_totals: dict[str, int] = {}
+    lower_sequences(model.graph, loaded.opsets, split_totals)
     model = shapes.infer_shapes(model)
     input_checks = constrain_inputs(model.graph)
     scan_budget = ScanBudget()
@@ -66,6 +70,7 @@ def prepare_model(
         scalarize_ranges(model.graph)
         or folding.fold_constants(model, loaded.opsets)
         or inline_constant_branches(model.graph)
+        or lower_sequences(model.graph, loaded.opsets, split_totals)
         or unroll_scans(model, loaded.opsets, scan_budget)
         or infer_layouts(model.graph)
         or constrain_extents(model.graph, input_checks)
@@ -90,4 +95,5 @@ def prepare_model(
         output_axes=output_axes,
         sequences=sequences,
         views=views,
+        split_totals=split_totals,
     )
