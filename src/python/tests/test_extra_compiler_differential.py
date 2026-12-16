@@ -291,6 +291,13 @@ _DROPOUT_VARIANTS = (
     Variant("ratio", ((4, 8), ()), values={1: 0.75}),
     Variant("ratio_zero", ((4, 8), ()), values={1: 0.0}),
     Variant("ratio_nan", ((4, 8), ()), values={1: float("nan")}),
+    Variant(
+        "training_zero_ratio",
+        ((4, 8), (), ()),
+        values={1: 0.0, 2: 1.0},
+        operand_types={2: TensorProto.BOOL},
+        outputs=2,
+    ),
 )
 
 # ONNX defines Mod's fmod=0 for the integer families only, so the floored formula is swept

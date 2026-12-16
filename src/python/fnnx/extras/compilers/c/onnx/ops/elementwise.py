@@ -16,7 +16,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
     c_type,
     element_type_name,
 )
-from fnnx.extras.compilers.c.onnx.emit import scalar_literal
+from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS, scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
@@ -380,26 +380,53 @@ def _clip_from_inputs(context: NodeContext) -> NodeEmission:
     )
 
 
-def _dropout(context: NodeContext) -> NodeEmission:
-    """Dropout in inference mode: the data unchanged, and a mask of ones where asked for.
-
-    Training mode samples a mask, which no compiled artifact can reproduce, so it is a
-    compile error unless the graph proves the mode off.
-    """
-    training_mode = context.optional_input(2)
-    mode = context.constant_input(2)
-    if training_mode is not None and (mode is None or mode.any()):
+def _dropout_guard(context: NodeContext) -> tuple[str, ...]:
+    mode = context.optional_input(2)
+    if mode is None:
+        return ()
+    ratio = context.optional_input(1)
+    if (
+        mode.shape
+        or mode.elem_type != TensorProto.BOOL
+        or (ratio is not None and (ratio.shape or ratio.elem_type not in FLOAT_TYPES))
+    ):
         raise CompileError(
-            f"Node `{context.label}`: Dropout is supported in inference mode only, but "
-            f"`{training_mode.name}` is not a compile-time false; the training-mode mask "
-            "is drawn at random and cannot be compiled."
+            f"Node `{context.label}`: expected scalar boolean mode and floating-point ratio."
         )
+    training = context.constant_input(2)
+    if training is not None and not training.any():
+        return ()
+    fixed_ratio = context.constant_input(1)
+    if fixed_ratio is not None and not fixed_ratio.any():
+        return ()
+    if ratio is None or (training is not None and fixed_ratio is not None):
+        raise CompileError(
+            f"Node `{context.label}`: Dropout requires inference mode or zero ratio, but "
+            f"`{mode.name}` permits a random training mask."
+        )
+    # Inference ignores the ratio. In training only exactly zero (including
+    # negative zero) is deterministic. A NaN or any nonzero value is rejected.
+    return (
+        f"if ({mode.expr}[0] && {ratio.expr}[0] != 0) {{\n"
+        f"    return {context.prefix.upper()}_{INVALID_ARGUMENT_STATUS};\n}}",
+    )
+
+
+def _dropout(context: NodeContext) -> NodeEmission:
+    guard = _dropout_guard(context)
+    source = context.require_input(0)
     result = context.require_output(0)
-    emission = copy_tensor(context.require_input(0), result)
+    verify_same_shape(context, source, result)
+    emission = copy_tensor(source, result)
     mask = context.outputs[1] if len(context.outputs) > 1 else None
     if mask is None:
-        return emission
+        return replace(emission, statements=guard + emission.statements)
     verify_same_shape(context, result, mask)
+    mask_type = source.elem_type if context.since_version == 7 else TensorProto.BOOL
+    if mask.elem_type != mask_type:
+        raise CompileError(
+            f"Node `{context.label}`: invalid Dropout mask element type."
+        )
     ones = elementwise(
         context,
         expression=expand("$one", mask.elem_type),
@@ -409,7 +436,7 @@ def _dropout(context: NodeContext) -> NodeEmission:
     )
     return NodeEmission(
         functions=emission.functions + ones.functions,
-        statements=emission.statements + ones.statements,
+        statements=guard + emission.statements + ones.statements,
     )
 
 
