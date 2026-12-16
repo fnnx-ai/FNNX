@@ -438,3 +438,33 @@ def test_old_opsets_disallow_bfloat16(op: str, tmp_path: Path) -> None:
     )
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("opset,axis", [(11, 2), (13, 1), (13, -1)])
+def test_fp16_softmax_rounds_each_stage(tmp_path: Path, opset: int, axis: int) -> None:
+    x = np.random.default_rng(4137).normal(size=(2, 5, 7)).astype(np.float16)
+    model = _model(
+        helper.make_node("Softmax", ["x"], ["y"], axis=axis),
+        {"x": (T.FLOAT16, x.shape)},
+        {"y": (T.FLOAT16, x.shape)},
+        opset,
+    )
+    shifted = x - x.max(axis=axis, keepdims=True)
+    weights = np.exp(shifted)
+    # Accumulate in float for every row, including noncontiguous axes.
+    total = weights.sum(axis=axis, keepdims=True, dtype=np.float32).astype(np.float16)
+    expected = weights / total
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_fp16_softmax_large_denominator_remains_finite(tmp_path: Path) -> None:
+    x = np.zeros(65536, dtype=np.float16)
+    model = _model(
+        helper.make_node("Softmax", ["x"], ["y"]),
+        {"x": (T.FLOAT16, x.shape)},
+        {"y": (T.FLOAT16, x.shape)},
+        13,
+    )
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(actual, np.full_like(x, 1 / x.size))

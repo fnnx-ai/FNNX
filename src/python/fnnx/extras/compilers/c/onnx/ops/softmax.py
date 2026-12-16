@@ -28,7 +28,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     offset_helper,
     verify_same_shape,
 )
-from fnnx.extras.compilers.c.onnx.ops.broadcast import combiner, expand, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.broadcast import combiner, expand
 from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 from fnnx.extras.compilers.c.onnx.ops.reduce import extremum_test
 
@@ -57,9 +57,9 @@ $parameters)
         for (index = 0; index < group_size; ++index) {
             const size_t position = base
                 + $offset(index, reduced_rank, reduced_shape, reduced_strides);
-            total += exp$f($value - largest);
+            total += $weight;
         }
-        for (index = 0; index < group_size; ++index) {
+$round_total        for (index = 0; index < group_size; ++index) {
             const size_t position = base
                 + $offset(index, reduced_rank, reduced_shape, reduced_strides);
             out[position] = $result;
@@ -106,7 +106,17 @@ def _softmax(context: NodeContext, *, logarithmic: bool) -> NodeEmission:
     conversions = Conversions(context.prefix)
     name = kernel_name(context, numpy_dtype_name(elem_type))
     value = conversions.operand(elem_type, "in[position]")
-    normalized = f"exp$f({value} - largest) / total"
+    weight = expand(f"exp$f({value} - largest)", accumulator)
+    round_total = ""
+    if elem_type == TensorProto.FLOAT16:
+        # Match the FP16 subtraction and exponential, with a float sum
+        # rounded once before division, as in ONNX's reference Softmax.
+        shift = conversions.rounded(elem_type, f"{value} - largest")
+        weight = conversions.rounded(elem_type, f"exp({shift})")
+        denominator = conversions.rounded(elem_type, "total")
+        # A large flat row can have a finite sum outside the FP16 range.
+        round_total = f"        if (total <= 65504.0f) total = (float){denominator};\n"
+    normalized = f"{weight} / total"
     result = f"log$f({normalized})" if logarithmic else normalized
     if logarithmic and context.since_version < 13:
         result = f"({value} - largest) - log$f(total)"
@@ -120,7 +130,8 @@ def _softmax(context: NodeContext, *, logarithmic: bool) -> NodeEmission:
         maximum=largest.name,
         value=value,
         zero=scalar_literal(0, accumulator),
-        f=math_suffix(accumulator),
+        weight=weight,
+        round_total=round_total,
         result=conversions.write(elem_type, result)
         if elem_type in HALF_TYPES
         else result,
