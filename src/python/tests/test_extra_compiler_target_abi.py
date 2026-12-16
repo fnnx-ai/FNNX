@@ -53,6 +53,11 @@ def test_pointer_containing_buffers_report_target_sizes(
     models = {
         "views": _alias(3),
         "emptyviews": _alias(0),
+        "emptybytes": _model(
+            [helper.make_node("Identity", ["x"], ["y"])],
+            {"x": (TensorProto.UINT8, [0])},
+            {"y": (TensorProto.UINT8, [0])},
+        ),
         "changes": _normalizers(),
         "joined": _model(
             [helper.make_node("StringConcat", ["x", "y"], ["z"])],

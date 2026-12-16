@@ -371,10 +371,11 @@ def _tensor_macros(
                 )
             # Host size_t may be wider than the target's. Reject impossible buffers
             # before C pointer arithmetic or a memcpy byte count could wrap.
-            lines.append(
-                f"typedef char {tensor.macro}_fits_size_t["
-                f"{tensor.macro}_COUNT <= SIZE_MAX / sizeof({tensor.storage_type}) ? 1 : -1];"
-            )
+            if tensor.elem_count:
+                lines.append(
+                    f"typedef char {tensor.macro}_fits_size_t["
+                    f"{tensor.macro}_COUNT <= SIZE_MAX / sizeof({tensor.storage_type}) ? 1 : -1];"
+                )
             if tensor.string_buffer:
                 source = next(
                     t for t in inputs if t.name == tensor.string_buffer_source
