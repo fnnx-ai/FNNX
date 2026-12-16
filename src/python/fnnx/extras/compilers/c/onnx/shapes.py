@@ -404,13 +404,13 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
 
 def _fill_underived_shapes(graph: GraphProto) -> bool:
     preserved = _propagate_preserved_shapes(graph)
-    reductions = _constrain_reduction_shapes(graph)
-    return _infer_ml_types(graph) or preserved or reductions
+    checked = _constrain_checked_shapes(graph)
+    return _infer_ml_types(graph) or preserved or checked
 
 
-def _constrain_reduction_shapes(graph: GraphProto) -> bool:
-    """Trace fixed output extents back to reductions whose kernels check every axis."""
-    if not any(node.op_type in REDUCTIONS for node in graph.node):
+def _constrain_checked_shapes(graph: GraphProto) -> bool:
+    """Trace fixed extents back to operations whose kernels check the layout."""
+    if not any(node.op_type in (*REDUCTIONS, "Loop", "Slice") for node in graph.node):
         return False
 
     types = tensor_types(graph)
@@ -427,6 +427,29 @@ def _constrain_reduction_shapes(graph: GraphProto) -> bool:
             or normalize_domain(node.domain) != STANDARD_DOMAIN
         ):
             continue
+        if node.op_type == "Loop":
+            # The loop emitter requires equal initial, body and final state
+            # layouts. Scan lengths are checked on each write and at exit.
+            states = len(node.input) - 2
+            for index, name in enumerate(node.output):
+                current = types.get(name)
+                if static_shape(current) is not None or current is None:
+                    continue
+                target = (
+                    static_shape(types.get(node.input[index + 2]))
+                    if index < states
+                    else expected.get(name)
+                )
+                if target is not None and current.HasField("tensor_type"):
+                    _set_tensor_type(
+                        graph,
+                        name,
+                        helper.make_tensor_type_proto(
+                            current.tensor_type.elem_type, list(target)
+                        ),
+                    )
+                    filled = True
+            continue
         result, source = node.output[0], node.input[0]
         shape = expected.get(result)
         if shape is None:
@@ -436,7 +459,20 @@ def _constrain_reduction_shapes(graph: GraphProto) -> bool:
                 raise CompileError(
                     f"Graph `{graph_label(graph)}`: conflicting output shapes for `{source}`."
                 )
-        elif node.op_type in REDUCTIONS and static_shape(types.get(result)) is None:
+        elif (
+            node.op_type in {"Add", "Sub", "Mul", "Div", "Pow"} and len(node.input) == 2
+        ):
+            for index, name in enumerate(node.input):
+                known = static_shape(types.get(node.input[1 - index]))
+                target = _broadcast_operand_shape(types.get(name), known, shape)
+                if target is not None and expected.setdefault(name, target) != target:
+                    raise CompileError(
+                        f"Graph `{graph_label(graph)}`: conflicting extents for `{name}`."
+                    )
+        elif (
+            node.op_type in (*REDUCTIONS, "Slice")
+            and static_shape(types.get(result)) is None
+        ):
             source_type = types.get(source)
             if source_type is None or static_shape(source_type) is None:
                 continue
@@ -446,6 +482,33 @@ def _constrain_reduction_shapes(graph: GraphProto) -> bool:
             )
             filled = True
     return filled
+
+
+def _broadcast_operand_shape(
+    operand: TypeProto | None,
+    known: tuple[int, ...] | None,
+    result: tuple[int, ...],
+) -> tuple[int, ...] | None:
+    if (
+        operand is None
+        or known is None
+        or not operand.tensor_type.HasField("shape")
+        or static_shape(operand) is not None
+    ):
+        return None
+    dims = operand.tensor_type.shape.dim
+    if max(len(dims), len(known)) != len(result):
+        return None
+    shape = []
+    for axis, dim in enumerate(dims, start=-len(dims)):
+        if dim.HasField("dim_value"):
+            shape.append(dim.dim_value)
+        elif -axis > len(known) or known[axis] == 1:
+            shape.append(result[axis])
+        else:
+            # A non-singleton peer leaves two possible operand extents.
+            return None
+    return tuple(shape)
 
 
 def _drop_shapeless_value_info(graph: GraphProto) -> None:

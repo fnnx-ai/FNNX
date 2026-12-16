@@ -77,13 +77,42 @@ def expand_subgraph(
     captures: Sequence[TensorRef],
     opsets: dict[str, int],
     constants: Mapping[str, TensorProto],
+    arguments: Sequence[TensorRef] = (),
 ) -> Expansion:
     """Prepare a scoped graph with explicit bindings for its lexical captures."""
     model = helper.make_model(
         graph,
         opset_imports=[helper.make_opsetid(d, v) for d, v in opsets.items()],
     )
+    bindings = []
+    initializers = {t.name for t in graph.initializer}
+    for i, (entry, ref) in enumerate(zip(model.graph.input, arguments, strict=True)):
+        tensor = entry.type.tensor_type
+        if entry.type.WhichOneof("value") not in (
+            None,
+            "tensor_type",
+        ) or tensor.elem_type not in (0, ref.elem_type):
+            raise CompileError(
+                f"Subgraph input `{entry.name}` has a conflicting dtype."
+            )
+        if tensor.HasField("shape") and (
+            len(tensor.shape.dim) != len(ref.shape)
+            or any(
+                dim.HasField("dim_value") and dim.dim_value != extent
+                for dim, extent in zip(tensor.shape.dim, ref.shape, strict=True)
+            )
+        ):
+            raise CompileError(
+                f"Subgraph input `{entry.name}` has a conflicting shape."
+            )
+        if entry.name in initializers:
+            raise CompileError(f"Subgraph input `{entry.name}` shadows an initializer.")
+        entry.type.CopyFrom(
+            helper.make_tensor_type_proto(ref.elem_type, list(ref.shape))
+        )
+        bindings.append((entry.name, i))
     for ref in captures:
+        bindings.append((ref.name, len(bindings)))
         if ref.name in constants:
             model.graph.initializer.append(constants[ref.name])
         else:
@@ -94,7 +123,7 @@ def expand_subgraph(
     if prepared.class_labels:
         raise CompileError("Subgraphs cannot produce label maps.")
     return Expansion(
-        inputs=tuple((ref.name, i) for i, ref in enumerate(captures)),
+        inputs=tuple(bindings),
         outputs=tuple((out.name, i) for i, out in enumerate(graph.output)),
         prepared=prepared,
     )

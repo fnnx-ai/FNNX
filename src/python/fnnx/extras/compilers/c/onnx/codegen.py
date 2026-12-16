@@ -34,6 +34,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     TensorRef,
 )
 from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
+from fnnx.extras.compilers.c.onnx.loop import plan_loop
 from fnnx.extras.compilers.c.onnx.registry import KernelSpec
 from fnnx.extras.compilers.c.onnx.runtime_dims import RuntimeDim, ShapeTerm
 from fnnx.extras.compilers.c.onnx.shapes import graph_label, static_shape, tensor_types
@@ -433,6 +434,9 @@ class _ProgramBuilder:
             )
         inputs = tuple(self._read_ref(name, label) for name in node.input)
         outputs = tuple(self._write_ref(name) for name in node.output)
+        if domain == "" and node.op_type == "Loop":
+            self._emit_loop(node, inputs, tuple(_bound(out) for out in outputs), label)
+            return
         if domain == "" and node.op_type == "If":
             self._emit_if(node, _bound(inputs[0]), outputs, label)
             return
@@ -443,6 +447,45 @@ class _ProgramBuilder:
             raise KERNELS.unsupported_op_error(
                 domain, node.op_type, opset_version, node_name=label
             )
+
+    def _emit_loop(
+        self,
+        node: NodeProto,
+        inputs: tuple[TensorRef | None, ...],
+        outputs: tuple[TensorRef, ...],
+        label: str,
+    ) -> None:
+        if self.depth >= MAX_EXPANSION_DEPTH:
+            raise CompileError(f"Node `{label}`: too many nested control-flow bodies.")
+        graph = node.attribute[0].g
+        captures = tuple(
+            _bound(self._read_ref(name, label)) for name in sorted(free_names(graph))
+        )
+        plan = plan_loop(inputs, outputs, self.names, self.scope.prefix)
+        for ref in plan.scratch:
+            self.scratch.append(
+                StaticBuffer(ref.name, ref.expr, ref.elem_type, ref.shape, None)
+            )
+        # Captures, states and count limits can be read again on every back edge.
+        pinned = tuple(
+            ref.expr
+            for ref in (*inputs, *outputs, *captures, *plan.scratch)
+            if ref is not None
+        )
+        self.referenced.update(plan.referenced)
+        self.buffer_uses.append(pinned)
+        self._emit(plan.before, label)
+        try:
+            expansion = expand_subgraph(
+                graph, captures, self.prepared.opsets, self.constants, plan.arguments
+            )
+            self._emit_expansion(
+                expansion, (*plan.arguments, *captures), plan.results, label
+            )
+        except CompileError as error:
+            raise CompileError(f"Node `{label}`, Loop body: {error}") from error
+        self._emit(plan.after, label)
+        self.buffer_uses.append(pinned)
 
     def _emit_if(
         self,

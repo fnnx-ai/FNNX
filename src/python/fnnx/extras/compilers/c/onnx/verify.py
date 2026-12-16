@@ -136,13 +136,26 @@ def _verify_node(
             "Unrolling per graph is limited to "
             f"{MAX_SCAN_NODES} generated nodes and {MAX_SCAN_BODY_BYTES} bytes of copied body nodes."
         )
-    if node.op_type in CONTROL_FLOW_OPS:
-        raise CompileError(
-            f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
-            f"op `{node.op_type}`, which the C compiler supports only when constant "
-            "folding can resolve it away; that needs its inputs and everything its "
-            "subgraphs read from this graph to be known at compile time."
-        )
+    if node.op_type == "Loop":
+        if (
+            len(node.input) < 2
+            or not all(node.input[2:])
+            or not all(node.output)
+            or not node.output
+            or len(node.output) < len(node.input) - 2
+            or len(node.attribute) != 1
+            or node.attribute[0].name != "body"
+            or len(node.attribute[0].g.input) != len(node.input)
+            or len(node.attribute[0].g.output) != len(node.output) + 1
+            or any(n.op_type in NONDETERMINISTIC_OPS for n in node.attribute[0].g.node)
+            or any(static_shape(types.get(name)) is None for name in node.output)
+        ):
+            raise CompileError(
+                f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
+                "op `Loop`, which requires a deterministic body, fixed state shapes "
+                "and statically sized scan outputs."
+            )
+        return
     if node.op_type in DATA_DEPENDENT_SHAPE_OPS:
         raise CompileError(
             f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses op "

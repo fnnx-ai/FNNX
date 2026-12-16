@@ -192,7 +192,8 @@ def _constant_inputs(
 def _unsafe_to_evaluate(node: NodeProto) -> bool:
     """Reject random draws and operations the evaluator cannot execute faithfully."""
     if normalize_domain(node.domain) == STANDARD_DOMAIN:
-        if node.op_type in NONDETERMINISTIC_OPS:
+        # Loop termination may depend on the body even for constant operands.
+        if node.op_type in NONDETERMINISTIC_OPS or node.op_type == "Loop":
             return True
         # The evaluator slices and stacks on axis zero even when a mix of
         # negative and zero axes passes its validation. Use explicit unrolling.
