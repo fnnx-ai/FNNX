@@ -172,6 +172,15 @@ def function_model(
         return None
 
     provided = _provided_types(node, input_types)
+    if domain == "" and node.op_type == "SwiGLU":
+        # Mul in the function body allows broadcasting, but SwiGLU forbids it.
+        if (
+            provided.keys() != {0, 1}
+            or provided[0].tensor_type != provided[1].tensor_type
+        ):
+            raise CompileError(
+                "SwiGLU requires two inputs with identical shapes and dtypes."
+            )
     inputs = tuple(
         (formal, index) for index, formal in enumerate(body.input) if index in provided
     )

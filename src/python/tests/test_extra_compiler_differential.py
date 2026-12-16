@@ -2330,6 +2330,32 @@ _IMAGE_PIXELS = bytes((83 * i + 19) % 256 for i in range(5 * 3 * 3))
 _IMAGE_PPM = b"P6\n5 3\n255\n" + _IMAGE_PIXELS
 
 
+def _activation_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    node = model.graph.node[0]
+    x = feeds[node.input[0]]
+    (output,) = ReferenceEvaluator(model).run(None, dict(feeds))
+    if node.op_type == "Softplus":
+        # Old log(1 + exp(x)) can overflow despite a finite result.
+        overflow = np.isfinite(x) & np.isinf(output)
+        stable = np.logaddexp(np.longdouble(0), x.astype(np.longdouble))
+        return [np.where(overflow, stable.astype(x.dtype), output)]
+
+    # exp(x) - 1 in older evaluators can cancel negative inputs to +0.
+    # Preserve the evaluator on every unaffected element and revision.
+    lost_sign = np.signbit(x) & (output == 0) & ~np.signbit(output)
+    if not np.any(lost_sign):
+        return [output]
+    schema = get_schema(node.op_type, model.opset_import[0].version)
+    attrs = {key: attr.default_value.f for key, attr in schema.attributes.items()}
+    attrs.update({a.name: a.f for a in node.attribute})
+    alpha = attrs["alpha"]
+    divisor = alpha if node.op_type == "Celu" else 1.0
+    stable = (
+        alpha * np.expm1(x.astype(np.longdouble) / divisor) * attrs.get("gamma", 1.0)
+    )
+    return [np.where(lost_sign, stable.astype(x.dtype), output)]
+
+
 def _image_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
     if find_spec("PIL") is not None:
         return list(ReferenceEvaluator(model).run(None, dict(feeds)))
@@ -6013,7 +6039,11 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         for op in ("Adagrad", "Adam", "Momentum")
     },
     **{
-        ("", op_type): Sweep(Kind.POINTWISE, _UNARY_VARIANTS)
+        ("", op_type): Sweep(
+            Kind.POINTWISE,
+            _UNARY_VARIANTS,
+            oracle=_activation_outputs if op_type == "Softplus" else None,
+        )
         for op_type in _POINTWISE_UNARY_OPS
     },
     # The reference divides into a 0-d output array, which numpy refuses outright, so a
@@ -6042,7 +6072,9 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     },
     **{
         ("", op_type): Sweep(
-            Kind.POINTWISE, _with_attributes(_UNARY_VARIANTS, combinations)
+            Kind.POINTWISE,
+            _with_attributes(_UNARY_VARIANTS, combinations),
+            oracle=_activation_outputs if op_type in {"Celu", "Elu", "Selu"} else None,
         )
         for op_type, combinations in _ACTIVATION_ATTRIBUTES.items()
     },

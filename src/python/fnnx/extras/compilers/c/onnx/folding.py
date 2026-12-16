@@ -392,6 +392,10 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
         # Earlier evaluators predate the Attention-23/24 masking errata.
         if node.op_type == "Attention" and any(node.input[3:]):
             return True
+        # Older evaluators lose the sign of negative zero in exp(x) - 1
+        # and overflow log(exp(x) + 1) even for finite inputs.
+        if node.op_type in {"Celu", "Elu", "Selu", "Softplus"}:
+            return True
         # Loop termination may depend on the body even for constant operands.
         # A tensor sequence must retain its item boundaries even when every
         # element has the same shape and numpy could stack it as one tensor.

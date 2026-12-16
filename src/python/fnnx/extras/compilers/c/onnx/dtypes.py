@@ -120,7 +120,9 @@ POINTWISE_FORMATS = {
     for op in (
         "Abs",
         "Add",
+        "Celu",
         "Div",
+        "Elu",
         "Equal",
         "Greater",
         "GreaterOrEqual",
@@ -132,6 +134,7 @@ POINTWISE_FORMATS = {
         "Mul",
         "Neg",
         "Relu",
+        "Sigmoid",
         "Sub",
     )
 }
@@ -158,6 +161,8 @@ _REDUCED_FORMATS = {
     "ReverseSequence": HALF_TYPES,
     "Softmax": HALF_TYPES,
     "SpaceToDepth": HALF_TYPES,
+    "SwiGLU": HALF_TYPES,
+    "Swish": HALF_TYPES,
     "Unique": HALF_TYPES,
 }
 
