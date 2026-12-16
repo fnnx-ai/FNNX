@@ -654,7 +654,8 @@ def _evaluate(
         evaluate = ReferenceEvaluator(model)
         if (
             normalize_domain(node.domain) == STANDARD_DOMAIN
-            and node.op_type in {"Div", "Pow", "Gemm", "ConvInteger", "QLinearConv"}
+            and node.op_type
+            in {"Div", "Pow", "Gemm", "ConvInteger", "QLinearConv", "ReduceMean"}
             and inputs
             and helper.tensor_dtype_to_np_dtype(inputs[0].data_type).kind in "iu"
         ):
@@ -667,6 +668,15 @@ def _evaluate(
                 if x.dtype.kind == "i":
                     quotient = quotient + ((quotient < 0) & (remainder != 0))
                 return [from_array(np.asarray(quotient), outputs[0])]
+            if node.op_type == "ReduceMean":
+                # A singleton mean is an identity. The reference round trip
+                # through double loses low bits or even overflows for int64.
+                values = to_array(inputs[0])
+                if values.dtype.itemsize == 8 and (
+                    int(values.max(initial=0)) > 2**53
+                    or int(values.min(initial=0)) < -(2**53)
+                ):
+                    return None
             # Gemm scales integer dot products through double, losing low bits
             # on int64. Unsigned fractional casts can also silently wrap.
             if node.op_type == "Gemm":

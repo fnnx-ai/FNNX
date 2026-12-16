@@ -51,6 +51,7 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     extents,
     math_suffix,
 )
+from fnnx.extras.compilers.c.onnx.ops.casts import integer_result
 from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # The revisions that take `axes` as an attribute, and the ones that take it as an input.
@@ -207,12 +208,21 @@ KernelBuilder = Callable[[NodeContext], Kernel]
 Recipe = Callable[[NodeContext], Fold]
 
 
-def _sum_fold(context: NodeContext) -> Fold:
-    return Fold(identity="$zero", combine="total + x")
-
-
-def _product_fold(context: NodeContext) -> Fold:
-    return Fold(identity="$one", combine="total * x")
+def arithmetic_fold(
+    context: NodeContext,
+    *,
+    product: bool = False,
+    term: str = "x",
+    result: str = "total",
+) -> Fold:
+    identity, operator = ("$one", "*") if product else ("$zero", "+")
+    if context.require_output(0).elem_type in FLOAT_TYPES:
+        return Fold(identity, f"total {operator} {term}", result)
+    helpers: list[CFunction] = []
+    combine = integer_result(
+        context, f"(uintmax_t)total {operator} (uintmax_t){term}", helpers
+    )
+    return Fold(identity, combine, result, tuple(helpers))
 
 
 def _mean_fold(context: NodeContext) -> Fold:
@@ -223,24 +233,20 @@ def _mean_fold(context: NodeContext) -> Fold:
     yields zero there rather than emitting a conversion C does not define either.
     """
     if context.require_output(0).elem_type in FLOAT_TYPES:
-        return Fold(
-            identity="$zero",
-            combine="total + x",
-            result="total / ($element)group_size",
-        )
-    return Fold(
-        identity="$zero",
-        combine="total + x",
-        result="($element)(group_size ? (double)total / (double)group_size : 0.0)",
+        return arithmetic_fold(context, result="total / ($element)group_size")
+    # Converting INT64_MAX or UINT64_MAX through double would round out of range.
+    return arithmetic_fold(
+        context,
+        result="group_size <= 1u ? total : ($element)((double)total / (double)group_size)",
     )
 
 
 def _absolute_sum_fold(context: NodeContext) -> Fold:
-    return Fold(identity="$zero", combine=f"total + {_absolute(context)}")
+    return arithmetic_fold(context, term=_absolute(context))
 
 
 def _square_sum_fold(context: NodeContext) -> Fold:
-    return Fold(identity="$zero", combine="total + x * x")
+    return arithmetic_fold(context, term="x * x")
 
 
 def _euclidean_fold(context: NodeContext) -> Fold:
@@ -291,7 +297,7 @@ def _absolute(context: NodeContext) -> str:
         return "fabs$f(x)"
     if elem_type in UNSIGNED_TYPES:
         return "x"
-    return "((x < $zero) ? ($element)-x : x)"
+    return "((x < $zero) ? 0u - (uintmax_t)x : (uintmax_t)x)"
 
 
 def _libm(context: NodeContext, function: str) -> str:
@@ -541,9 +547,14 @@ def _register_reduction(
 
 # The family: how each op folds a group, and the revisions of both axes conventions.
 _REDUCTIONS: tuple[tuple[str, Recipe, tuple[int, ...], tuple[int, ...]], ...] = (
-    ("ReduceSum", _sum_fold, _SUM_ATTRIBUTE_VERSIONS, _SUM_INPUT_VERSIONS),
+    ("ReduceSum", arithmetic_fold, _SUM_ATTRIBUTE_VERSIONS, _SUM_INPUT_VERSIONS),
     ("ReduceMean", _mean_fold, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS),
-    ("ReduceProd", _product_fold, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS),
+    (
+        "ReduceProd",
+        partial(arithmetic_fold, product=True),
+        _ATTRIBUTE_VERSIONS,
+        _INPUT_VERSIONS,
+    ),
     ("ReduceL1", _absolute_sum_fold, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS),
     ("ReduceL2", _euclidean_fold, _ATTRIBUTE_VERSIONS, _INPUT_VERSIONS),
     ("ReduceLogSum", _log_sum_fold, _ATTRIBUTE_VERSIONS, _LOG_INPUT_VERSIONS),

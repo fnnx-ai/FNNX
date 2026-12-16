@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import subprocess
@@ -13,7 +14,7 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import NodeProto, TensorProto as T, helper
+from onnx import NodeProto, TensorProto as T, defs, helper
 
 from fnnx.extras.compilers.c import CompiledModel, HarnessError, compile_onnx, harness
 
@@ -24,6 +25,7 @@ def _compile(
     inputs: dict[str, np.ndarray],
     outputs: Mapping[str, int],
     shape: tuple[int, ...],
+    opset: int = 21,
 ) -> CompiledModel:
     tensor = helper.make_tensor_value_info
     graph = helper.make_graph(
@@ -35,7 +37,7 @@ def _compile(
         ],
         [tensor(name, dtype, shape) for name, dtype in outputs.items()],
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
     return compile_onnx(model, tmp_path).load()
 
 
@@ -182,6 +184,60 @@ def test_fractional_integer_gemm_guards_truncation(
         np.testing.assert_array_equal(native.run(inputs)["out"], [[-10]])
 
 
+@pytest.mark.parametrize("name", ["int32", "int64", "uint64"])
+def test_integer_reductions_preserve_element_width(tmp_path: Path, name: str) -> None:
+    dtype = np.dtype(name)
+    limits = np.iinfo(dtype)
+    x = np.array([limits.max, 2, limits.min, 3], dtype)
+    inputs = {"x": x}
+    values = x.tolist()
+    expected = {
+        "ReduceSum": sum(values),
+        "ReduceProd": math.prod(values),
+        "ReduceL1": sum(map(abs, values)),
+        "ReduceSumSquare": sum(v * v for v in values),
+    }
+    nodes = [helper.make_node(op, ["x"], [op], keepdims=0) for op in expected]
+    elem_type = helper.np_dtype_to_tensor_dtype(dtype)
+    model = _compile(tmp_path, nodes, inputs, dict.fromkeys(expected, elem_type), ())
+    result = model.run(inputs)
+    for op, value in expected.items():
+        assert result[op].item() == _wrapped(value, dtype)
+    axis = np.array(0, np.int64)
+    running = {"CumSum": [sum(values[: i + 1]) for i in range(len(values))]}
+    if defs.onnx_opset_version() >= 26:
+        running["CumProd"] = [math.prod(values[: i + 1]) for i in range(len(values))]
+    scan = _compile(
+        tmp_path,
+        [helper.make_node(op, ["x", "axis"], [op]) for op in running],
+        {**inputs, "axis": axis},
+        dict.fromkeys(running, elem_type),
+        x.shape,
+        opset=min(26, defs.onnx_opset_version()),
+    )
+    result = scan.run(x=x, axis=axis)
+    for op, totals in running.items():
+        expected_scan = np.array([_wrapped(v, dtype) for v in totals], dtype)
+        np.testing.assert_array_equal(result[op], expected_scan)
+
+
+@pytest.mark.parametrize("name", ["int64", "uint64"])
+def test_integer_singleton_mean_preserves_extrema(tmp_path: Path, name: str) -> None:
+    dtype = np.dtype(name)
+    x = np.array([np.iinfo(dtype).max], dtype)
+    node = helper.make_node("ReduceMean", ["x"], ["y"])
+    native = _compile(
+        tmp_path,
+        [node],
+        {"x": x},
+        {"y": helper.np_dtype_to_tensor_dtype(dtype)},
+        x.shape,
+    )
+    np.testing.assert_array_equal(native.run(x=x)["y"], x)
+    x -= 30
+    np.testing.assert_array_equal(native.run(x=x)["y"], x)
+
+
 _SANITIZE = "-fsanitize=undefined,float-cast-overflow"
 
 
@@ -225,3 +281,7 @@ if __name__ == "__main__":
                 directory, dtype_name
             )
         test_fractional_integer_gemm_guards_truncation(directory, 1.5)
+        for dtype_name in ("int32", "int64", "uint64"):
+            test_integer_reductions_preserve_element_width(directory, dtype_name)
+        for dtype_name in ("int64", "uint64"):
+            test_integer_singleton_mean_preserves_extrema(directory, dtype_name)

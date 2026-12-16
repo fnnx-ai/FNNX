@@ -28,7 +28,7 @@ def _constant(
         initializer=constants,
     )
     # Exercise the version-faithful Cast path, and older integer Div evaluators.
-    opset = min(25, defs.onnx_opset_version()) if op == "Cast" else 17
+    opset = min(25, defs.onnx_opset_version()) if op in {"Cast", "ReduceMean"} else 17
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
     return compile_onnx(model, tmp_path).load()
 
@@ -121,3 +121,13 @@ def test_constant_qlinearconv_preserves_wrapped_bias(tmp_path: Path) -> None:
     )
     # -2**31 - 1 wraps to INT32_MAX before requantization.
     assert model.run()["out"].item() == 192
+
+
+@pytest.mark.parametrize("name", ["int64", "uint64"])
+def test_constant_singleton_mean_preserves_low_bits(tmp_path: Path, name: str) -> None:
+    dtype = np.dtype(name)
+    x = np.array([np.iinfo(dtype).max - 30], dtype)
+    model = _constant(
+        tmp_path, "ReduceMean", [x], helper.np_dtype_to_tensor_dtype(dtype)
+    )
+    np.testing.assert_array_equal(model.run()["out"], x)
