@@ -23,7 +23,7 @@ The specification version is not a compatibility handle for artifacts. Artifacts
 - [`envs/`](envs/README.md) — the environment kind collection: [`python3::conda_pip`](envs/python3_conda_pip.md).
 - [`schemas/`](schemas/) — machine-readable JSON Schema definitions, generated from the specification's source models. `schemas/combined.json` aggregates the individual schema files. Where a schema and the prose of this specification disagree, the prose is normative. The relevant document records the divergence in a note.
 
-Each collection directory has a README that indexes its documents and holds the template for new ones. Each construct document opens with a header table. The table gives the construct key, the specification version that introduced the construct (Added in), the version of its last normative change (Updated in), its classification where one applies, and its machine-readable schema. A variant's table also names the operations it admits.
+Each collection directory has a README that indexes its documents and holds the template for new ones. Each construct document opens with a header table. The table gives the construct key, the specification version that introduced the construct (Added in), the version of its last normative change (Updated in), its maturity state, its classification where one applies, and its machine-readable schema. A variant's table also names the operations it admits.
 
 ## Notation
 
@@ -35,7 +35,9 @@ Material marked with an italic *Note:* is non-normative. It records rationale, h
 
 ## Maturity states
 
-Every construct — the core format, the variants, the operations and the environment kinds — carries a maturity state. An **Experimental** construct may change incompatibly or be removed. A **Stable** construct has an immutable normative meaning within its published version. A **Deprecated** construct keeps its guarantees, but SHOULD NOT be used in new artifacts.
+**Core** is the format itself: the files of an artifact, the manifest, the data types and the metadata. It has no maturity state. It changes only through compatible additions.
+
+**Named constructs** plug into Core: the variants, the operations and the environment kinds. An artifact refers to them by name, and new ones can be added without changing Core. Each one carries a maturity state, given in the table at the top of its page. An **Experimental** construct may change incompatibly or be removed. A **Stable** construct has an immutable normative meaning within its published version. A **Deprecated** construct keeps its guarantees, but SHOULD NOT be used in new artifacts.
 
 [`compatibility.md`](compatibility.md) defines the states and their normative force in full, together with the portability and execution durability classifications of the defined constructs.
 

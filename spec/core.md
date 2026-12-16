@@ -10,7 +10,7 @@ An FNNX artifact is a tree of files that describes itself. The files declare the
 
 An artifact carries no global format-version field, and consumers MUST NOT expect one. Meaning comes from the construct names the artifact itself carries: `manifest.variant`, the operation type names in `ops.json`, the environment kind keys in `env.json`, and the dtype names. A consumer checks which of those names it implements. It never compares version numbers.
 
-Core itself has no versioned name. An artifact cannot state which revision of Core it targets. A Stable Core rule therefore never changes incompatibly. An incompatible revision is published as a new named construct, not as a change to an established rule.
+Core itself has no versioned name. An artifact cannot state which revision of Core it targets. A Core rule therefore never changes incompatibly. An incompatible revision is published as a new named construct, not as a change to an established rule.
 
 *Note: the version in [schemas/combined.json](schemas/combined.json) identifies that schema bundle and the specification revision it came from. It is not part of an artifact. Where a schema and this document disagree, this document is normative.*
 

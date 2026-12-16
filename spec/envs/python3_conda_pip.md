@@ -1,8 +1,8 @@
 # The `python3::conda_pip` environment kind
 
-| Key | Added in | Updated in | Schema |
-| --- | --- | --- | --- |
-| `python3::conda_pip` | 0.1.0 | 0.2.0 | [`env.json`](../schemas/env.json) |
+| Key | Added in | Updated in | Maturity | Schema |
+| --- | --- | --- | --- | --- |
+| `python3::conda_pip` | 0.1.0 | 0.2.0 | Stable | [`env.json`](../schemas/env.json) |
 
 `python3::conda_pip` declares a reconstructible Python environment: a Python version, and the packages that must be present before execution starts. It serves artifacts that need an environment the consumer does not already have. A provider is a consumer that reconstructs the environment from this declaration.
 
