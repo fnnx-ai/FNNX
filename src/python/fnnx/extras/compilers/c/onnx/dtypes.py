@@ -137,6 +137,7 @@ POINTWISE_FORMATS.update(
 
 _REDUCED_FORMATS = {
     **POINTWISE_FORMATS,
+    "Attention": HALF_TYPES,
     "CausalConvWithState": HALF_TYPES,
     "Conv": HALF_TYPES,
     "LinearAttention": HALF_TYPES,

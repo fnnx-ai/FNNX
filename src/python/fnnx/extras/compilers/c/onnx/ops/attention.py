@@ -53,6 +53,7 @@ from onnx import TensorProto
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
     FLOAT_TYPES,
+    HALF_TYPES,
     c_type,
     element_type_name,
 )
@@ -73,6 +74,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import combiner, extents, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # Attention arrived at opset 23 and gained `nonpad_kv_seqlen` at 24; the kernel serves both,
 # reading the operand as absent at the older one. RotaryEmbedding has had one revision.
@@ -132,8 +134,8 @@ $read
 
 # A float mask is the bias itself, and the columns past its own length are the negative
 # infinity ONNX pads it with.
-_ADDITIVE_MASK = """\
-        bias = column < mask_len ? (double)mask[base + column] : -INFINITY;"""
+_ADDITIVE_MASK = Template("""\
+        bias = column < mask_len ? (double)$value : -INFINITY;""")
 
 # A boolean mask marks the entries that take part. The reference evaluator writes the two
 # cases as different expressions — `(1 - mask) * -inf` under `is_causal`, `(1 - mask)` with
@@ -205,19 +207,19 @@ static void $name(
                         : k_head + (column - past_seq) * k_strides[2];
                     double score = 0.0;
                     for (lane = 0; lane < head_size; ++lane) {
-                        score += ((double)q_row[lane] * scale)
-                            * ((double)k_row[lane] * scale);
+                        score += ((double)$query * scale)
+                            * ((double)$key * scale);
                     }
                     if (softcap > 0.0) {
                         score = tanh(score / softcap) * softcap;
                     }
                     if (qk_out != NULL && mode <= 1) {
-                        qk_out[reported + column] = ($element)score;
+                        qk_out[reported + column] = $stored_score;
                     }
                     score += $bias(mask, mask_strides, mask_len, nonpad,
                         item, head, row, column, past_seq, causal, causal_stride);
                     if (qk_out != NULL && mode == 2) {
-                        qk_out[reported + column] = ($element)score;
+                        qk_out[reported + column] = $stored_score;
                     }
                     scores[column] = ($soft)score;
                 }
@@ -233,7 +235,7 @@ static void $name(
                 for (column = 0; column < total; ++column) {
                     scores[column] /= weight;
                     if (qk_out != NULL && mode == 3) {
-                        qk_out[reported + column] = ($element)scores[column];
+                        qk_out[reported + column] = $stored_weight;
                     }
                 }
                 for (lane = 0; lane < v_head_size; ++lane) {
@@ -243,9 +245,9 @@ static void $name(
                             ? past_v + (past_base + column) * v_head_size
                             : v_head + (column - past_seq) * v_strides[2];
                         weighted +=
-                            ($product)scores[column] * ($product)v_row[lane];
+                            ($product)scores[column] * ($product)$value;
                     }
-                    y_head[row * y_strides[2] + lane] = ($element)weighted;
+                    y_head[row * y_strides[2] + lane] = $answer;
                 }
             }
         }
@@ -353,6 +355,10 @@ def _attention(context: NodeContext) -> NodeEmission:
         context.outputs[index] if index < len(context.outputs) else None
         for index in range(4)
     )
+    if any(ref is not None and ref.elem_type != element for ref in results):
+        raise CompileError(
+            f"Node `{context.label}`: `Attention` output types must match the query."
+        )
     verify_shape(context, context.require_output(0), geometry.y_shape)
     present = _present_emission(context, geometry, element, results)
     scoring = _scoring_emission(context, geometry, element, results)
@@ -429,10 +435,16 @@ def _scoring_emission(
     if geometry.rows == 0:
         return NodeEmission(functions=(), statements=())
 
-    bias = _bias_function(context, mask_type)
+    conversions = Conversions(context.prefix)
+    bias = _bias_function(context, mask_type, conversions)
     largest = combiner(context, soft, largest=True)
     name = kernel_name(
-        context, c_type(element), f"soft{c_type(soft)}", f"mask{c_type(mask_type)}"
+        context,
+        element_type_name(element).lower()
+        if element in HALF_TYPES
+        else c_type(element),
+        f"soft{c_type(soft)}",
+        f"mask{c_type(mask_type)}",
     )
     definition = _ATTENTION_TEMPLATE.substitute(
         name=name,
@@ -445,13 +457,19 @@ def _scoring_emission(
         soft_suffix=math_suffix(soft),
         maximum=largest.name,
         bias=bias.name,
+        query=conversions.read(element, "q_row[lane]"),
+        key=conversions.read(element, "k_row[lane]"),
+        value=conversions.read(element, "v_row[lane]"),
+        stored_score=conversions.write(element, "score"),
+        stored_weight=conversions.write(element, "scores[column]"),
+        answer=conversions.write(element, "weighted"),
     )
     scratch = ScratchBuffer(
         kernel_name(context, "scores", c_type(soft)), soft, geometry.total_seq
     )
     arguments = _scoring_arguments(context, geometry, mask, reported, scratch, mode)
     return NodeEmission(
-        functions=(bias, largest, CFunction(name, definition)),
+        functions=(*conversions.helpers, bias, largest, CFunction(name, definition)),
         statements=(call_kernel(name, arguments),),
         scratch=(scratch,),
     )
@@ -513,9 +531,23 @@ def _scoring_arguments(
     ]
 
 
-def _bias_function(context: NodeContext, mask_type: int) -> CFunction:
-    name = kernel_name(context, "bias", c_type(mask_type))
-    read = _BOOLEAN_MASK if mask_type == TensorProto.BOOL else _ADDITIVE_MASK
+def _bias_function(
+    context: NodeContext, mask_type: int, conversions: Conversions
+) -> CFunction:
+    name = kernel_name(
+        context,
+        "bias",
+        element_type_name(mask_type).lower()
+        if mask_type in HALF_TYPES
+        else c_type(mask_type),
+    )
+    read = (
+        _BOOLEAN_MASK
+        if mask_type == TensorProto.BOOL
+        else _ADDITIVE_MASK.substitute(
+            value=conversions.read(mask_type, "mask[base + column]")
+        )
+    )
     return CFunction(
         name,
         _BIAS_TEMPLATE.substitute(name=name, mask=c_type(mask_type), read=read),

@@ -221,3 +221,59 @@ def test_linear_attention_rejects_mixed_gate_storage(tmp_path: Path) -> None:
     )
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("elem_type", sorted(HALF_TYPES))
+@pytest.mark.parametrize("mode", [0, 2, 3])
+def test_attention_with_mask_and_past(
+    elem_type: int, mode: int, tmp_path: Path
+) -> None:
+    from onnx.reference import ReferenceEvaluator
+
+    inputs = {
+        "q": (elem_type, (2, 4, 3, 5)),
+        "k": (elem_type, (2, 2, 3, 5)),
+        "v": (elem_type, (2, 2, 3, 4)),
+        "mask": (T.BOOL if mode == 3 else elem_type, (3, 5)),
+        "past_k": (elem_type, (2, 2, 2, 5)),
+        "past_v": (elem_type, (2, 2, 2, 4)),
+    }
+    outputs = {
+        "y": (elem_type, (2, 4, 3, 4)),
+        "present_k": (elem_type, (2, 2, 5, 5)),
+        "present_v": (elem_type, (2, 2, 5, 4)),
+        "qk": (elem_type, (2, 4, 3, 5)),
+    }
+    model = _model(
+        helper.make_node(
+            "Attention",
+            list(inputs),
+            list(outputs),
+            qk_matmul_output_mode=mode,
+            softcap=2.0,
+            softmax_precision=T.FLOAT,
+        ),
+        inputs,
+        outputs,
+    )
+    rng = np.random.default_rng(312)
+    feeds = {
+        name: rng.uniform(-1, 1, size=shape).astype(helper.tensor_dtype_to_np_dtype(t))
+        for name, (t, shape) in inputs.items()
+    }
+    feeds["mask"][:, 1] = False if mode == 3 else -np.inf
+    expected = ReferenceEvaluator(model).run(None, feeds)
+    result = compile_onnx(model, tmp_path).load().run(feeds)
+    for name, value in zip(outputs, expected, strict=True):
+        np.testing.assert_array_equal(result[name], value)
+
+
+def test_attention_rejects_mixed_mask_format(tmp_path: Path) -> None:
+    inputs = {name: (T.FLOAT16, (1, 1, 3, 2)) for name in ("q", "k", "v")}
+    model = _model(
+        helper.make_node("Attention", [*inputs, "mask"], ["y"]),
+        {**inputs, "mask": (T.BFLOAT16, (3, 3))},
+        {"y": inputs["q"]},
+    )
+    with pytest.raises(CompileError, match="attn_mask"):
+        compile_onnx(model, tmp_path)
