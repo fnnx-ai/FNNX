@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.onnx.dtypes import c_type
 from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS, UniqueNames
 from fnnx.extras.compilers.c.onnx.kernels import TensorRef
 
@@ -21,9 +22,74 @@ class LoopPlan:
     after: list[str]
 
 
+@dataclass(frozen=True)
+class StatePlan(LoopPlan):
+    finish: list[str]
+
+
+def plan_states(
+    sources: tuple[TensorRef, ...],
+    states: tuple[TensorRef, ...],
+    names: UniqueNames,
+    prefix: str,
+) -> StatePlan:
+    """Hold all prior values until the body has produced all of its results."""
+    if len(sources) != len(states):
+        raise CompileError(
+            "Expected an initial value and output for each carried state."
+        )
+    arguments, results, scratch = [], [], []
+    referenced: set[str] = set()
+    before, after, finish = [], [], []
+    for source, out in zip(sources, states, strict=True):
+        if source.shape != out.shape or source.elem_type != out.elem_type:
+            raise CompileError("Carried state types and extents must be invariant.")
+        temp = names.assign(f"{prefix}_loop_next_state", fallback="loop_buffer")
+        alternate = TensorRef("next_state", out.elem_type, out.shape, temp)
+        scratch.append(alternate)
+        if not out.elem_count:
+            arguments.append(out)
+            results.append(alternate)
+            continue
+        referenced.update((source.expr, out.expr, temp))
+        if not out.shape:
+            before.append(f"{out.expr}[0] = {source.expr}[0];")
+            after.append(f"{out.expr}[0] = {temp}[0];")
+            arguments.append(out)
+            results.append(alternate)
+            continue
+
+        # The first read borrows the input. All writes alternate between two
+        # mutable buffers; at exit only the non-output parity needs a copy.
+        dtype = c_type(out.elem_type)
+        current = names.assign(f"{prefix}_loop_current", fallback="current_state")
+        target = names.assign(f"{prefix}_loop_target", fallback="target_state")
+        arguments.append(replace(out, expr=current))
+        results.append(replace(alternate, expr=target))
+        before.append(f"const {dtype}* {current} = {source.expr};")
+        before.append(f"{dtype}* {target} = {temp};")
+        after.append(f"{current} = {target};")
+        after.append(f"{target} = ({target} == {temp}) ? {out.expr} : {temp};")
+        finish.append(
+            f"if ({current} != {out.expr}) memcpy({out.expr}, {current}, "
+            f"{out.elem_count}u * sizeof(*{out.expr}));"
+        )
+    return StatePlan(
+        tuple(arguments),
+        tuple(results),
+        tuple(scratch),
+        referenced,
+        before,
+        after,
+        finish,
+    )
+
+
 def _validate(
     inputs: tuple[TensorRef | None, ...], outputs: tuple[TensorRef, ...]
 ) -> int | None:
+    if len(inputs) < 2 or len(outputs) < len(inputs) - 2:
+        raise CompileError("Loop requires one output per carried state.")
     for ref, dtype in zip(
         inputs[:2], (TensorProto.INT64, TensorProto.BOOL), strict=True
     ):
@@ -33,13 +99,6 @@ def _validate(
             )
     if not any(inputs[:2]):
         raise CompileError("Loop requires a trip count or an initial condition.")
-    for value, result in zip(inputs[2:], outputs[: len(inputs) - 2], strict=True):
-        if (
-            value is None
-            or value.shape != result.shape
-            or value.elem_type != result.elem_type
-        ):
-            raise CompileError("Loop state types and extents must be invariant.")
     scans = outputs[len(inputs) - 2 :]
     if not scans:
         if inputs[0] is None:
@@ -59,20 +118,23 @@ def plan_loop(
     length = _validate(inputs, outputs)
     limit, initial = inputs[:2]
     states = outputs[: len(inputs) - 2]
+    sources = tuple(ref for ref in inputs[2:] if ref is not None)
+    carried = plan_states(sources, states, names, prefix)
     scratch: list[TensorRef] = []
-    referenced: set[str] = set()
-    before: list[str] = []
-    after: list[str] = []
+    referenced = carried.referenced
+    before = carried.before
+    after = carried.after
 
-    def temporary(name: str, dtype: int, shape: tuple[int, ...] = ()) -> TensorRef:
+    def temporary(name: str, dtype: int) -> TensorRef:
         symbol = names.assign(f"{prefix}_loop_{name}", fallback="loop_buffer")
-        ref = TensorRef(name, dtype, shape, symbol)
+        ref = TensorRef(name, dtype, (), symbol)
         scratch.append(ref)
         return ref
 
     counter = temporary("iteration", TensorProto.INT64)
     condition = temporary("condition", TensorProto.BOOL)
     next_condition = temporary("next_condition", TensorProto.BOOL)
+    scratch.extend(carried.scratch)
     current = f"{counter.expr}[0]"
     active = f"{condition.expr}[0]"
     referenced.update((counter.expr, condition.expr))
@@ -84,43 +146,32 @@ def plan_loop(
     before.append(f"{current} = 0;")
     start = f"{initial.expr}[0]" if initial is not None else "1u"
     before.append(f"{active} = {start};")
-    for source, state in zip(inputs[2:], states, strict=True):
-        assert source is not None
-        if state.elem_count:
-            referenced.update((source.expr, state.expr))
-            before.append(
-                f"memcpy({state.expr}, {source.expr}, {state.elem_count}u * sizeof(*{state.expr}));"
-            )
     test = active if limit is None else f"{active} && {current} < {limit.expr}[0]"
     before.append(f"while ({test}) {{")
     if length is not None:
         before.append(f"if ({current} >= {length}) {{ return {status}; }}")
 
-    # Publish all states together only after the body has finished reading
-    # their previous values. The same row buffers serve every iteration.
-    results = [next_condition]
-    for i, out in enumerate(outputs):
-        scan = i >= len(states)
-        shape = out.shape[1:] if scan else out.shape
-        row = temporary("row" if scan else "next_state", out.elem_type, shape)
+    results = [next_condition, *carried.results]
+    for out in outputs[len(states) :]:
+        row = replace(out, shape=out.shape[1:])
+        if out.elem_count:
+            target = names.assign(f"{prefix}_loop_row", fallback="scan_row")
+            referenced.add(out.expr)
+            before.append(
+                f"{c_type(out.elem_type)}* {target} = {out.expr} + "
+                f"(size_t){current} * {row.elem_count}u;"
+            )
+            row = replace(row, expr=target)
         results.append(row)
-        if not row.elem_count or (scan and length == 0):
-            continue
-        referenced.update((out.expr, row.expr))
-        target = out.expr
-        if scan:
-            target += f" + (size_t){current} * {row.elem_count}u"
-        after.append(
-            f"memcpy({target}, {row.expr}, {row.elem_count}u * sizeof(*{out.expr}));"
-        )
     if initial is not None:
         referenced.add(next_condition.expr)
         after.append(f"{active} = {next_condition.expr}[0];")
     after.extend((f"++{current};", "}"))
     if length is not None:
         after.append(f"if ({current} != {length}) {{ return {status}; }}")
+    after.extend(carried.finish)
     return LoopPlan(
-        (counter, condition, *states),
+        (counter, condition, *carried.arguments),
         tuple(results),
         tuple(scratch),
         referenced,
