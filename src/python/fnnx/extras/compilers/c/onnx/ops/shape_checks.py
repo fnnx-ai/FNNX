@@ -8,11 +8,12 @@ from string import Template
 from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES
+from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, HALF_TYPES
 from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS
 from fnnx.extras.compilers.c.onnx.kernels import CFunction, NodeContext, NodeEmission
 from fnnx.extras.compilers.c.onnx.ops.axes import checked_call
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 
 def reject_if(context: NodeContext, conditions: Sequence[str]) -> tuple[str, ...]:
@@ -37,7 +38,9 @@ def check_values(
     )
 
 
-def axis_extent(context: NodeContext, axis: int) -> tuple[int, tuple[str, ...]]:
+def axis_extent(
+    context: NodeContext, axis: int, conversions: Conversions | None = None
+) -> tuple[int, tuple[str, ...]]:
     """OneHot depth or TopK count at the axis the operand sizes."""
     operand = context.require_input(1)
     output = context.require_output(0)
@@ -50,7 +53,9 @@ def axis_extent(context: NodeContext, axis: int) -> tuple[int, tuple[str, ...]]:
         return int(fixed.reshape(-1)[0]), ()
     extent = output.shape[axis]
     value = f"{operand.expr}[0]"
-    if operand.elem_type in FLOAT_TYPES:
+    if conversions is not None:
+        value = conversions.read(operand.elem_type, value)
+    if operand.elem_type in FLOAT_TYPES | HALF_TYPES:
         # OneHot truncates floating depth before use. Compare in double to
         # reject NaN and infinity without an out-of-range conversion to int.
         value = f"trunc((double){value})"

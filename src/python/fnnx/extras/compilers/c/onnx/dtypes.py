@@ -147,6 +147,7 @@ _REDUCED_FORMATS = {
     "Einsum": HALF_TYPES,
     "LinearAttention": HALF_TYPES,
     "MatMul": HALF_TYPES,
+    "OneHot": HALF_TYPES,
     "Range": HALF_TYPES,
     "ReverseSequence": HALF_TYPES,
     "Softmax": HALF_TYPES,

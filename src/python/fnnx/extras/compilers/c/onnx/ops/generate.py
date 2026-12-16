@@ -43,9 +43,8 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import expand, math_suffix
 from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 from fnnx.extras.compilers.c.onnx.ops.shape_checks import axis_extent
 
-# OneHot-11 only clarified how a negative axis is counted; EyeLike-22 and Trilu's single
-# revision widened nothing this compiler compiles differently. ReverseSequence-28 adds bfloat16.
-_ONE_HOT_VERSIONS = (9, 11)
+# OneHot-11 introduced negative indices. Revision 28 adds bfloat16 values.
+_ONE_HOT_VERSIONS = (9, 11, 28)
 _EYE_LIKE_VERSIONS = (9, 22)
 _TRILU_VERSIONS = (14,)
 _REVERSE_SEQUENCE_VERSIONS = (10, 28)
@@ -63,24 +62,12 @@ static void $name(
     for (before = 0; before < outer; ++before) {
         for (position = 0; position < depth; ++position) {
             for (after = 0; after < inner; ++after) {
-                const $index folded =
-                    $fold(indices[before * inner + after], ($index)depth);
+                const size_t folded = $fold($read, depth);
                 out[(before * depth + position) * inner + after] =
-                    (folded == ($index)position) ? values[1] : values[0];
+                    (folded == position) ? values[1] : values[0];
             }
         }
     }
-}""")
-
-# ONNX folds an index into the range the depth allows, which is what the reference evaluator
-# computes with numpy's `mod`: the result takes the sign of the depth, where C's `%` takes
-# the sign of the index. An index of a floating-point type folds the same way and then
-# matches no position unless it is a whole number, exactly as comparing the two would.
-_FOLD_TEMPLATE = Template("""\
-static $element $name($element value, $element depth)
-{
-    const $element folded = $modulo;
-    return $adjust;
 }""")
 
 _EYE_LIKE_TEMPLATE = Template("""\
@@ -275,7 +262,8 @@ def _one_hot(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
     rank = len(indices.shape)
     axis = normalize_axis(context, context.int_attribute("axis"), rank + 1)
-    depth, checks = axis_extent(context, axis)
+    conversions = Conversions(context.prefix)
+    depth, checks = axis_extent(context, axis, conversions)
     verify_shape(context, result, (*indices.shape[:axis], depth, *indices.shape[axis:]))
     if values.elem_count != 2:
         raise CompileError(
@@ -283,12 +271,16 @@ def _one_hot(context: NodeContext) -> NodeEmission:
             f"`{values.name}`, which holds {values.elem_count}; ONNX defines it as two."
         )
     if result.elem_count == 0:
-        return NodeEmission(functions=(), statements=checks)
+        return NodeEmission(functions=tuple(conversions.helpers), statements=checks)
 
     fold = _fold(context, indices.elem_type)
-    name = kernel_name(context, c_type(result.elem_type), c_type(indices.elem_type))
+    read = conversions.read(indices.elem_type, "indices[before * inner + after]")
+    name = kernel_name(
+        context, c_type(result.elem_type), numpy_dtype_name(indices.elem_type)
+    )
     return NodeEmission(
         functions=(
+            *conversions.helpers,
             fold,
             CFunction(
                 name,
@@ -297,6 +289,7 @@ def _one_hot(context: NodeContext) -> NodeEmission:
                     element=c_type(result.elem_type),
                     index=c_type(indices.elem_type),
                     fold=fold.name,
+                    read=read,
                 ),
             ),
         ),
@@ -318,27 +311,29 @@ def _one_hot(context: NodeContext) -> NodeEmission:
 
 
 def _fold(context: NodeContext, elem_type: int) -> CFunction:
-    """An index folded into `[0, depth)`, at whatever type the indices are given in."""
-    element = c_type(elem_type)
-    modulo = (
-        f"fmod{math_suffix(elem_type)}(value, depth)"
-        if elem_type in FLOAT_TYPES
-        else "value % depth"
-    )
-    # An unsigned index is already inside the range, and comparing one against zero is a
-    # diagnostic the artifact's `-Werror` build turns into a failure.
-    adjust = (
-        "folded"
-        if elem_type in UNSIGNED_TYPES
-        else "(folded < 0) ? folded + depth : folded"
-    )
+    """Map valid negative indices once. Depth is the unmatched sentinel."""
+    floating = elem_type in FLOAT_TYPES | HALF_TYPES
+    element = "double" if floating else c_type(elem_type)
     name = f"{context.prefix}_onehot_fold_{element}"
-    return CFunction(
-        name,
-        _FOLD_TEMPLATE.substitute(
-            name=name, element=element, modulo=modulo, adjust=adjust
-        ),
-    )
+    lines = [f"static size_t {name}({element} value, size_t depth)", "{"]
+    if floating:
+        # As in the reference evaluator, a fractional index matches no class.
+        lines.append(
+            "    if (!isfinite(value) || value != trunc(value) || "
+            "value < -0x1p63 || value >= 0x1p63) return depth;"
+        )
+    if elem_type not in UNSIGNED_TYPES:
+        if context.since_version >= 11:
+            lines += [
+                "    if (value < 0) {",
+                "        const uint64_t distance = 0u - (uint64_t)(int64_t)value;",
+                "        return distance <= depth ? depth - (size_t)distance : depth;",
+                "    }",
+            ]
+        else:
+            lines.append("    if (value < 0) return depth;")
+    lines += ["    return (uint64_t)value < depth ? (size_t)value : depth;", "}"]
+    return CFunction(name, "\n".join(lines))
 
 
 def _eye_like(context: NodeContext) -> NodeEmission:
