@@ -885,7 +885,12 @@ class _ProgramBuilder:
             )
         )
         self._mark_emitted(context, emission.statements)
-        self._emit(emission.statements, label)
+        statements = emission.statements
+        # A C99 compound literal lives until its enclosing block ends. End
+        # shape and stride arrays at the call so the next kernel can reuse stack.
+        if any("[]){" in statement for statement in statements):
+            statements = ("{", *statements, "}")
+        self._emit(statements, label)
 
     def _expand_node(
         self,

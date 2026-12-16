@@ -146,3 +146,44 @@ def test_different_schedule_at_one_size_disables_reuse() -> None:
     assert len(plan_memory(build({"batch": 8})).scratch) == 2
     verified = specialize(build, dims, dim_bindings={})
     assert len(plan_memory(verified).scratch) == 3
+
+
+def test_geometry_arrays_live_only_during_one_kernel(tmp_path: Path) -> None:
+    layer_names = ["x", "a", "b", "c", "d", "e", "y"]
+    nodes = [
+        helper.make_node(
+            "AveragePool", [source], [target], kernel_shape=[3], pads=[1, 1]
+        )
+        for source, target in zip(layer_names, layer_names[1:])
+    ]
+    signature: list[int | str] = ["batch", 2, 6]
+    model = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "geometry",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, signature)],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, signature)],
+        ),
+        opset_imports=[helper.make_opsetid("", 22)],
+    )
+    body = build_program(prepare_model(load_model(model))).body
+    calls = [i for i, statement in enumerate(body) if "(const size_t[])" in statement]
+    assert len(calls) == len(nodes)
+    for i in calls:
+        assert body[i - 1] == "{"
+        assert body[i + 1] == "}"
+
+    result = compile_onnx(model, tmp_path, runtime_dims={"batch": 5})
+    assert result.report["memory"]["arena_bytes"] == 2 * 5 * 2 * 6 * 4
+    compiled = result.load()
+    for batch in (1, 5, 3):
+        data = np.arange(batch * 12, dtype=np.float32).reshape(batch, 2, 6)
+        expected = data.copy()
+        for _ in nodes:
+            source = expected.copy()
+            expected[..., 0] = source[..., :2].mean(axis=-1)
+            expected[..., -1] = source[..., -2:].mean(axis=-1)
+            expected[..., 1:-1] = (
+                source[..., :-2] + source[..., 1:-1] + source[..., 2:]
+            ) / 3
+        np.testing.assert_array_equal(compiled.run(x=data)["y"], expected)
