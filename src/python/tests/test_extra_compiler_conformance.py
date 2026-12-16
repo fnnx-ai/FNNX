@@ -476,6 +476,34 @@ def _tolerances(model: ModelProto, rtol: float, atol: float) -> tuple[float, flo
     return rtol, atol
 
 
+def _compare_outputs(
+    expected: Sequence[Any],
+    actual: Sequence[Any],
+    *,
+    rtol: float,
+    atol: float,
+    model_dir: str,
+) -> None:
+    # ONNX 1.22 recurses into sequence items as if each were a list of
+    # tensors. That skips the item-count check and calls len() on scalars.
+    assert len(actual) == len(expected), f"Incorrect output count in {model_dir}."
+    for wanted, got in zip(expected, actual, strict=True):
+        if isinstance(wanted, (list, tuple)):
+            assert isinstance(got, (list, tuple)), (
+                f"Expected a sequence in {model_dir}."
+            )
+            _compare_outputs(wanted, got, rtol=rtol, atol=atol, model_dir=model_dir)
+        elif wanted is None or got is None:
+            assert wanted is got, f"Incorrect optional presence in {model_dir}."
+        else:
+            assert not isinstance(got, (list, tuple)), (
+                f"Expected a tensor in {model_dir}."
+            )
+            Runner.assert_similar_outputs(
+                [wanted], [got], rtol=rtol, atol=atol, model_dir=model_dir
+            )
+
+
 def _execute(model_dir: Path, *, rtol: float, atol: float) -> None:
     """Compile a corpus test, run every data set it ships, compare against its outputs."""
     model_path = model_dir / "model.onnx"
@@ -493,7 +521,7 @@ def _execute(model_dir: Path, *, rtol: float, atol: float) -> None:
             outputs = compiled.run(
                 {spec.name: feeds[spec.name] for spec in compiled.inputs}
             )
-            Runner.assert_similar_outputs(
+            _compare_outputs(
                 expected,
                 [outputs[entry.name] for entry in model.graph.output],
                 rtol=rtol,
@@ -677,3 +705,32 @@ def test_a_model_the_compiler_rejects_fails_the_case(tmp_path):
 
     with pytest.raises(CompileError, match="NonZero"):
         _execute(case, rtol=ONNX_DEFAULT_RTOL, atol=ONNX_DEFAULT_ATOL)
+
+
+def test_nested_scalar_tensors_use_the_upstream_tolerance_and_dtype_checks() -> None:
+    import numpy as np
+
+    scalar = np.array(0, dtype=np.float32)
+    expected = [[scalar, scalar]]
+
+    def compare(value: Any) -> None:
+        _compare_outputs(expected, [value], rtol=1e-5, atol=1e-7, model_dir="test")
+
+    compare([scalar, scalar])
+    for incorrect in (
+        None,
+        scalar,
+        [],
+        [scalar],
+        [scalar, scalar, scalar],
+        [scalar, None],
+        [scalar, [scalar]],
+        [scalar, scalar.reshape(1)],
+        [scalar, scalar.astype(np.float64)],
+        [scalar, scalar + np.float32(1)],
+    ):
+        with pytest.raises(AssertionError):
+            compare(incorrect)
+    _compare_outputs([None], [None], rtol=1e-5, atol=1e-7, model_dir="test")
+    with pytest.raises(AssertionError):
+        _compare_outputs([None], [[]], rtol=1e-5, atol=1e-7, model_dir="test")
