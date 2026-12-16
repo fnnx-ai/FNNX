@@ -124,11 +124,11 @@ class TestAnnotationsAndDefaults(unittest.TestCase):
             for default in ("0.1", "", None):
                 with self.subTest(field=field, default=default):
                     manifest = _manifest()
-                    manifest[field][0]["default"] = default
+                    manifest[field][0]["default_value"] = default
                     validate_manifest(manifest)
 
             manifest = _manifest()
-            manifest[field][0]["default"] = 0.1
+            manifest[field][0]["default_value"] = 0.1
             with self.subTest(field=field), self.assertRaises(Exception):
                 validate_manifest(manifest)
 

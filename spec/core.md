@@ -101,7 +101,8 @@ An IO entry declares one named value crossing the artifact boundary. Every entry
 | --- | --- | --- | --- |
 | `name` | string | yes | The name callers use for this value. Names MUST be unique within `inputs` and within `outputs`. |
 | `content_type` | string | yes | The content type of the value. |
-| `tags` | array of string | no | Tags describing this value. |
+| `description` | string or null | no | Human-readable description. |
+| `tags` | array of string or null | no | Tags describing this value. |
 | `annotations` | object, string to string, or null | no | [Annotations](#annotations) describing this value. |
 
 The content type decides the remaining fields of the entry. [Content types](#content-types) defines the two content types and the fields each one adds.
@@ -112,24 +113,24 @@ A Var declares an out-of-band parameter of the computation.
 | --- | --- | --- | --- |
 | `name` | string | yes | The name of the dynamic attribute or environment variable. |
 | `description` | string | yes | Human-readable description, possibly empty. |
-| `tags` | array of string | no | Tags describing this parameter. |
+| `tags` | array of string or null | no | Tags describing this parameter. |
 | `annotations` | object, string to string, or null | no | [Annotations](#annotations) describing this parameter. |
-| `default` | string or null | no | Value suggested for this parameter when none is supplied, see [Default values](#default-values). |
+| `default_value` | string or null | no | Value suggested for this parameter when none is supplied, see [Default values](#default-values). |
 
 `dynamic_attributes` and `env_vars` document which parameters exist and what they mean. They do not gate execution. Attribute and environment variable values are strings. A caller MAY pass an attribute that `manifest.dynamic_attributes` does not declare, and consumers MUST pass it on. A caller MAY omit a declared attribute, and consumers MUST NOT reject the invocation for that reason. The operation instance declarations or the variant decide whether an attribute is required.
 
 ### Default values
 
-A Var MAY declare a `default`. What the default does depends on the list that holds the Var. A `default` of null is the same as no `default`.
+A Var MAY declare a `default_value`. What the default does depends on the list that holds the Var. A `default_value` of null is the same as no `default_value`.
 
-| Declared in | Effect of `default` |
+| Declared in | Effect of `default_value` |
 | --- | --- |
 | `dynamic_attributes` | The consumer MUST apply it when the caller omits the attribute. |
 | `env_vars` | A suggestion. The execution environment decides whether and how to apply it. |
 
 **Dynamic attributes.** Before it starts the computation, the consumer adds the default of every declared attribute that the caller omitted. Only absence triggers the default. A supplied empty string MUST be passed through unchanged. An omitted attribute without a default stays absent. This step is the same for every variant. Where a variant or an operation refers to the attributes supplied by the caller, it means the result of this step.
 
-An operation instance can declare a `default_value` of its own for the same attribute. The caller's value comes first, then the manifest `default`, then the `default_value` of the operation instance.
+An operation instance can declare a `default_value` of its own for the same attribute. The caller's value comes first, then the `default_value` in the manifest, then the `default_value` of the operation instance.
 
 **Environment variables.** A default in `env_vars` informs whoever sets up the environment, for example a deployment form that prefills the value. Producers SHOULD NOT assume that every execution environment applies it.
 
@@ -140,10 +141,10 @@ For example, an artifact declares one parameter of each kind:
 ```json
 {
     "dynamic_attributes": [
-        {"name": "temperature", "description": "Sampling temperature.", "default": "0.1"}
+        {"name": "temperature", "description": "Sampling temperature.", "default_value": "0.1"}
     ],
     "env_vars": [
-        {"name": "LLM_BASE_URL", "description": "Endpoint of the model provider.", "default": "https://llm.example.org/v1"}
+        {"name": "LLM_BASE_URL", "description": "Endpoint of the model provider.", "default_value": "https://llm.example.org/v1"}
     ]
 }
 ```

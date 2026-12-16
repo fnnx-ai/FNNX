@@ -12,6 +12,11 @@ schema = {
                         "type": "string",
                     },
                     "dtype": {"title": "Dtype", "type": "string"},
+                    "description": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "title": "Description",
+                    },
                     "tags": {
                         "anyOf": [
                             {"items": {"type": "string"}, "type": "array"},
@@ -49,6 +54,11 @@ schema = {
                         "pattern": "^(Array\\[.+\\]|NDContainer\\[.+\\])$",
                         "title": "Dtype",
                         "type": "string",
+                    },
+                    "description": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "title": "Description",
                     },
                     "tags": {
                         "anyOf": [
@@ -102,10 +112,10 @@ schema = {
                         "default": None,
                         "title": "Annotations",
                     },
-                    "default": {
+                    "default_value": {
                         "anyOf": [{"type": "string"}, {"type": "null"}],
                         "default": None,
-                        "title": "Default",
+                        "title": "Default Value",
                     },
                 },
                 "required": ["name", "description"],

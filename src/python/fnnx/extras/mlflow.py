@@ -467,7 +467,9 @@ def create_meta_callback(
     def _callback(file_obj) -> None:
         file_obj.create_file(
             "meta.json",
-            json.dumps([entry.model_dump()], indent=4, default=str),
+            json.dumps(
+                [entry.model_dump(exclude_unset=True)], indent=4, default=str
+            ),
         )
 
     return _callback

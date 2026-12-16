@@ -17,6 +17,18 @@
                         "title": "Dtype",
                         "type": "string"
                     },
+                    "description": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Description"
+                    },
                     "tags": {
                         "anyOf": [
                             {
@@ -72,6 +84,18 @@
                         "pattern": "^(Array\\[.+\\]|NDContainer\\[.+\\])$",
                         "title": "Dtype",
                         "type": "string"
+                    },
+                    "description": {
+                        "anyOf": [
+                            {
+                                "type": "string"
+                            },
+                            {
+                                "type": "null"
+                            }
+                        ],
+                        "default": null,
+                        "title": "Description"
                     },
                     "tags": {
                         "anyOf": [
@@ -167,7 +191,7 @@
                         "default": null,
                         "title": "Annotations"
                     },
-                    "default": {
+                    "default_value": {
                         "anyOf": [
                             {
                                 "type": "string"
@@ -177,7 +201,7 @@
                             }
                         ],
                         "default": null,
-                        "title": "Default"
+                        "title": "Default Value"
                     }
                 },
                 "required": [

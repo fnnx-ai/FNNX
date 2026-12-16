@@ -11,6 +11,7 @@ class ModelIO(BaseModel):
     name: str
     content_type: str
     dtype: str
+    description: str | None = None
     tags: list[str] | None = None
     annotations: dict[str, str] | None = None
 
@@ -34,7 +35,7 @@ class Var(BaseModel):
     description: str
     tags: list[str] | None = None
     annotations: dict[str, str] | None = None
-    default: str | None = None
+    default_value: str | None = None
 
 
 class Manifest(BaseModel):

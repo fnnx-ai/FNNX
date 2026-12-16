@@ -204,8 +204,8 @@ class TestRuntimeDependencies(unittest.TestCase):
 
 
 class TestPyfuncArchive(unittest.TestCase):
-    # Update the digest only when the written format changes on purpose.
-    ARCHIVE_SHA256 = "f3cf19ee677805efd9434a7dcf7ed54a9254ff95ac5b6793a4227cd04c6fe108"
+    # The digest of the archive the builder wrote before it shared code with OnnxBuilder.
+    ARCHIVE_SHA256 = "d5c5180ee87e081fa07665a7f005a159b20f8a20292820a3a032331ac62c2561"
 
     def _build(self, root: Path) -> bytes:
         source = root / "pyfunc_source.py"
@@ -257,6 +257,44 @@ class TestPyfuncArchive(unittest.TestCase):
             digest = hashlib.sha256(self._build(Path(directory))).hexdigest()
 
         self.assertEqual(digest, self.ARCHIVE_SHA256)
+
+    def test_fields_added_in_spec_0_2_are_written_only_when_set(self) -> None:
+        annotations = {"example.org::owner:v1": "team-a"}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "pyfunc_source.py"
+            source.write_text("class Model:\n    pass\n")
+            builder = PyfuncBuilder(PyFuncSpec(str(source), "Model"))
+            builder.define_dtype("ext::record", {"type": "object"})
+            builder.add_input(
+                JSON(
+                    name="x",
+                    content_type="JSON",
+                    dtype="ext::record",
+                    description="The record.",
+                    annotations=annotations,
+                )
+            )
+            builder.add_output(
+                JSON(name="y", content_type="JSON", dtype="ext::record")
+            )
+            builder.add_env_var(Var(name="SET", description="", default_value=""))
+            builder.add_env_var(Var(name="UNSET", description=""))
+            archive = Path(directory) / "model.fnnx"
+            builder.save(str(archive))
+            with tarfile.open(archive) as tar:
+                manifest_file = tar.extractfile("manifest.json")
+                assert manifest_file is not None
+                manifest = json.load(manifest_file)
+
+        self.assertNotIn("annotations", manifest)
+        x, y = manifest["inputs"][0], manifest["outputs"][0]
+        self.assertEqual(x["description"], "The record.")
+        self.assertEqual(x["annotations"], annotations)
+        self.assertNotIn("description", y)
+        self.assertNotIn("annotations", y)
+        with_default, without_default = manifest["env_vars"]
+        self.assertEqual(with_default["default_value"], "")
+        self.assertNotIn("default_value", without_default)
 
 
 class TestOnnxBuilderWithoutOnnx(unittest.TestCase):

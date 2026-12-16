@@ -35,6 +35,22 @@ def asjson(obj):
     return json.dumps(asdict(obj), indent=4)
 
 
+def _manifest_json(manifest: Manifest) -> str:
+    # Fields added in spec 0.2.0 are left out when unset instead of written as null, so
+    # that a manifest without them stays identical to one from an earlier version.
+    def unset(entry: PydanticBaseModel) -> set[str]:
+        added = {"annotations", "default_value", "description"}
+        return {name for name in added if getattr(entry, name, "") is None}
+
+    exclude: dict[str, Any] = {
+        field: {i: unset(entry) for i, entry in enumerate(getattr(manifest, field))}
+        for field in ("inputs", "outputs", "dynamic_attributes", "env_vars")
+    }
+    if manifest.annotations is None:
+        exclude["annotations"] = True
+    return manifest.model_dump_json(indent=4, exclude=exclude)
+
+
 PYTHON_VERSION = (
     f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
 )
@@ -282,7 +298,7 @@ class PyfuncBuilder(BaseBuilder):
         manifest = self._make_manifest("pyfunc")
 
         f = File(path)
-        f.create_file("manifest.json", asjson(manifest))
+        f.create_file("manifest.json", _manifest_json(manifest))
         f.create_file("dtypes.json", json.dumps(self._extra_dtypes))
         f.create_file("env.json", json.dumps(self._make_env()))
         f.create_file("variant_artifacts/__pyfunc__.py", self.pyfunc_content)
@@ -594,7 +610,9 @@ class OnnxBuilder(BaseBuilder):
 
         f = File(path)
         try:
-            f.create_file("manifest.json", asjson(self._make_manifest("pipeline")))
+            f.create_file(
+                "manifest.json", _manifest_json(self._make_manifest("pipeline"))
+            )
             f.create_file("ops.json", json.dumps([op_instance], indent=4))
             f.create_file("variant_config.json", asjson(PipelineVariant(nodes=[node])))
             f.create_file("dtypes.json", json.dumps(self._extra_dtypes))
