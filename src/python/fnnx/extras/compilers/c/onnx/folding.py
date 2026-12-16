@@ -30,7 +30,7 @@ from onnx.reference.ops.aionnxml._op_list import (
 )
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import E8M0
+from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES, E8M0
 from fnnx.extras.compilers.c.onnx.loader import (
     ML_DOMAIN,
     OPTIMIZER_DOMAIN,
@@ -449,6 +449,7 @@ def _static_value(
     if node.op_type not in _SHAPE_ONLY_OPS and node.op_type not in {
         "Identity",
         "Cast",
+        "Mod",
         "Range",
     }:
         return None
@@ -457,6 +458,8 @@ def _static_value(
     )
     if revision is None:
         return None
+    if node.op_type == "Mod" and revision in (10, 13, 28):
+        return _integer_mod(node, constants, revision)
     if node.op_type == "Range" and revision == 11:
         return _integer_range(node, constants)
     if len(node.input) != 1:
@@ -493,6 +496,40 @@ def _static_value(
         result.name = output
         return result
     return None
+
+
+def _integer_mod(
+    node: NodeProto, constants: Mapping[str, TensorProto], revision: int
+) -> TensorProto | None:
+    # ONNX uses an unversioned Mod evaluator. The integer remainder needed
+    # by shape expressions is exact even across the Mod-28 floating change.
+    if len(node.input) != 2 or not all(name in constants for name in node.input):
+        return None
+    left, right = (constants[name] for name in node.input)
+    if left.data_type != right.data_type or left.data_type not in C_TYPES:
+        return None
+    if helper.tensor_dtype_to_np_dtype(left.data_type).kind not in "iu":
+        return None
+    if (
+        node.overload
+        or len(node.attribute) > 1
+        or any(
+            a.name != "fmod" or a.type != AttributeProto.INT or a.i not in (0, 1)
+            for a in node.attribute
+        )
+    ):
+        raise CompileError("Invalid Mod attributes.")
+    truncated = bool(node.attribute and node.attribute[0].i)
+    try:
+        x, y = to_array(left), to_array(right)
+        if x.size and np.any(y == 0):
+            raise CompileError("Integer Mod requires nonzero divisors.")
+        if truncated and revision == 13:
+            return None
+        result = np.fmod(x, y) if truncated else np.remainder(x, y)
+    except (TypeError, ValueError) as error:
+        raise CompileError(f"Invalid constant Mod operands: {error}") from error
+    return from_array(np.asarray(result), node.output[0])
 
 
 def _integer_range(
