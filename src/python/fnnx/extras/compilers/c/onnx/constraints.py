@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from onnx import GraphProto, NodeProto, TensorProto, TypeProto, helper
 
 from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.onnx.branches import graph_names
 from fnnx.extras.compilers.c.onnx.loader import STANDARD_DOMAIN, normalize_domain
 from fnnx.extras.compilers.c.onnx.shapes import static_shape, tensor_types
 
@@ -94,3 +95,32 @@ def constrain_inputs(graph: GraphProto) -> dict[str, tuple[int, ...]]:
         graph.initializer.append(helper.make_tensor(fixed, dtype, expected, values))
         node.input[index] = fixed
     return checks
+
+
+def scalarize_ranges(graph: GraphProto) -> bool:
+    """Some ONNX functions use a one-element Split result as a Range operand."""
+    if not any(node.op_type == "Range" for node in graph.node):
+        return False
+    types = tensor_types(graph)
+    produced = {name for node in graph.node for name in node.output if name}
+    used = set(graph_names(graph))
+    scalars: dict[str, str] = {}
+    nodes: list[NodeProto] = []
+    for node in graph.node:
+        if node.op_type == "Range" and not normalize_domain(node.domain):
+            for i, name in enumerate(node.input):
+                if name not in produced or static_shape(types.get(name)) != (1,):
+                    continue
+                if name not in scalars:
+                    scalar = f"{name}_scalar"
+                    while scalar in used:
+                        scalar += "_"
+                    scalars[name] = scalar
+                    used.add(scalar)
+                    nodes.append(helper.make_node("Squeeze", [name], [scalar]))
+                node.input[i] = scalars[name]
+        nodes.append(node)
+    if scalars:
+        del graph.node[:]
+        graph.node.extend(nodes)
+    return bool(scalars)

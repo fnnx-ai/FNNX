@@ -43,14 +43,14 @@ def _selected(
     return branches["then_branch" if to_array(condition).item() else "else_branch"]
 
 
-def _names(graph: GraphProto) -> Iterator[str]:
+def graph_names(graph: GraphProto) -> Iterator[str]:
     for entry in (*graph.input, *graph.output, *graph.initializer, *graph.value_info):
         yield entry.name
     for node in graph.node:
         yield from node.input
         yield from node.output
         for nested in _subgraphs(node):
-            yield from _names(nested)
+            yield from graph_names(nested)
 
 
 def _redirect(node: NodeProto, renamed: Mapping[str, str]) -> None:
@@ -74,7 +74,7 @@ def inline_constant_branches(graph: GraphProto) -> bool:
     if not any(node.op_type == "If" for node in graph.node):
         return False
     constants = {tensor.name: tensor for tensor in graph.initializer}
-    used = set(_names(graph))
+    used = set(graph_names(graph))
     fresh = (name for i in count() if (name := f"branch_{i}") not in used)
     result: list[NodeProto] = []
     changed = False

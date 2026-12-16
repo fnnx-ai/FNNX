@@ -14,7 +14,7 @@ from fnnx.extras.compilers.c.onnx.bounds import (
     pack_sequences,
 )
 from fnnx.extras.compilers.c.onnx.branches import inline_constant_branches
-from fnnx.extras.compilers.c.onnx.constraints import constrain_inputs
+from fnnx.extras.compilers.c.onnx.constraints import constrain_inputs, scalarize_ranges
 from fnnx.extras.compilers.c.onnx.layout import infer_layouts
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
 from fnnx.extras.compilers.c.onnx.scan import ScanBudget, unroll_scans
@@ -56,7 +56,8 @@ def prepare_model(
     input_checks = constrain_inputs(model.graph)
     scan_budget = ScanBudget()
     while (
-        folding.fold_constants(model, loaded.opsets)
+        scalarize_ranges(model.graph)
+        or folding.fold_constants(model, loaded.opsets)
         or inline_constant_branches(model.graph)
         or unroll_scans(model, loaded.opsets, scan_budget)
         or infer_layouts(model.graph)
