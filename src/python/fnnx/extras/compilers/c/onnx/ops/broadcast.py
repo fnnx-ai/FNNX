@@ -15,7 +15,14 @@ from string import Template
 
 from onnx import TensorProto
 
-from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, c_type
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    BINARY_FORMATS,
+    FLOAT_TYPES,
+    HALF_TYPES,
+    POINTWISE_FORMATS,
+    c_type,
+    element_type_name,
+)
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
@@ -24,6 +31,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     TensorRef,
     broadcast_strides,
 )
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 _POINTWISE_TEMPLATE = Template("""\
 static void $name(
@@ -103,6 +111,15 @@ def elementwise(
     differs for a reason the operand types do not capture, such as an attribute that selects
     between two formulas; `helpers` are functions the expression calls, emitted first.
     """
+    # Decode scalars inside the loop, preserving the compact tensor storage.
+    conversions = None
+    if operands and operands[0].elem_type in POINTWISE_FORMATS.get(
+        context.node.op_type, ()
+    ):
+        conversions = Conversions(context.prefix)
+        variant += "_" + element_type_name(operands[0].elem_type).lower()
+        if result.elem_type in BINARY_FORMATS:
+            expression = conversions.write(result.elem_type, expression)
     aligned = all(operand.shape == result.shape for operand in operands)
     name = _kernel_name(context, operands, result, variant, aligned)
     parameters = [f"    {c_type(result.elem_type)}* out"]
@@ -120,7 +137,7 @@ def elementwise(
         definition = _POINTWISE_TEMPLATE.substitute(
             name=name,
             parameters=",\n".join(parameters),
-            reads=_reads(operands, lambda index: "index"),
+            reads=_reads(operands, lambda index: "index", conversions),
             expression=expression,
         )
         call = _call(name, [*arguments, f"{result.elem_count}u"])
@@ -142,7 +159,7 @@ def elementwise(
                 f"            offset{index} += coordinate * strides{index}[axis];"
                 for index in range(len(operands))
             ),
-            reads=_reads(operands, lambda index: f"offset{index}"),
+            reads=_reads(operands, lambda index: f"offset{index}", conversions),
             expression=expression,
         )
         call = _call(
@@ -155,6 +172,8 @@ def elementwise(
                 *(extents(stride) for stride in strides),
             ],
         )
+    if conversions is not None:
+        helpers = (*conversions.helpers, *helpers)
     return NodeEmission(
         functions=(*helpers, CFunction(name, definition)), statements=(call,)
     )
@@ -172,7 +191,10 @@ def pointwise(
     result = context.require_output(0)
     return elementwise(
         context,
-        expression=expand(template, result.elem_type),
+        expression=expand(
+            template,
+            TensorProto.FLOAT if result.elem_type in HALF_TYPES else result.elem_type,
+        ),
         operands=(context.require_input(0),),
         result=result,
         scalars=scalars,
@@ -219,12 +241,20 @@ def math_suffix(elem_type: int) -> str:
     return "" if elem_type == TensorProto.DOUBLE else "f"
 
 
-def _reads(operands: Sequence[TensorRef], offset: Callable[[int], str]) -> str:
-    return "\n".join(
-        f"        const {c_type(operand.elem_type)} x{index} = "
-        f"in{index}[{offset(index)}];"
-        for index, operand in enumerate(operands)
-    )
+def _reads(
+    operands: Sequence[TensorRef],
+    offset: Callable[[int], str],
+    conversions: Conversions | None,
+) -> str:
+    lines = []
+    for index, operand in enumerate(operands):
+        value = f"in{index}[{offset(index)}]"
+        element = c_type(operand.elem_type)
+        if conversions is not None and operand.elem_type in BINARY_FORMATS:
+            value = conversions.read(operand.elem_type, value)
+            element = "float"
+        lines.append(f"        const {element} x{index} = {value};")
+    return "\n".join(lines)
 
 
 def _call(name: str, arguments: Sequence[str]) -> str:

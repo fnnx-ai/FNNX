@@ -10,6 +10,7 @@ from onnx import TensorProto
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
     FLOAT_TYPES,
+    HALF_TYPES,
     UNSIGNED_TYPES,
     c_type,
     element_type_name,
@@ -156,10 +157,17 @@ def _extremum(context: NodeContext, *, largest: bool) -> NodeEmission:
     expression = "x0"
     helpers: tuple[CFunction, ...] = ()
     if len(operands) > 1:
-        helper = combiner(context, result.elem_type, largest=largest)
+        compute = (
+            TensorProto.FLOAT if result.elem_type in HALF_TYPES else result.elem_type
+        )
+        helper = combiner(context, compute, largest=largest)
         helpers = (helper,)
         for index in range(1, len(operands)):
-            expression = f"{helper.name}({expression}, x{index})"
+            # numpy's float16 extrema preserve the left zero on a tie.
+            if result.elem_type == TensorProto.FLOAT16:
+                expression = f"{helper.name}(x{index}, {expression})"
+            else:
+                expression = f"{helper.name}({expression}, x{index})"
     return elementwise(
         context,
         expression=expression,
@@ -189,13 +197,14 @@ def _mod(context: NodeContext) -> NodeEmission:
     right = context.require_input(1)
     result = context.require_output(0)
     truncated = bool(context.attribute("fmod", 0))
-    if result.elem_type in FLOAT_TYPES and not truncated:
+    floating = result.elem_type in FLOAT_TYPES | HALF_TYPES
+    if floating and not truncated:
         raise CompileError(
             f"Node `{context.label}`: Mod on `{element_type_name(result.elem_type)}` "
             "tensors requires the `fmod` attribute to be 1, as the ONNX spec does."
         )
     helpers: tuple[CFunction, ...] = ()
-    if result.elem_type in FLOAT_TYPES:
+    if floating:
         expression = f"fmod{math_suffix(result.elem_type)}(x0, x1)"
         variant = "_truncated"
     elif truncated or result.elem_type in UNSIGNED_TYPES:
@@ -265,7 +274,7 @@ def _integer_pow(context: NodeContext, elem_type: int, exponent_type: int) -> CF
 
 def _abs(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
-    if result.elem_type in FLOAT_TYPES:
+    if result.elem_type in FLOAT_TYPES | HALF_TYPES:
         return pointwise(context, "fabs$f(x0)")
     if result.elem_type in UNSIGNED_TYPES:
         return pointwise(context, "x0")

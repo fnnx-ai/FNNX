@@ -9,7 +9,7 @@ from string import Template
 from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, c_type
+from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, HALF_TYPES, c_type
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
@@ -90,11 +90,10 @@ _PLAIN_ACTIVATIONS: dict[str, tuple[tuple[int, ...], str]] = {
 
 def _relu(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
-    # The spec is `max(0, x)`, evaluated as numpy's `maximum`: NaN propagates and -0 comes
-    # out as +0, both of which a plain `value > 0 ? value : 0` would get wrong.
-    guard = (
-        "x0 > $zero || isnan(x0)" if result.elem_type in FLOAT_TYPES else "x0 > $zero"
-    )
+    # numpy keeps negative zero only for float16 in maximum(x, 0).
+    guard = "x0 >= $zero" if result.elem_type == TensorProto.FLOAT16 else "x0 > $zero"
+    if result.elem_type in FLOAT_TYPES | HALF_TYPES:
+        guard += " || isnan(x0)"
     return pointwise(context, f"({guard}) ? x0 : $zero")
 
 

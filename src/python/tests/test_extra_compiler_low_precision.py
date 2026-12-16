@@ -11,6 +11,7 @@ from onnx import ModelProto, NodeProto, TensorProto as T, defs, helper, numpy_he
 from fnnx.extras.compilers.c import CompileError, compile_bundle, compile_onnx, harness
 from fnnx.extras.compilers.c.onnx.dtypes import (
     BINARY_FORMATS,
+    HALF_TYPES,
     STORAGE_TYPES,
     SUBBYTE_INTS,
     element_bits,
@@ -181,12 +182,12 @@ def test_half_pipeline_runs_at_multiple_sizes(tmp_path: Path) -> None:
 
 def test_unsupported_arithmetic_is_rejected(tmp_path: Path) -> None:
     model = _model(
-        [helper.make_node("Add", ["x", "x"], ["y"])],
+        [helper.make_node("Pow", ["x", "x"], ["y"])],
         T.FLOAT16,
         {"y": T.FLOAT16},
         5,
     )
-    with pytest.raises(CompileError, match="Add.*FLOAT16"):
+    with pytest.raises(CompileError, match="Pow.*FLOAT16"):
         compile_onnx(model, tmp_path)
 
 
@@ -407,3 +408,113 @@ def test_affine_quantization_matches_reference_for_varied_scales(
             np.testing.assert_array_equal(
                 outputs[name].view(np.uint8), array.view(np.uint8)
             )
+
+
+@pytest.mark.parametrize("elem_type", sorted(HALF_TYPES))
+def test_half_math_decodes_operands_inside_the_loop(
+    elem_type: int, tmp_path: Path
+) -> None:
+    from onnx.reference import ReferenceEvaluator
+
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    x = np.array(
+        [0, -0.0, np.inf, -np.inf, np.nan, -2.5, 1.75, 2**-23], dtype=dtype
+    ).reshape(8, 1)
+    b = np.array([0, -0.0, np.inf, np.nan, 1.5, -0.75], dtype=dtype)
+    unary = {"Abs", "Neg", "Relu", "IsInf", "IsNaN"}
+    predicates = {
+        "IsInf",
+        "IsNaN",
+        "Equal",
+        "Less",
+        "LessOrEqual",
+        "Greater",
+        "GreaterOrEqual",
+    }
+    nodes = []
+    outputs = []
+    for op in sorted(
+        unary | predicates | {"Add", "Sub", "Mul", "Div", "Min", "Max", "Mod"}
+    ):
+        names = ["x"] if op in unary else ["x", "b"]
+        if op == "Mod":
+            nodes.append(helper.make_node(op, names, [op], fmod=1))
+        else:
+            nodes.append(helper.make_node(op, names, [op]))
+        target = T.BOOL if op in predicates else elem_type
+        shape = x.shape if op in unary else (x.size, b.size)
+        outputs.append(helper.make_tensor_value_info(op, target, shape))
+    model = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "arith",
+            [
+                helper.make_tensor_value_info("x", elem_type, x.shape),
+                helper.make_tensor_value_info("b", elem_type, b.shape),
+            ],
+            outputs,
+        ),
+        opset_imports=[helper.make_opsetid("", 21)],
+    )
+    result = compile_onnx(model, tmp_path)
+    assert result.report["memory"]["arena_bytes"] == 0
+    actual = result.load().run(x=x, b=b)
+    with np.errstate(all="ignore"):
+        expected = ReferenceEvaluator(model).run(None, {"x": x, "b": b})
+    assert isinstance(expected, list)
+    for output, array in zip(outputs, expected, strict=True):
+        values = actual[output.name]
+        assert values.dtype == array.dtype
+        if values.dtype == np.bool_:
+            np.testing.assert_array_equal(values, array)
+        else:
+            np.testing.assert_array_equal(np.isnan(values), np.isnan(array))
+            valid = ~np.isnan(array)
+            np.testing.assert_array_equal(
+                values.view(np.uint16)[valid], array.view(np.uint16)[valid]
+            )
+
+
+@pytest.mark.parametrize("elem_type", sorted(HALF_TYPES))
+def test_half_rounds_intermediate_results_before_the_next_node(
+    elem_type: int, tmp_path: Path
+) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    step = np.array([2.0 ** (-BINARY_FORMATS[elem_type].fraction - 1)], dtype=dtype)
+    model = _model(
+        [
+            helper.make_node("Add", ["x", "step"], ["h"]),
+            helper.make_node("Add", ["h", "step"], ["y"]),
+        ],
+        elem_type,
+        {"y": elem_type},
+        8,
+    )
+    model.graph.initializer.append(numpy_helper.from_array(step, "step"))
+    x = np.ones(8, dtype=dtype)
+    result = compile_onnx(model, tmp_path)
+    assert result.report["memory"]["arena_bytes"] == x.nbytes
+    np.testing.assert_array_equal(result.load().run(x=x)["y"], x)
+
+
+@pytest.mark.parametrize(
+    "elem_type", sorted(t for t, fmt in BINARY_FORMATS.items() if fmt.bits == 8)
+)
+def test_float8_predicates_decode_special_values(
+    elem_type: int, tmp_path: Path
+) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    x = np.arange(256, dtype=np.uint8).view(dtype)
+    model = _model(
+        [
+            helper.make_node("IsInf", ["x"], ["negative"], detect_positive=0),
+            helper.make_node("IsNaN", ["x"], ["nan"]),
+        ],
+        elem_type,
+        {"negative": T.BOOL, "nan": T.BOOL},
+        x.size,
+    )
+    values = x.astype(np.float32)
+    result = compile_onnx(model, tmp_path).load().run(x=x)
+    np.testing.assert_array_equal(result["negative"], np.isneginf(values))
+    np.testing.assert_array_equal(result["nan"], np.isnan(values))

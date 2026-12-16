@@ -99,13 +99,43 @@ _STORAGE_OPS = frozenset(
 )
 
 
-def supports_storage(node: NodeProto, types: Mapping[str, TypeProto]) -> bool:
-    if node.domain in ("", "ai.onnx") and node.op_type in _STORAGE_OPS:
-        return True
-    return not any(
-        name in types and types[name].tensor_type.elem_type in STORAGE_TYPES
-        for name in (*node.input, *node.output)
+HALF_TYPES = frozenset(t for t, fmt in BINARY_FORMATS.items() if fmt.bits == 16)
+POINTWISE_FORMATS = {
+    op: HALF_TYPES
+    for op in (
+        "Abs",
+        "Add",
+        "Div",
+        "Equal",
+        "Greater",
+        "GreaterOrEqual",
+        "Less",
+        "LessOrEqual",
+        "Max",
+        "Min",
+        "Mod",
+        "Mul",
+        "Neg",
+        "Relu",
+        "Sub",
     )
+}
+POINTWISE_FORMATS.update(
+    IsInf=frozenset(BINARY_FORMATS), IsNaN=frozenset(BINARY_FORMATS)
+)
+
+
+def supports_storage(node: NodeProto, types: Mapping[str, TypeProto]) -> bool:
+    standard = node.domain in ("", "ai.onnx")
+    if standard and node.op_type in _STORAGE_OPS:
+        return True
+    allowed = POINTWISE_FORMATS.get(node.op_type, ()) if standard else ()
+    for name in (*node.input, *node.output):
+        if name in types:
+            elem_type = types[name].tensor_type.elem_type
+            if elem_type in STORAGE_TYPES and elem_type not in allowed:
+                return False
+    return True
 
 
 # The floating-point element types: the ones whose kernels have to reckon with NaN and

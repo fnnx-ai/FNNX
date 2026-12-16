@@ -87,7 +87,7 @@ def _verify_node(
         raise CompileError(
             f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` cannot apply "
             f"`{node.op_type}` to tensor `{name}` of element type `{dtype}`; "
-            "the C compiler only supports storage and conversion for that type."
+            "this operation is not implemented at that precision."
         )
     domain = normalize_domain(node.domain)
     if domain != "":
