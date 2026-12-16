@@ -121,6 +121,13 @@ def runtime_shape_operand(
     """
     if normalize_domain(node.domain) != STANDARD_DOMAIN:
         return None
+    # A reduction with a fixed result checks its axes against each output extent.
+    if (
+        node.op_type in REDUCTIONS
+        and node.output
+        and static_shape(types.get(node.output[0])) is not None
+    ):
+        return None
     indices = _shape_defining_inputs(node)
     if indices is None:
         return None

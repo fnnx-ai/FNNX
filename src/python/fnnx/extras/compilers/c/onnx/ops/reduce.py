@@ -34,6 +34,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     GROUP_PARAMETERS,
     call_kernel,
+    checked_call,
     group_axes,
     kernel_name,
     normalize_axes,
@@ -41,7 +42,12 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     offset_helper,
     verify_group_count,
 )
-from fnnx.extras.compilers.c.onnx.ops.broadcast import combiner, expand, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.broadcast import (
+    combiner,
+    expand,
+    extents,
+    math_suffix,
+)
 
 # The revisions that take `axes` as an attribute, and the ones that take it as an input.
 # ReduceSum moved at 13 and the rest of the family at 18; the revisions listed alongside each
@@ -102,6 +108,52 @@ $parameters)
         }
         out[group] = ($element)(log$suffix(total) + ($accumulator)largest);
     }
+}""")
+
+_RUNTIME_AXES_TEMPLATE = Template("""\
+static int $name(
+    $element* out,
+    const $element* in,
+    const int64_t* axes,
+    int count,
+    int keepdims,
+    const size_t* shape,
+    const size_t* output_shape)
+{
+    unsigned char selected[$rank] = {0};
+    size_t sizes[$rank], strides[$rank];
+    size_t stride = 1, groups = 1, group_size = 1;
+    const int kept_rank = $rank - count;
+    int kept = kept_rank, reduced = $rank, i;
+    for (i = 0; i < count; ++i) {
+        const int64_t axis = axes[i] < 0 ? axes[i] + $rank : axes[i];
+        if (axis < 0 || axis >= $rank || selected[axis]) {
+            return 1;
+        }
+        selected[axis] = 1;
+    }
+
+    /* Split dimensions into kept and reduced groups, both in memory order. */
+    for (i = $rank - 1; i >= 0; --i) {
+        const int pos = selected[i] ? --reduced : --kept;
+        if (selected[i]) {
+            if (keepdims && output_shape[i] != 1) {
+                return 1;
+            }
+            group_size *= shape[i];
+        } else {
+            if (output_shape[keepdims ? i : pos] != shape[i]) {
+                return 1;
+            }
+            groups *= shape[i];
+        }
+        sizes[pos] = shape[i];
+        strides[pos] = stride;
+        stride *= shape[i];
+    }
+    $kernel(out, in, groups, group_size, kept_rank, sizes, strides,
+        count, sizes + kept_rank, strides + kept_rank);
+    return 0;
 }""")
 
 _ARG_TEMPLATE = Template("""\
@@ -293,30 +345,69 @@ def _from_input(context: NodeContext, *, build: KernelBuilder) -> NodeEmission:
     Reducing none is not the identity: every element becomes a group of its own and still
     goes through the fold, so ReduceL1 over no axes is an absolute value.
     """
-    axes = _axes_operand(context)
-    if axes is None and context.int_attribute("noop_with_empty_axes"):
-        axes = ()
-    return _reduce(context, build, axes)
-
-
-def _axes_operand(context: NodeContext) -> tuple[int, ...] | None:
-    """The axes the node's second operand names, None when it names none at all.
-
-    An operand with no elements names no axes whatever it holds at run time, which is what
-    makes the corpus's `default_axes` models compilable; one carrying values the graph does
-    not fix is rejected by the frontend before any kernel is reached.
-    """
     operand = context.optional_input(1)
     if operand is None or operand.elem_count == 0:
-        return None
+        axes = () if context.int_attribute("noop_with_empty_axes") else None
+        return _reduce(context, build, axes)
     values = context.constant_input(1)
     if values is None:
+        return _runtime_axes(context, build)
+    return _reduce(context, build, tuple(int(axis) for axis in values.reshape(-1)))
+
+
+def _possible_shape(
+    shape: tuple[int, ...], output: tuple[int, ...], count: int, keepdims: bool
+) -> bool:
+    if keepdims:
+        if len(shape) != len(output):
+            return False
+        changed = 0
+        for before, after in zip(shape, output, strict=True):
+            if before != after:
+                if after != 1:
+                    return False
+                changed += 1
+        return changed <= count <= output.count(1)
+
+    # Deleting axes can only leave a subsequence of the original extents.
+    remaining = iter(shape)
+    return len(output) == len(shape) - count and all(
+        size in remaining for size in output
+    )
+
+
+def _runtime_axes(context: NodeContext, build: KernelBuilder) -> NodeEmission:
+    source = context.require_input(0)
+    axes = context.require_input(1)
+    result = context.require_output(0)
+    rank = len(source.shape)
+    keepdims = bool(context.int_attribute("keepdims"))
+    if len(axes.shape) != 1 or axes.elem_type != TensorProto.INT64:
+        raise CompileError(f"Node `{context.label}`: axes must be an int64 vector.")
+    if not _possible_shape(source.shape, result.shape, axes.elem_count, keepdims):
         raise CompileError(
-            f"Node `{context.label}`: the axes of `{context.node.op_type}` come from "
-            f"`{operand.name}`, which is not known at compile time; the shape of the "
-            "result then depends on input data, which the C compiler cannot compile."
+            f"Node `{context.label}`: no selection of {axes.elem_count} axes reduces "
+            f"{list(source.shape)} to the declared shape {list(result.shape)}."
         )
-    return tuple(int(axis) for axis in values.reshape(-1))
+
+    kernel, helpers = build(context)
+    name = f"{kernel.name}_axes_{rank}"
+    definition = _RUNTIME_AXES_TEMPLATE.substitute(
+        name=name, element=c_type(result.elem_type), rank=rank, kernel=kernel.name
+    )
+    arguments = [
+        result.expr,
+        source.expr,
+        axes.expr,
+        str(axes.elem_count),
+        str(int(keepdims)),
+        extents(source.shape),
+        extents(result.shape),
+    ]
+    return NodeEmission(
+        functions=(*helpers, kernel, CFunction(name, definition)),
+        statements=(checked_call(context, name, arguments),),
+    )
 
 
 def _reduce(
