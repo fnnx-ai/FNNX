@@ -442,8 +442,8 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
 
 def _fill_underived_shapes(graph: GraphProto) -> bool:
     preserved = _propagate_preserved_shapes(graph)
-    checked = _constrain_checked_shapes(graph)
     propagated = _constrain_pointwise_shapes(graph)
+    checked = _constrain_checked_shapes(graph)
     return _infer_ml_types(graph) or preserved or checked or propagated
 
 
