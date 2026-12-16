@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 from onnx import TensorProto
+from onnx.numpy_helper import to_array
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import c_type
-from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS, UniqueNames
+from fnnx.extras.compilers.c.onnx.emit import (
+    INVALID_ARGUMENT_STATUS,
+    UniqueNames,
+    scalar_literal,
+)
+from fnnx.extras.compilers.c.onnx.folding import uniform_initializer
 from fnnx.extras.compilers.c.onnx.kernels import TensorRef
 
 
@@ -32,6 +40,7 @@ def plan_states(
     states: tuple[TensorRef, ...],
     names: UniqueNames,
     prefix: str,
+    constants: Mapping[str, TensorProto],
 ) -> StatePlan:
     """Hold all prior values until the body has produced all of its results."""
     if len(sources) != len(states):
@@ -51,22 +60,36 @@ def plan_states(
             arguments.append(out)
             results.append(alternate)
             continue
-        referenced.update((source.expr, out.expr, temp))
+        referenced.update((out.expr, temp))
         if not out.shape:
+            referenced.add(source.expr)
             before.append(f"{out.expr}[0] = {source.expr}[0];")
             after.append(f"{out.expr}[0] = {temp}[0];")
             arguments.append(out)
             results.append(alternate)
             continue
 
-        # The first read borrows the input. All writes alternate between two
-        # mutable buffers; at exit only the non-output parity needs a copy.
+        # Seed the existing output in place when that avoids a repeated weight.
+        # All subsequent writes alternate between the same two mutable buffers.
+        value = constants.get(source.name)
+        scalar = uniform_initializer(value) if value is not None else None
+        initial = source.expr
+        if scalar is not None and math.isfinite(fill := to_array(scalar).item()):
+            index = names.assign(f"{prefix}_loop_seed", fallback="seed_index")
+            before.append(
+                f"for (size_t {index} = 0; {index} < {out.elem_count}u; ++{index}) "
+                f"{out.expr}[{index}] = {scalar_literal(fill, out.elem_type)};"
+            )
+            initial = out.expr
+        else:
+            referenced.add(initial)
+
         dtype = c_type(out.elem_type)
         current = names.assign(f"{prefix}_loop_current", fallback="current_state")
         target = names.assign(f"{prefix}_loop_target", fallback="target_state")
         arguments.append(replace(out, expr=current))
         results.append(replace(alternate, expr=target))
-        before.append(f"const {dtype}* {current} = {source.expr};")
+        before.append(f"const {dtype}* {current} = {initial};")
         before.append(f"{dtype}* {target} = {temp};")
         after.append(f"{current} = {target};")
         after.append(f"{target} = ({target} == {temp}) ? {out.expr} : {temp};")
@@ -114,12 +137,13 @@ def plan_loop(
     outputs: tuple[TensorRef, ...],
     names: UniqueNames,
     prefix: str,
+    constants: Mapping[str, TensorProto],
 ) -> LoopPlan:
     length = _validate(inputs, outputs)
     limit, initial = inputs[:2]
     states = outputs[: len(inputs) - 2]
     sources = tuple(ref for ref in inputs[2:] if ref is not None)
-    carried = plan_states(sources, states, names, prefix)
+    carried = plan_states(sources, states, names, prefix, constants)
     scratch: list[TensorRef] = []
     referenced = carried.referenced
     before = carried.before

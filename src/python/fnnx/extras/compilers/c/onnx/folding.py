@@ -194,6 +194,18 @@ def _scalar_fill(
     return None
 
 
+def uniform_initializer(value: TensorProto) -> TensorProto | None:
+    if (
+        value.data_type not in (TensorProto.FLOAT, TensorProto.DOUBLE)
+        or math.prod(value.dims) <= 1
+    ):
+        return None
+    data = to_array(value).reshape(-1)
+    # Signed zeros must remain distinct.
+    bits = data.view(np.uint32 if data.itemsize == 4 else np.uint64)
+    return from_array(data[:1], value.name) if bits.min() == bits.max() else None
+
+
 def uniform_weights(
     graph: GraphProto, opsets: Mapping[str, int], *, include_initializers: bool
 ) -> dict[str, TensorProto]:
@@ -206,17 +218,9 @@ def uniform_weights(
     constants = {t.name: t for t in graph.initializer}
     if include_initializers:
         for name in sorted(allowed.intersection(constants)):
-            value = constants[name]
-            if (
-                value.data_type not in (TensorProto.FLOAT, TensorProto.DOUBLE)
-                or math.prod(value.dims) <= 1
-            ):
-                continue
-            data = to_array(value).reshape(-1)
-            # Signed zeros must remain distinct.
-            bits = data.view(np.uint32 if data.itemsize == 4 else np.uint64)
-            if bits.min() == bits.max():
-                weights[name] = from_array(data[:1], name)
+            scalar = uniform_initializer(constants[name])
+            if scalar is not None:
+                weights[name] = scalar
     if _schema_revision(STANDARD_DOMAIN, "ConstantOfShape", version) not in (
         9,
         20,

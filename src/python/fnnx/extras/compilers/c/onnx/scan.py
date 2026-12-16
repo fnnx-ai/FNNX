@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from onnx import AttributeProto, GraphProto, NodeProto, defs
+from onnx import AttributeProto, GraphProto, NodeProto, TensorProto, defs
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_type_name
@@ -146,6 +146,7 @@ def _plan_sequence(
     names: UniqueNames,
     prefix: str,
     *,
+    constants: Mapping[str, TensorProto],
     runtime_shapes: bool,
     time: RuntimeDim | None = None,
 ) -> tuple[GraphProto, LoopPlan]:
@@ -155,7 +156,7 @@ def _plan_sequence(
     states = (
         StatePlan(inputs[:count], outputs[:count], (), set(), [], [], [])
         if single
-        else plan_states(inputs[:count], outputs[:count], names, prefix)
+        else plan_states(inputs[:count], outputs[:count], names, prefix, constants)
     )
     scratch = list(states.scratch)
     referenced = set(states.referenced)
@@ -225,6 +226,7 @@ def plan_scan(
     names: UniqueNames,
     prefix: str,
     *,
+    constants: Mapping[str, TensorProto],
     runtime_shapes: bool,
     time: RuntimeDim | None = None,
 ) -> tuple[GraphProto, LoopPlan]:
@@ -238,6 +240,7 @@ def plan_scan(
             outputs,
             names,
             prefix,
+            constants=constants,
             runtime_shapes=runtime_shapes,
             time=time,
         )
@@ -266,6 +269,7 @@ def plan_scan(
         tuple(item(ref, True) for ref in outputs),
         names,
         prefix,
+        constants={},
         runtime_shapes=runtime_shapes,
     )
     return graph, replace(

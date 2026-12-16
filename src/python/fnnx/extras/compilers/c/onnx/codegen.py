@@ -1010,12 +1010,15 @@ class _ProgramBuilder:
                 outputs,
                 self.names,
                 self.scope.prefix,
+                constants=self.constants,
                 runtime_shapes=bool(self.runtime_dims),
                 time=self.scan_time if self.depth == 0 else None,
             )
         else:
             graph = node.attribute[0].g
-            plan = plan_loop(inputs, outputs, self.names, self.scope.prefix)
+            plan = plan_loop(
+                inputs, outputs, self.names, self.scope.prefix, self.constants
+            )
         captures = tuple(
             _bound(self._read_ref(name, label)) for name in sorted(free_names(graph))
         )
