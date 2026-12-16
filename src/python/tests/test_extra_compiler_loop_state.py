@@ -123,7 +123,7 @@ def test_loop_writes_scan_rows_directly_and_swaps_states(tmp_path: Path) -> None
     # Two vector alternates, one int64 counter and two boolean conditions.
     assert result.report["memory"]["arena_bytes"] == 2 * 64 * 4 + 8 + 2
     text = result.header_path.read_text()
-    step = text.split("while (", 1)[1].split("++swaps_loop_iteration", 1)[0]
+    step = text.split("while (", 1)[1].split("++workspace->swaps_loop_iteration", 1)[0]
     assert "memcpy(" not in step
     native = result.load()
     for count, stop in ((6, 8), (2, 8), (6, 4), (5, 9)):
