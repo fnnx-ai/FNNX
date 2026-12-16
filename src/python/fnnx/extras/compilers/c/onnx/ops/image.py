@@ -185,9 +185,118 @@ static int $pnm(uint8_t* out, const uint8_t* x, size_t n,
 }""")
 
 
+_TIFF_VALUE = Template("""\
+static uint32_t $tiff_value(const uint8_t* field, size_t unit, int little)
+{
+    return unit == 2 ? $read16(field, little) : $read32(field, little);
+}""")
+
+
+_TIFF = Template("""\
+static int $tiff(uint8_t* out, const uint8_t* x, size_t n,
+                 size_t height, size_t width, int format)
+{
+    int little = x[0] == 73;
+    uint32_t directory, tags, last = 0, w = 0, h = 0, photo = 3, samples = 1;
+    uint32_t rows = UINT32_MAX, bit_count = 0, sample_count = 0;
+    uint32_t offset_count = 0, size_count = 0;
+    const uint8_t *offsets = NULL, *sizes = NULL, *entry;
+    size_t i, strips, remaining = height, offset_unit = 0, size_unit = 0;
+    if (n < 14 || $read16(x + 2, little) != 42) return 1;
+    directory = $read32(x + 4, little);
+    if (directory < 8 || directory % 2 || directory > n - 6) return 1;
+    tags = $read16(x + directory, little);
+    if (tags > (n - directory - 6) / 12) return 1;
+    entry = x + directory + 2;
+    for (i = 0; i < tags; ++i, entry += 12) {
+        uint32_t tag = $read16(entry, little), type = $read16(entry + 2, little);
+        uint32_t count = $read32(entry + 4, little), value;
+        size_t unit, k;
+        const uint8_t* values = entry + 8;
+        if (tag <= last) return 1;
+        last = tag;
+        switch (tag) {
+        case 256: case 257: case 258: case 259: case 262: case 266: case 273:
+        case 274: case 277: case 278: case 279: case 284: case 317: case 339:
+            break;
+        case 322: case 323: case 324: case 325: case 338:
+            return 1; /* Tiles and extra samples. */
+        default:
+            continue;
+        }
+        if (type != 3 && type != 4) return 1;
+        unit = type == 3 ? 2 : 4;
+        if (!count || count > n / unit) return 1;
+        if (count * unit > 4) {
+            uint32_t offset = $read32(values, little);
+            if (offset < 8 || offset % 2 || offset > n - count * unit) return 1;
+            values = x + offset;
+        }
+        if (tag == 273) {
+            offsets = values;
+            offset_unit = unit;
+            offset_count = count;
+        } else if (tag == 279) {
+            sizes = values;
+            size_unit = unit;
+            size_count = count;
+        } else if (tag == 258 || tag == 339) {
+            if (count > 3) return 1;
+            for (k = 0; k < count; ++k) {
+                if ($tiff_value(values + k * unit, unit, little) != (tag == 258 ? 8u : 1u))
+                    return 1;
+            }
+            if (tag == 258) bit_count = count;
+            else sample_count = count;
+        } else {
+            if (count != 1) return 1;
+            value = $tiff_value(values, unit, little);
+            switch (tag) {
+            case 256: w = value; break;
+            case 257: h = value; break;
+            case 262: photo = value; break;
+            case 277: samples = value; break;
+            case 278: rows = value; break;
+            default:
+                /* Uncompressed, upright, MSB first, chunky and no prediction. */
+                if (value != 1) return 1;
+            }
+        }
+    }
+    if ($read32(entry, little) || !offsets || !sizes || w != width || h != height
+        || !rows || photo > 2 || samples != (photo == 2 ? 3u : 1u)
+        || bit_count != samples || (sample_count && sample_count != samples)
+        || height > SIZE_MAX / width / samples) return 1;
+    strips = 1 + (height - 1) / rows;
+    if (offset_count != strips || size_count != strips) return 1;
+    for (i = 0; i < strips; ++i) {
+        uint32_t offset = $tiff_value(offsets + i * offset_unit, offset_unit, little);
+        uint32_t bytes = $tiff_value(sizes + i * size_unit, size_unit, little);
+        size_t lines = remaining < rows ? remaining : rows, k;
+        size_t pixels = width * lines;
+        const uint8_t* p;
+        if (offset < 8 || offset > n || bytes > n - offset || bytes != pixels * samples)
+            return 1;
+        p = x + offset;
+        for (k = 0; k < pixels; ++k) {
+            if (samples == 3) $pixel(out, format, p[0], p[1], p[2]);
+            else {
+                uint8_t gray = photo == 0 ? (uint8_t)(255 - p[0]) : p[0];
+                $pixel(out, format, gray, gray, gray);
+            }
+            out += format == 1 ? 1 : 3;
+            p += samples;
+        }
+        remaining -= lines;
+    }
+    return 0;
+}""")
+
+
 _DECODE = Template("""\
 /* Nonempty fixed HWC only. Unsupported streams or dimensions return INVALID_ARGUMENT.
-   Accepts uncompressed 24/32-bit BMP and P1-P6 Netpbm (PGM up to 8 bits). */
+   Accepts uncompressed 24/32-bit BMP, P1-P6 Netpbm (PGM up to 8 bits), and
+   single-page uncompressed TIFF with upright interleaved 8-bit RGB or gray strips. */
 static int $decode(uint8_t* out, const uint8_t* x, size_t n,
                    size_t height, size_t width, int format)
 {
@@ -195,6 +304,8 @@ static int $decode(uint8_t* out, const uint8_t* x, size_t n,
         height > SIZE_MAX / width / (format == 1 ? 1 : 3)) return 1;
     if (x[0] == 66 && x[1] == 77) return $bmp(out, x, n, height, width, format);
     if (x[0] == 80) return $pnm(out, x, n, height, width, format);
+    if (x[0] == x[1] && (x[0] == 73 || x[0] == 77))
+        return $tiff(out, x, n, height, width, format);
     return 1;
 }""")
 
@@ -231,6 +342,8 @@ def _image_decoder(context: NodeContext) -> NodeEmission:
         "skip": _SKIP,
         "number": _NUMBER,
         "pnm": _PNM,
+        "tiff_value": _TIFF_VALUE,
+        "tiff": _TIFF,
         "decode": _DECODE,
     }
     names = {role: kernel_name(context, role) for role in templates}

@@ -179,3 +179,83 @@ def test_decoder_requires_fixed_matching_channels(
 ) -> None:
     with pytest.raises(CompileError):
         compile_onnx(_model(30, shape, mode), tmp_path)
+
+
+def _two_strip_image(pixels: np.ndarray, endian: str, photometric: int) -> bytes:
+    h, w, samples = pixels.shape
+    assert h == 3
+    record_count = 10
+    extra = 8 + 2 + record_count * 12 + 4
+    first = extra + 6 + 8
+    stride = w * samples
+
+    def short(tag: int, *values: int) -> bytes:
+        return struct.pack(
+            endian + "HHIHH", tag, 3, len(values), *values, *([0] * (2 - len(values)))
+        )
+
+    entries = [
+        short(256, w),
+        short(257, h),
+        struct.pack(endian + "HHII", 258, 3, 3, extra)
+        if samples == 3
+        else short(258, 8),
+        short(259, 1),
+        short(262, photometric),
+        struct.pack(endian + "HHII", 273, 4, 2, extra + 6),
+        short(277, samples),
+        short(278, 2),
+        short(279, 2 * stride, stride),
+        short(284, 1),
+    ]
+    signature = b"II" if endian == "<" else b"MM"
+    header = signature + struct.pack(endian + "HIH", 42, 8, record_count)
+    # Store the final partial strip before the complete one.
+    fields = struct.pack(endian + "HHHII", 8, 8, 8, first + stride, first)
+    return (
+        header
+        + b"".join(entries)
+        + bytes(4)
+        + fields
+        + bytes(pixels[2])
+        + bytes(pixels[:2])
+    )
+
+
+@pytest.mark.parametrize("endian", ["<", ">"])
+@pytest.mark.parametrize("photometric", [0, 1, 2])
+def test_tiff_reads_offsets_in_both_byte_orders(
+    tmp_path: Path, endian: str, photometric: int
+) -> None:
+    rng = np.random.default_rng(42)
+    pixels = rng.integers(0, 256, (3, 7, 3 if photometric == 2 else 1), dtype=np.uint8)
+    expected = pixels if photometric else 255 - pixels
+    if photometric != 2:
+        expected = np.repeat(expected, 3, axis=2)
+    payload = _two_strip_image(pixels, endian, photometric)
+    result = _decode(tmp_path, payload, expected.shape, "BGR")
+    np.testing.assert_array_equal(result, expected[:, :, ::-1])
+
+
+def test_tiff_rejects_bad_tags_and_inconsistent_strips(tmp_path: Path) -> None:
+    payload = _two_strip_image(np.zeros((3, 2, 3), np.uint8), "<", 2)
+    native = compile_onnx(_model(len(payload), (3, 2, 3)), tmp_path).load()
+    wrong = [
+        (2, "H", 43),
+        (4, "I", 0xFFFFFFFF),
+        (8, "H", 65535),
+        (10 + 2 * 12 + 8, "I", len(payload)),
+        (10 + 3 * 12 + 8, "H", 5),
+        (10 + 5 * 12 + 4, "I", 0xFFFFFFFF),
+        (10 + 7 * 12 + 8, "H", 0),
+        (10 + 8 * 12 + 10, "H", 1),
+        (10 + 9 * 12 + 8, "H", 2),
+        (130, "I", 8),
+        (134, "H", 16),
+        (140, "I", 0xFFFFFFFE),
+    ]
+    for pos, code, value in wrong:
+        damaged = bytearray(payload)
+        struct.pack_into("<" + code, damaged, pos, value)
+        with pytest.raises(HarnessError, match="status 1"):
+            native.run(x=np.frombuffer(damaged, np.uint8))
