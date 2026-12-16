@@ -460,9 +460,7 @@
       "disposition": "native-kernel"
     },
     "RegexFullMatch": {
-      "disposition": "unsupported",
-      "reason": "runtime-strings",
-      "note": "Matches a run-time string tensor against a pattern; the compiler holds strings only as the compile-time constants ONNX-ML attribute tables carry."
+      "disposition": "native-kernel"
     },
     "Relu": {
       "disposition": "native-kernel"
