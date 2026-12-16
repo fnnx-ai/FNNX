@@ -11,6 +11,7 @@ from fnnx.extras.compilers.c.onnx.ops import (  # noqa: F401
     elementwise,
     gather,
     gemm,
+    image,
     generate,
     linear_attention,
     logic,

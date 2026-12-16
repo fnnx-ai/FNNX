@@ -27,6 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cache, partial
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -2295,6 +2296,19 @@ _TRANSPOSE_VARIANTS = _typed_at(
     ),
     "perm_2_0_1",
 )
+
+
+_IMAGE_PIXELS = bytes((83 * i + 19) % 256 for i in range(5 * 3 * 3))
+_IMAGE_PPM = b"P6\n5 3\n255\n" + _IMAGE_PIXELS
+
+
+def _image_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    if find_spec("PIL") is not None:
+        return list(ReferenceEvaluator(model).run(None, dict(feeds)))
+    # Pillow is optional. The input is a lossless encoding of known RGB pixels.
+    pixels = np.frombuffer(_IMAGE_PIXELS, np.uint8).reshape(3, 5, 3)
+    mode = helper.get_attribute_value(model.graph.node[0].attribute[0])
+    return [pixels if mode == b"RGB" else pixels[:, :, ::-1]]
 
 
 def _string_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
@@ -6185,6 +6199,20 @@ SWEEP: dict[tuple[str, str], Sweep] = {
             Variant("substring", ((8,),), {"delimiter": "a", "maxsplit": 3}, outputs=2),
         ),
         storage_types=frozenset({TensorProto.STRING}),
+    ),
+    ("", "ImageDecoder"): Sweep(
+        Kind.POINTWISE,
+        tuple(
+            Variant(
+                mode,
+                ((len(_IMAGE_PPM),),),
+                {"pixel_format": mode},
+                values={0: tuple(_IMAGE_PPM)},
+                output_shape=(3, 5, 3),
+            )
+            for mode in ("RGB", "BGR")
+        ),
+        oracle=_image_outputs,
     ),
     ("", "RegexFullMatch"): Sweep(
         Kind.POINTWISE,
