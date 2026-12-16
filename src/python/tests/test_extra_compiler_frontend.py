@@ -862,8 +862,18 @@ class StaticVerificationTest(unittest.TestCase):
         """
         cases: tuple[tuple[str, list[str], list[ValueInfoProto], _AxisAttrs], ...] = (
             ("HannWindow", ["n"], [_tensor("y", TensorProto.FLOAT, ["samples"])], {}),
-            ("HammingWindow", ["n"], [_tensor("y", TensorProto.FLOAT, ["samples"])], {}),
-            ("BlackmanWindow", ["n"], [_tensor("y", TensorProto.FLOAT, ["samples"])], {}),
+            (
+                "HammingWindow",
+                ["n"],
+                [_tensor("y", TensorProto.FLOAT, ["samples"])],
+                {},
+            ),
+            (
+                "BlackmanWindow",
+                ["n"],
+                [_tensor("y", TensorProto.FLOAT, ["samples"])],
+                {},
+            ),
             (
                 "MelWeightMatrix",
                 ["n", "n", "n", "f", "f"],

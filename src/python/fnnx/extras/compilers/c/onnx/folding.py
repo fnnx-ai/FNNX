@@ -106,6 +106,8 @@ def fold_constants(model: ModelProto, opsets: Mapping[str, int]) -> int:
     folded: list[TensorProto] = []
 
     for node in graph.node:
+        if node.op_type in ("OptionalGetElement", "OptionalHasElement"):
+            _simplify_tensor_optional(node, types, opsets)
         result = _static_value(node, constants, types, opsets)
         if result is None:
             inputs = _constant_inputs(node, constants, opsets)
@@ -185,6 +187,29 @@ def _draws_at_random(node: NodeProto) -> bool:
     return any(
         _draws_at_random(inner) for graph in _subgraphs(node) for inner in graph.node
     )
+
+
+def _simplify_tensor_optional(
+    node: NodeProto, types: Mapping[str, TypeProto], opsets: Mapping[str, int]
+) -> None:
+    # Since opset 18 a plain tensor is always present, even when it has zero elements.
+    if (
+        normalize_domain(node.domain) != STANDARD_DOMAIN
+        or opsets.get(STANDARD_DOMAIN, 0) < 18
+        or len(node.input) != 1
+        or len(node.output) != 1
+    ):
+        return
+    operand = types.get(node.input[0])
+    if operand is None or operand.WhichOneof("value") != "tensor_type":
+        return
+    if node.op_type == "OptionalGetElement":
+        node.op_type = "Identity"
+    else:
+        value = helper.make_tensor("", TensorProto.BOOL, [], [True])
+        node.CopyFrom(
+            helper.make_node("Constant", [], node.output, name=node.name, value=value)
+        )
 
 
 def _static_value(

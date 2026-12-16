@@ -378,9 +378,8 @@
       "note": "Produces an optional value, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
     },
     "OptionalGetElement": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Unwraps an optional or a sequence, neither of which the compiler holds; the pass-through of a plain tensor that ONNX also allows at opset 18 is the degenerate case of an op whose purpose the compiler does not serve, and it has no kernel of its own."
+      "disposition": "folding-or-graph-pass",
+      "note": "The plain tensor form at opset 18 and later is an identity. Optional and sequence inputs remain unsupported."
     },
     "OptionalHasElement": {
       "disposition": "folding-or-graph-pass",

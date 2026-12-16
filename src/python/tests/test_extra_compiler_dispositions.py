@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -706,17 +707,12 @@ def test_calling_an_op_the_corpus_runs_unsupported_fails_the_suite():
     ]
 
 
-def test_an_exclusion_the_table_says_is_served_fails_the_suite():
-    """`op-not-implemented` cannot be claimed for a graph of ops the table says are served."""
-    _, unimplemented = _corpus_ops()
-    assert unimplemented, "the ledger excludes nothing as `op-not-implemented`"
-    name, ops = sorted(unimplemented.items())[0]
-    table = {
-        **_table(),
-        **{key: {"disposition": "native-kernel"} for key in ops},
-    }
-
-    problems = _problems(table)
+def test_an_exclusion_the_table_says_is_served_fails_the_suite() -> None:
+    """The check must also work when the real ledger has no missing kernels."""
+    name = "synthetic_exclusion"
+    excluded = {name: frozenset({("", "Relu"), ("", "Add")})}
+    with patch(f"{__name__}._corpus_ops", return_value=(frozenset(), excluded)):
+        problems = _ledger_problems(_table())
 
     assert [
         problem
@@ -781,8 +777,7 @@ def test_a_range_below_the_revision_the_evaluator_can_be_vouched_for_is_refused(
     ONNX revised the op at opset 27, so at any older one the evaluator folding runs the node
     through implements a revision the compiler cannot vouch for. The rule the whole compiler
     is built on — never serve semantics nothing can confirm — makes that a compile error
-    naming the op, not a folded value, and that is what the ledger's remaining
-    `op-not-implemented` exclusion is.
+    naming the op. The older integer range rule does not apply to float inputs.
     """
     model = _range().model
     del model.opset_import[:]
