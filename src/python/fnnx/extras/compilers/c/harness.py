@@ -100,6 +100,14 @@ class TensorSpec:
     axes: tuple[tuple[str | None, int], ...] = ()
     length_axis: int | None = None
     nullable: bool = False
+    sequence_axis: int | None = None
+    sequence_keepdims: bool = True
+
+    @property
+    def length_count(self) -> int:
+        if self.sequence_axis is not None:
+            return self.shape[self.sequence_axis] + 1
+        return int(self.length_axis is not None)
 
     def shape_at(self, dims: Mapping[str, int]) -> tuple[int, ...]:
         if not self.axes:
@@ -164,7 +172,7 @@ class CompiledModel:
         *,
         dims: Mapping[str, int] | None = None,
         **named: Any,
-    ) -> dict[str, numpy.ndarray]:
+    ) -> dict[str, Any]:
         """Run the whole graph on named numpy arrays, returning its named outputs.
 
         Inputs may be passed as a mapping — tensor names need not be Python identifiers —
@@ -205,9 +213,7 @@ class CompiledModel:
         outputs = _tensor_specs(description["outputs"])
         function.restype = ctypes.c_int
         function.argtypes = [ctypes.c_int32] * len(self._dims) + [ctypes.c_void_p] * (
-            len(inputs)
-            + len(outputs)
-            + sum(spec.length_axis is not None for spec in outputs)
+            len(inputs) + len(outputs) + sum(spec.length_count > 0 for spec in outputs)
         )
         return _Entrypoint(label, symbol, inputs, outputs, function, self._dims)
 
@@ -223,9 +229,7 @@ class _Entrypoint:
     call: Callable[..., int]
     dims: tuple[RuntimeDimSpec, ...] = ()
 
-    def run(
-        self, values: Mapping[str, Any], dims: Mapping[str, int]
-    ) -> dict[str, numpy.ndarray]:
+    def run(self, values: Mapping[str, Any], dims: Mapping[str, int]) -> dict[str, Any]:
         self._check_names(values)
         sizes = self._resolve_dims(values, dims)
         arguments = tuple(
@@ -248,9 +252,9 @@ class _Entrypoint:
             for spec in self.outputs
         }
         lengths = {
-            spec.name: ctypes.c_size_t()
+            spec.name: (ctypes.c_size_t * spec.length_count)()
             for spec in self.outputs
-            if spec.length_axis is not None
+            if spec.length_count
         }
         buffers = (*arguments, *results.values())
         status = self.call(
@@ -267,17 +271,24 @@ class _Entrypoint:
                 continue
             data = results[spec.name]
             shape = list(data.shape)
-            length = lengths[spec.name].value
+            length = lengths[spec.name][0]
             if length > shape[spec.length_axis]:
                 raise HarnessError(
                     f"{self.label}: output `{spec.name}` exceeds its capacity."
                 )
             shape[spec.length_axis] = length
             results[spec.name] = data.reshape(-1)[: math.prod(shape)].reshape(shape)
+        outputs: dict[str, numpy.ndarray | list[numpy.ndarray]] = {}
         for spec in self.outputs:
+            data = results[spec.name]
             if spec.dtype.hasobject:
-                results[spec.name] = unpack_strings(results[spec.name])
-        return results
+                data = unpack_strings(data)
+            outputs[spec.name] = (
+                _sequence_items(spec, data, lengths[spec.name])
+                if spec.sequence_axis is not None
+                else data
+            )
+        return outputs
 
     def _check_names(self, values: Mapping[str, Any]) -> None:
         expected = {spec.name for spec in self.inputs}
@@ -376,6 +387,35 @@ def _input_array(spec: TensorSpec, value: Any) -> numpy.ndarray:
     )
 
 
+def _sequence_items(
+    spec: TensorSpec, data: numpy.ndarray, lengths: ctypes.Array[ctypes.c_size_t]
+) -> list[numpy.ndarray]:
+    axis = spec.sequence_axis
+    assert axis is not None
+    count = lengths[0]
+    widths = lengths[1 : count + 1]
+    if (
+        count > spec.shape[axis]
+        or sum(widths) != spec.shape[axis]
+        or any(
+            width < 1 or (not spec.sequence_keepdims and width != 1) for width in widths
+        )
+    ):
+        raise HarnessError(f"Invalid sequence widths for output `{spec.name}`.")
+    flat = data.reshape(-1)
+    items = []
+    offset = 0
+    for width in widths:
+        shape = list(spec.shape)
+        shape[axis] = width
+        if not spec.sequence_keepdims:
+            del shape[axis]
+        end = offset + math.prod(shape)
+        items.append(flat[offset:end].reshape(shape))
+        offset = end
+    return items
+
+
 def _numpy_dtype(name: str) -> numpy.dtype[Any]:
     try:
         return numpy.dtype(name)
@@ -400,6 +440,8 @@ def _tensor_specs(
             axes=_axes(description.get("runtime_shape")),
             length_axis=description.get("length_axis"),
             nullable=description.get("nullable", False),
+            sequence_axis=description.get("sequence_axis"),
+            sequence_keepdims=description.get("sequence_keepdims", True),
         )
         for description in descriptions
     )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from onnx import GraphProto, NodeProto, TensorProto, TypeProto, helper
 
@@ -152,3 +153,82 @@ def _checked_shape(
             if axis == i:
                 axis = None
     return shape, axis
+
+
+@dataclass(frozen=True)
+class SequenceLayout:
+    axis: int
+    keepdims: bool
+    width: int | None
+
+
+def _item_width(
+    declared: TypeProto | None,
+    dtype: int,
+    shape: Shape,
+    axis: int,
+    split: bool,
+    keep: bool,
+) -> int | None:
+    if declared is None:
+        return None
+    item = declared.sequence_type.elem_type.tensor_type
+    if item.elem_type != dtype:
+        raise CompileError("SplitToSequence requires a matching tensor sequence.")
+    if not item.HasField("shape"):
+        return None
+    expected: list[int | None] = list(shape)
+    if keep:
+        expected[axis] = None if split else 1
+    else:
+        del expected[axis]
+    if len(item.shape.dim) != len(expected):
+        raise CompileError("SplitToSequence has incompatible output rank.")
+    width = None
+    for size, dim in zip(expected, item.shape.dim, strict=True):
+        if not dim.HasField("dim_value"):
+            continue
+        if size is None:
+            width = dim.dim_value
+            if width <= 0 or shape[axis] % width:
+                raise CompileError("SplitToSequence has incompatible item width.")
+        elif size != dim.dim_value:
+            raise CompileError("SplitToSequence has incompatible output shape.")
+    return width
+
+
+def pack_sequences(graph: GraphProto) -> dict[str, SequenceLayout]:
+    """One split copies exactly the source's elements, regardless of split widths."""
+    types = tensor_types(graph)
+    outputs = {entry.name for entry in graph.output}
+    consumed = {
+        name for node in graph.node for name in (*node.input, *outer_scope_names(node))
+    }
+    layouts = {}
+    for node in graph.node:
+        if (
+            normalize_domain(node.domain)
+            or node.op_type != "SplitToSequence"
+            or not node.input
+            or len(node.output) != 1
+        ):
+            continue
+        name = node.output[0]
+        if name not in outputs or name in consumed:
+            continue
+        source = types.get(node.input[0])
+        shape = static_shape(source)
+        if source is None or shape is None:
+            continue
+        dtype = source.tensor_type.elem_type
+        attrs = {a.name: a.i for a in node.attribute}
+        axis = attrs.get("axis", 0)
+        if not -len(shape) <= axis < len(shape):
+            raise CompileError("Invalid SplitToSequence axis.")
+        axis %= len(shape)
+        split = len(node.input) > 1 and bool(node.input[1])
+        keep = split or bool(attrs.get("keepdims", 1))
+        width = _item_width(types.get(name), dtype, shape, axis, split, keep)
+        layouts[name] = SequenceLayout(axis, keep, width)
+        _set_tensor_type(graph, name, helper.make_tensor_type_proto(dtype, list(shape)))
+    return layouts

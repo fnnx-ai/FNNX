@@ -181,7 +181,7 @@ def _preamble(program: Program) -> list[str]:
                 " * receive actual extents along LENGTH_AXIS, in output order. Results occupy",
                 " * a packed row-major prefix, including when the returned length is zero.",
             ]
-            if variable
+            if any(t.length_axis is not None for t in program.outputs)
             else []
         ),
         " *",
@@ -283,6 +283,16 @@ def _tensor_macros(
             if tensor.nullable:
                 lines.append(
                     f"#define {tensor.macro}_NULLABLE 1 /* NULL means absent. */"
+                )
+            if tensor.sequence_axis is not None:
+                lines.extend(
+                    [
+                        "/* Packed sequence in item order. The size_t array receives",
+                        " * the item count followed by each item width on SEQUENCE_AXIS. */",
+                        f"#define {tensor.macro}_SEQUENCE_AXIS {tensor.sequence_axis}",
+                        f"#define {tensor.macro}_KEEPDIMS {int(tensor.sequence_keepdims)}",
+                        f"#define {tensor.macro}_LENGTH_COUNT {tensor.shape[tensor.sequence_axis] + 1}",
+                    ]
                 )
             if tensor.length_axis is not None:
                 lines.append(f"#define {tensor.macro}_LENGTH_AXIS {tensor.length_axis}")

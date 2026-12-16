@@ -8,7 +8,11 @@ from dataclasses import dataclass, field
 from onnx import ModelProto
 
 from fnnx.extras.compilers.c.onnx import folding, shapes
-from fnnx.extras.compilers.c.onnx.bounds import bound_outputs
+from fnnx.extras.compilers.c.onnx.bounds import (
+    SequenceLayout,
+    bound_outputs,
+    pack_sequences,
+)
 from fnnx.extras.compilers.c.onnx.branches import inline_constant_branches
 from fnnx.extras.compilers.c.onnx.constraints import constrain_inputs
 from fnnx.extras.compilers.c.onnx.layout import infer_layouts
@@ -28,6 +32,7 @@ class PreparedModel:
     class_labels: tuple[ClassLabels, ...] = ()
     input_checks: dict[str, tuple[int, ...]] = field(default_factory=dict)
     output_axes: dict[str, int] = field(default_factory=dict)
+    sequences: dict[str, SequenceLayout] = field(default_factory=dict)
 
 
 def prepare_model(
@@ -64,6 +69,7 @@ def prepare_model(
     folding.prune_stale_value_info(model.graph)
 
     output_axes = bound_outputs(model.graph)
+    sequences = pack_sequences(model.graph)
     verify_static(model)
     return PreparedModel(
         model=model,
@@ -72,4 +78,5 @@ def prepare_model(
         class_labels=class_labels,
         input_checks=input_checks,
         output_axes=output_axes,
+        sequences=sequences,
     )

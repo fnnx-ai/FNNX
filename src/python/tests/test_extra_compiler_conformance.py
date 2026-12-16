@@ -453,10 +453,15 @@ def _load_data_set(directory: Path, model: ModelProto) -> tuple[dict[str, Any], 
                 feeds[entry.name] = numpy_helper.to_optional(value)
             else:
                 feeds[entry.name] = _read_tensor(path)
-    expected = [
-        _read_tensor(directory / f"output_{index}.pb")
-        for index in range(len(model.graph.output))
-    ]
+    expected = []
+    for index, entry in enumerate(model.graph.output):
+        path = directory / f"output_{index}.pb"
+        if entry.type.HasField("sequence_type"):
+            sequence = onnx.SequenceProto()
+            sequence.ParseFromString(path.read_bytes())
+            expected.append(numpy_helper.to_list(sequence))
+        else:
+            expected.append(_read_tensor(path))
     return feeds, expected
 
 

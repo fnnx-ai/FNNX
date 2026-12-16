@@ -61,6 +61,8 @@ class IOTensor:
     length_axis: int | None = None
     length_name: str | None = None
     nullable: bool = False
+    sequence_axis: int | None = None
+    sequence_keepdims: bool = True
 
     @property
     def elem_count(self) -> int:
@@ -261,6 +263,12 @@ class _ProgramBuilder:
             self.statement_owners.append(owner)
 
     def build(self) -> Program:
+        if self.prepared.sequences and (
+            self.requested_scope is not None or self.runtime_dims
+        ):
+            raise CompileError(
+                "Sequence outputs require a standalone fixed-shape entrypoint."
+            )
         if self.requested_scope is not None and self.prepared.output_axes:
             producer = next(
                 node
@@ -759,8 +767,14 @@ class _ProgramBuilder:
             slot = _Slot(symbol, elem_type, shape)
             self.slots[name] = slot
             self.scratch.append(StaticBuffer(name, symbol, elem_type, shape, None))
+        sequence = self.prepared.sequences.get(name)
         return TensorRef(
-            name, slot.elem_type, slot.shape, slot.expr, self.lengths.get(slot.expr)
+            name,
+            slot.elem_type,
+            slot.shape,
+            slot.expr,
+            self.lengths.get(slot.expr),
+            sequence_width=sequence.width if sequence else None,
         )
 
     def _add_function(self, function: CFunction) -> None:
@@ -873,7 +887,9 @@ class _ProgramBuilder:
     ) -> IOTensor:
         macro = f"{self.prefix.upper()}_{role}_{c_name.upper()}"
         axis = self.prepared.output_axes.get(name) if role == "OUTPUT" else None
-        if axis is not None:
+        sequence = self.prepared.sequences.get(name)
+        sequence_axis = sequence.axis if sequence else None
+        if axis is not None or sequence_axis is not None:
             self.lengths[c_name] = self.names.assign(
                 f"{c_name}_length", fallback="length"
             )
@@ -887,6 +903,8 @@ class _ProgramBuilder:
             length_axis=axis,
             length_name=self.lengths.get(c_name),
             nullable=role == "INPUT" and self.types[name].HasField("optional_type"),
+            sequence_axis=sequence_axis,
+            sequence_keepdims=sequence.keepdims if sequence else True,
         )
 
     def _storage_symbol(self, kind: str, name: str) -> str:

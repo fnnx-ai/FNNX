@@ -174,6 +174,11 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
     }
     if tensor.nullable:
         report["nullable"] = True
+    if tensor.sequence_axis is not None:
+        report["sequence_axis"] = tensor.sequence_axis
+        report["sequence_keepdims"] = tensor.sequence_keepdims
+        report["length_parameter"] = tensor.length_name
+        report["length_count"] = tensor.shape[tensor.sequence_axis] + 1
     if tensor.length_axis is not None:
         report["length_axis"] = tensor.length_axis
         report["length_parameter"] = tensor.length_name

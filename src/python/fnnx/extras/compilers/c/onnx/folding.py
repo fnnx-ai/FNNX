@@ -207,7 +207,12 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
     """Reject random draws and operations the evaluator cannot execute faithfully."""
     if normalize_domain(node.domain) == STANDARD_DOMAIN:
         # Loop termination may depend on the body even for constant operands.
-        if node.op_type in NONDETERMINISTIC_OPS or node.op_type == "Loop":
+        # A tensor sequence must retain its item boundaries even when every
+        # element has the same shape and numpy could stack it as one tensor.
+        if node.op_type in NONDETERMINISTIC_OPS or node.op_type in {
+            "Loop",
+            "SplitToSequence",
+        }:
             return True
         # The evaluator slices and stacks on axis zero even when a mix of
         # negative and zero axes passes its validation. Use explicit unrolling.

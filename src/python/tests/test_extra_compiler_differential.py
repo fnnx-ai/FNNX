@@ -6100,6 +6100,15 @@ SWEEP: dict[tuple[str, str], Sweep] = {
             Variant("empty", ((0,),)),
         ),
     ),
+    ("", "SplitToSequence"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant("scalar", ((4, 8), ()), {"axis": 1}, values={1: 3}),
+            Variant("vector", ((2, 8, 2), (3,)), {"axis": -2}, values={1: [3, 4, 1]}),
+            Variant("remove_axis", ((4, 8),), {"keepdims": 0}),
+        ),
+        operand_types={1: TensorProto.INT64},
+    ),
     ("", "NonZero"): Sweep(
         Kind.POINTWISE,
         (Variant("matrix", ((4, 8),)), Variant("empty", ((3, 0),))),
@@ -6776,6 +6785,11 @@ def _assert_zero_signs_match(case: Case, got: Any, want: Any) -> None:
     the same sign. Accumulating kernels are exempt: 0 + (-0) is +0, which makes a sum's zero
     sign a function of the summation order the spec does not fix.
     """
+    if isinstance(want, list):
+        assert isinstance(got, list)
+        for actual, expected in zip(got, want, strict=True):
+            _assert_zero_signs_match(case, actual, expected)
+        return
     if case.kind is Kind.ACCUMULATING or want.dtype.kind != "f":
         return
     zeros = want == 0
