@@ -32,6 +32,13 @@ class SequencePart(ctypes.Structure):
     ]
 
 
+def aligned_input(array: np.ndarray) -> np.ndarray:
+    # NumPy reports every empty view as aligned, even at an odd byte offset.
+    if array.size and array.flags.c_contiguous and array.flags.aligned:
+        return array
+    return array.copy(order="C")
+
+
 def pack_sequence(
     name: str, values: Any, dtype: np.dtype[Any], owners: list[Any]
 ) -> np.ndarray:
@@ -46,7 +53,7 @@ def pack_sequence(
                 f"Input `{name}` item {i} has dtype {array.dtype}, expected {dtype}."
             )
         shape = (ctypes.c_int64 * array.ndim)(*array.shape)
-        contiguous = np.ascontiguousarray(array)
+        contiguous = aligned_input(array)
         owners.extend((shape, contiguous))
         items[i] = TensorView(
             contiguous.ctypes.data, ctypes.addressof(shape), array.ndim

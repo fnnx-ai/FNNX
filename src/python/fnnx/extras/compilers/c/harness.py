@@ -39,6 +39,7 @@ import numpy  # noqa: E402
 from fnnx.extras.compilers.c.sequence_view import (
     SequenceBuffer,
     SequencePart,
+    aligned_input,
     size_sequence,
     unpack_buffer,
     pack_sequence,
@@ -543,7 +544,7 @@ class _Entrypoint:
             )
         if spec.dtype.hasobject:
             return pack_strings(array, owners)
-        return numpy.ascontiguousarray(array)
+        return aligned_input(array)
 
 
 def _output_buffer(spec: TensorSpec, dims: Mapping[str, int]) -> numpy.ndarray:

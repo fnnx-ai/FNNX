@@ -13,6 +13,11 @@ import numpy as np
 import pytest
 
 from fnnx.extras.compilers.c import HarnessError, harness, load_compiled
+from fnnx.extras.compilers.c.sequence_view import (
+    SequenceView,
+    TensorView,
+    pack_sequence,
+)
 
 pytestmark = pytest.mark.skipif(
     not any(shutil.which(name) for name in harness.COMPILER_CANDIDATES),
@@ -189,3 +194,40 @@ def test_query_and_fill_share_one_workspace_and_outputs_outlive_it(
     else:
         np.testing.assert_array_equal(output[0], [2, 0])
         np.testing.assert_array_equal(output[1], [])
+
+
+def test_misaligned_contiguous_inputs_are_aligned_before_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model = load_compiled(_artifact(tmp_path))
+    call = model._entry.call
+    pointers: list[int] = []
+
+    def check_alignment(pointer: int, *args: Any, **kwargs: Any) -> int:
+        assert pointer % ctypes.alignment(ctypes.c_double) == 0
+        pointers.append(pointer)
+        return call(pointer, *args, **kwargs)
+
+    monkeypatch.setattr(model._entry, "call", check_alignment)
+    misaligned = np.ndarray((1,), np.float64, buffer=bytearray(9), offset=1)
+    misaligned[:] = 1.5
+    assert misaligned.flags.c_contiguous and not misaligned.flags.aligned
+    assert model.run(x=misaligned)["out"][0] == 2.5
+    aligned = misaligned.copy()
+    assert model.run(x=aligned)["out"][0] == 2.5
+    assert pointers[1] == aligned.ctypes.data
+
+
+@pytest.mark.parametrize("count", [0, 3])
+def test_misaligned_sequence_inputs_preserve_shape_and_alignment(count: int) -> None:
+    misaligned = np.ndarray(
+        (count,), np.float64, buffer=bytearray(8 * count + 1), offset=1
+    )
+    misaligned[:] = np.arange(count)
+    owners: list[Any] = []
+    data = pack_sequence("x", [misaligned], misaligned.dtype, owners)
+    view = SequenceView.from_address(data.ctypes.data)
+    tensor = TensorView.from_address(view.items)
+    assert tensor.data % ctypes.alignment(ctypes.c_double) == 0
+    assert ctypes.c_int64.from_address(tensor.shape).value == count
+    assert ctypes.string_at(tensor.data, count * 8) == misaligned.tobytes()
