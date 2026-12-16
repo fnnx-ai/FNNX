@@ -1599,6 +1599,11 @@ test_squeeze
 test_squeeze_negative_axes
 test_stft
 test_stft_with_window
+test_string_concat
+test_string_concat_broadcasting
+test_string_concat_empty_string
+test_string_concat_utf8
+test_string_concat_zero_dimensional
 test_sub
 test_sub_bcast
 test_sub_example

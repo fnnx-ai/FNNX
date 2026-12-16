@@ -593,9 +593,7 @@
       "disposition": "native-kernel"
     },
     "StringConcat": {
-      "disposition": "unsupported",
-      "reason": "runtime-strings",
-      "note": "Concatenates run-time string tensors, whose elements have no fixed width to hold a buffer of."
+      "disposition": "native-kernel"
     },
     "StringNormalizer": {
       "disposition": "unsupported",
