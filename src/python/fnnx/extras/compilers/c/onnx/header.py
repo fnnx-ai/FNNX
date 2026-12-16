@@ -240,6 +240,10 @@ def _tensor_macros(
                 for axis, size in enumerate(tensor.shape)
             )
             lines.append(f"#define {tensor.macro}_COUNT {tensor.elem_count}")
+            if tensor.nullable:
+                lines.append(
+                    f"#define {tensor.macro}_NULLABLE 1 /* NULL means absent. */"
+                )
             if tensor.length_axis is not None:
                 lines.append(f"#define {tensor.macro}_LENGTH_AXIS {tensor.length_axis}")
                 lines.append(

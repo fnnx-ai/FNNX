@@ -50,9 +50,14 @@ def verify_static(model: ModelProto) -> None:
         )
 
     for entry in graph.input:
-        _verify_tensor(
-            graph, entry.name, types.get(entry.name), f"input `{entry.name}`"
-        )
+        value = types.get(entry.name)
+        if value is not None and value.HasField("optional_type"):
+            if any(out.name == entry.name for out in graph.output):
+                raise CompileError(
+                    f"Optional output `{entry.name}` requires a presence flag."
+                )
+            value = value.optional_type.elem_type
+        _verify_tensor(graph, entry.name, value, f"input `{entry.name}`")
     for initializer in graph.initializer:
         _verify_tensor(
             graph,

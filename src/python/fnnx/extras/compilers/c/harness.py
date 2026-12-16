@@ -97,6 +97,7 @@ class TensorSpec:
     shape: tuple[int, ...]
     axes: tuple[tuple[str | None, int], ...] = ()
     length_axis: int | None = None
+    nullable: bool = False
 
     def shape_at(self, dims: Mapping[str, int]) -> tuple[int, ...]:
         if not self.axes:
@@ -226,7 +227,10 @@ class _Entrypoint:
         self._check_names(values)
         sizes = self._resolve_dims(values, dims)
         arguments = tuple(
-            self._checked(spec, values[spec.name], sizes) for spec in self.inputs
+            None
+            if spec.nullable and values.get(spec.name) is None
+            else self._checked(spec, values[spec.name], sizes)
+            for spec in self.inputs
         )
         results = {
             spec.name: numpy.empty(spec.shape_at(sizes), dtype=spec.dtype)
@@ -240,7 +244,7 @@ class _Entrypoint:
         buffers = (*arguments, *results.values())
         status = self.call(
             *[sizes[dim.name] for dim in self.dims],
-            *[buffer.ctypes.data for buffer in buffers],
+            *[None if buffer is None else buffer.ctypes.data for buffer in buffers],
             *[ctypes.byref(length) for length in lengths.values()],
         )
         if status != 0:
@@ -263,7 +267,11 @@ class _Entrypoint:
 
     def _check_names(self, values: Mapping[str, Any]) -> None:
         expected = {spec.name for spec in self.inputs}
-        missing = sorted(expected - set(values))
+        missing = sorted(
+            spec.name
+            for spec in self.inputs
+            if not spec.nullable and spec.name not in values
+        )
         unexpected = sorted(set(values) - expected)
         if missing or unexpected:
             details = []
@@ -307,6 +315,8 @@ class _Entrypoint:
 
     def _infer_dim(self, dim: RuntimeDimSpec, values: Mapping[str, Any]) -> int:
         for spec in self.inputs:
+            if spec.nullable and values.get(spec.name) is None:
+                continue
             for axis, (name, factor) in enumerate(spec.axes):
                 if name != dim.name:
                     continue
@@ -367,6 +377,7 @@ def _tensor_specs(
             shape=tuple(description["shape"]),
             axes=_axes(description.get("runtime_shape")),
             length_axis=description.get("length_axis"),
+            nullable=description.get("nullable", False),
         )
         for description in descriptions
     )

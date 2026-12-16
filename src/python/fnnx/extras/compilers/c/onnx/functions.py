@@ -116,9 +116,10 @@ def expand_subgraph(
         if ref.name in constants:
             model.graph.initializer.append(constants[ref.name])
         else:
-            model.graph.input.append(
-                helper.make_tensor_value_info(ref.name, ref.elem_type, ref.shape)
-            )
+            captured = helper.make_tensor_type_proto(ref.elem_type, list(ref.shape))
+            if ref.nullable:
+                captured = helper.make_optional_type_proto(captured)
+            model.graph.input.append(helper.make_value_info(ref.name, captured))
     prepared = prepare_model(LoadedModel(model, opsets))
     if prepared.class_labels:
         raise CompileError("Subgraphs cannot produce label maps.")

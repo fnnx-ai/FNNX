@@ -60,6 +60,7 @@ class IOTensor:
     owner: str = ""
     length_axis: int | None = None
     length_name: str | None = None
+    nullable: bool = False
 
     @property
     def elem_count(self) -> int:
@@ -341,6 +342,13 @@ class _ProgramBuilder:
     def _plan_inputs(self) -> tuple[IOTensor, ...]:
         inputs = []
         for entry in self.graph.input:
+            if (
+                entry.type.HasField("optional_type")
+                and self.requested_scope is not None
+            ):
+                raise CompileError(
+                    "Pipeline connections require non-optional tensor inputs."
+                )
             elem_type, shape = self._tensor_type(entry.name, f"input `{entry.name}`")
             c_name = self.names.assign(entry.name, fallback="input")
             self.slots[entry.name] = _Slot(c_name, elem_type, shape)
@@ -447,6 +455,20 @@ class _ProgramBuilder:
             )
         inputs = tuple(self._read_ref(name, label) for name in node.input)
         outputs = tuple(self._write_ref(name) for name in node.output)
+        if any(ref is not None and ref.nullable for ref in inputs):
+            if (
+                domain != ""
+                or opset_version < 15
+                or node.op_type not in {"OptionalGetElement", "OptionalHasElement"}
+                or len(inputs) != 1
+                or len(outputs) != 1
+            ):
+                raise CompileError(
+                    f"Node `{label}`: only OptionalGetElement and OptionalHasElement "
+                    "can read an optional tensor input."
+                )
+            self._emit_optional(node, _bound(inputs[0]), _bound(outputs[0]), label)
+            return
         if domain == "" and node.op_type == "Loop":
             self._emit_loop(node, inputs, tuple(_bound(out) for out in outputs), label)
             return
@@ -459,6 +481,30 @@ class _ProgramBuilder:
         elif not self._expand_node(node, domain, opset_version, label, inputs, outputs):
             raise KERNELS.unsupported_op_error(
                 domain, node.op_type, opset_version, node_name=label
+            )
+
+    def _emit_optional(
+        self, node: NodeProto, source: TensorRef, result: TensorRef, label: str
+    ) -> None:
+        self.buffer_uses.append((source.expr, result.expr))
+        self.referenced.add(source.expr)
+        if node.op_type == "OptionalHasElement":
+            if result.shape or result.elem_type != TensorProto.BOOL:
+                raise CompileError(f"Node `{label}`: expected a scalar boolean.")
+            self.referenced.add(result.expr)
+            self._emit((f"{result.expr}[0] = ({source.expr} != NULL);",), label)
+            return
+        if source.elem_type != result.elem_type or source.shape != result.shape:
+            raise CompileError(f"Node `{label}`: incompatible optional tensor layout.")
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        self._emit((f"if ({source.expr} == NULL) {{ return {status}; }}",), label)
+        if result.elem_count:
+            self.referenced.add(result.expr)
+            self._emit(
+                (
+                    f"memcpy({result.expr}, {source.expr}, {result.elem_count}u * sizeof(*{result.expr}));",
+                ),
+                label,
             )
 
     def _emit_loop(
@@ -699,7 +745,9 @@ class _ProgramBuilder:
                 f"Graph `{graph_label(self.graph)}`: node `{node_label}` reads tensor "
                 f"`{name}`, which no input, initializer or preceding node defines."
             )
-        return TensorRef(name, slot.elem_type, slot.shape, slot.expr)
+        value = self.types.get(name)
+        nullable = value is not None and value.HasField("optional_type")
+        return TensorRef(name, slot.elem_type, slot.shape, slot.expr, nullable=nullable)
 
     def _write_ref(self, name: str) -> TensorRef | None:
         if not name:
@@ -838,6 +886,7 @@ class _ProgramBuilder:
             owner=owner,
             length_axis=axis,
             length_name=self.lengths.get(c_name),
+            nullable=role == "INPUT" and self.types[name].HasField("optional_type"),
         )
 
     def _storage_symbol(self, kind: str, name: str) -> str:
@@ -847,6 +896,8 @@ class _ProgramBuilder:
 
     def _tensor_type(self, name: str, role: str) -> tuple[int, tuple[int, ...]]:
         type_proto = self.types.get(name)
+        if type_proto is not None and type_proto.HasField("optional_type"):
+            type_proto = type_proto.optional_type.elem_type
         shape = static_shape(type_proto)
         if type_proto is None or shape is None:
             raise CompileError(

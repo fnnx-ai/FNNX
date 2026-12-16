@@ -439,7 +439,12 @@ def _load_data_set(directory: Path, model: ModelProto) -> tuple[dict[str, Any], 
     for index, entry in enumerate(model.graph.input):
         path = directory / f"input_{index}.pb"
         if path.is_file():
-            feeds[entry.name] = _read_tensor(path)
+            if entry.type.HasField("optional_type"):
+                value = onnx.OptionalProto()
+                value.ParseFromString(path.read_bytes())
+                feeds[entry.name] = numpy_helper.to_optional(value)
+            else:
+                feeds[entry.name] = _read_tensor(path)
     expected = [
         _read_tensor(directory / f"output_{index}.pb")
         for index in range(len(model.graph.output))

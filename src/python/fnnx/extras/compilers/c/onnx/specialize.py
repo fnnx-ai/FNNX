@@ -632,6 +632,7 @@ def _check_binding(
                 or tensor.elem_type != concrete.elem_type
                 or tensor.length_name != concrete.length_name
                 or tensor.length_axis != concrete.length_axis
+                or tensor.nullable != concrete.nullable
                 or concrete.shape != shape
             ):
                 raise _untrackable(

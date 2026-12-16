@@ -172,6 +172,8 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
         "elem_count": tensor.elem_count,
         "bytes": tensor.elem_count * element_size(tensor.elem_type),
     }
+    if tensor.nullable:
+        report["nullable"] = True
     if tensor.length_axis is not None:
         report["length_axis"] = tensor.length_axis
         report["length_parameter"] = tensor.length_name
