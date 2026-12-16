@@ -34,6 +34,8 @@ class TensorRef:
     string_parts: int = 1
     string_buffer: tuple[str, str] | None = None
     uniform: bool = False
+    # The sole reader may replace this initializer with a different layout.
+    private_weight: bool = False
 
     @property
     def elem_count(self) -> int:

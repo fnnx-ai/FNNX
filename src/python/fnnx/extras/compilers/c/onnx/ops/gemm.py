@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from string import Template
+from textwrap import indent
 
 from onnx import TensorProto
 
@@ -25,11 +26,13 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
 from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS, scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
+    ConstantData,
     NodeContext,
     NodeEmission,
     ScratchBuffer,
     TensorRef,
     broadcast_strides,
+    constant_data,
     register_kernel,
 )
 from fnnx.extras.compilers.c.onnx.ops.axes import (
@@ -41,8 +44,41 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
 from fnnx.extras.compilers.c.onnx.ops.casts import integer_range, integer_result
 from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
-# Both transposes and C's broadcast become strides, so one kernel per element type covers
-# every attribute combination.
+# Independent outputs share one left value. Keep the reduction in index order
+# and accumulate into the output itself, without panels or temporary arrays.
+_ROW_PRODUCT = Template("""\
+    for (row = 0; row < rows; ++row) {
+        $accumulator* dst = $destination;
+        for (column = 0; column < columns; ++column) {
+            dst[column] = $zero;
+        }
+        for (index = 0; index < inner; ++index) {
+            const $accumulator value = $left;
+            for (column = 0; column < columns; ++column) {
+                dst[column] += value * $right;
+            }
+        }$finish
+    }""")
+
+_GEMM_FINISH = Template("""
+        for (column = 0; column < columns; ++column) {
+            $element sum = dst[column];
+$store
+        }""")
+
+
+def _use_rows(context: NodeContext, right: TensorRef, inner: int, columns: int) -> bool:
+    # Narrow products and short reductions favor a scalar sum. A runtime
+    # matrix must keep the same loop form throughout its range of shapes.
+    return (
+        right.elem_type in FLOAT_TYPES
+        and columns >= 16
+        and inner >= 32
+        and not right.uniform
+        and (not context.runtime_shapes or right.name in context.constants)
+    )
+
+
 _TEMPLATE = Template("""\
 static $returns $name(
     $element* out,
@@ -65,13 +101,12 @@ static $returns $name(
 $product$finish
 }""")
 
-_GEMM_DOT = Template("""\
+_DOT = Template("""\
     for (row = 0; row < rows; ++row) {
         for (column = 0; column < columns; ++column) {
             $accumulator sum = $zero;
             for (index = 0; index < inner; ++index) {
-                sum += ${cast}left[row * left_row_stride + index * left_inner_stride]
-                     * ${cast}right[index * right_inner_stride + column * right_column_stride];
+                sum += $left * $right;
             }
 $store
         }
@@ -169,11 +204,29 @@ def _gemm(context: NodeContext) -> NodeEmission:
         if checked
         else _DIRECT_STORE.substitute(cast=cast, sum=total)
     )
-    product = _GEMM_DOT.substitute(
+    right_expr = right.expr
+    packed: tuple[ConstantData, ...] = ()
+    accumulate_rows = _use_rows(context, right, inner, columns) and (
+        not transpose_right or right.private_weight
+    )
+    if accumulate_rows:
+        name += "_rows"
+        if transpose_right:
+            # Store a private weight in traversal order. The unreferenced
+            # original is omitted by the normal weight-planning pass.
+            values = context.constant_input(1)
+            assert values is not None
+            table, right_expr = constant_data(context, "rows", values.T)
+            packed = (table,)
+            right_strides = (columns, 1)
+    product = (_ROW_PRODUCT if accumulate_rows else _DOT).substitute(
         accumulator=c_type(accumulator),
         zero=scalar_literal(0, accumulator),
-        cast=cast,
         store=store,
+        destination="out + row * columns",
+        left=cast + "left[row * left_row_stride + index * left_inner_stride]",
+        right=cast + "right[index * right_inner_stride + column * right_column_stride]",
+        finish=_GEMM_FINISH.substitute(element=element, store=store),
     )
     definition = _TEMPLATE.substitute(
         name=name,
@@ -186,7 +239,7 @@ def _gemm(context: NodeContext) -> NodeEmission:
     call = "\n".join(
         [
             f"{name}(",
-            f"    {result.expr}, {left.expr}, {right.expr}, {bias_expr},",
+            f"    {result.expr}, {left.expr}, {right_expr}, {bias_expr},",
             f"    {rows}u, {columns}u, {inner}u,",
             f"    {left_strides[0]}u, {left_strides[1]}u, "
             f"{right_strides[0]}u, {right_strides[1]}u,",
@@ -199,7 +252,9 @@ def _gemm(context: NodeContext) -> NodeEmission:
         status = f"{context.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
         call = f"if ({call.removesuffix(';')} != 0) return {status};"
     return NodeEmission(
-        functions=(*helpers, CFunction(name, definition)), statements=(call,)
+        functions=(*helpers, CFunction(name, definition)),
+        statements=(call,),
+        constants=packed,
     )
 
 
@@ -263,17 +318,6 @@ $parameters)
 $product
     }
 }""")
-
-_MATMUL_DOT = Template("""\
-        for (row = 0; row < rows; ++row) {
-            for (column = 0; column < columns; ++column) {
-                $accumulator sum = $zero;
-                for (index = 0; index < inner; ++index) {
-                    sum += $left * $right;
-                }
-                out[(batch * rows + row) * columns + column] = $store;
-            }
-        }""")
 
 # Later MatMul revisions widen the supported element types.
 _MATMUL_VERSIONS = (1, 9, 13)
@@ -372,18 +416,23 @@ def _matmul(context: NodeContext) -> NodeEmission:
         )
         cast = "(uintmax_t)"
         store = integer_result(context, "sum", conversions.helpers)
-    dot = _MATMUL_DOT.substitute(
+    accumulate_rows = _use_rows(context, right, product.inner, product.columns)
+    if accumulate_rows:
+        name += "_rows"
+    dot = (_ROW_PRODUCT if accumulate_rows else _DOT).substitute(
         accumulator=c_type(accumulator),
         zero=scalar_literal(0, accumulator),
         left=cast + conversions.operand(dtype, "left[left_base + row * inner + index]"),
         right=cast
         + conversions.operand(dtype, "right[right_base + index * columns + column]"),
-        store=store,
+        store=f"            out[(batch * rows + row) * columns + column] = {store};",
+        destination="out + (batch * rows + row) * columns",
+        finish="",
     )
     definition = _MATMUL_TEMPLATE.substitute(
         name=name,
         element=c_type(dtype),
-        product=dot,
+        product=indent(dot, "    "),
         parameters=PRODUCT_PARAMETERS,
     )
     call = call_kernel(name, [result.expr, left.expr, right.expr, *product.arguments])

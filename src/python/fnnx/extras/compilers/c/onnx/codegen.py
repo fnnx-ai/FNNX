@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import sys
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
@@ -256,6 +257,7 @@ class _Slot:
     expr: str
     elem_type: int
     shape: tuple[int, ...]
+    private_weight: bool = False
 
 
 def _slot_for(ref: TensorRef) -> _Slot:
@@ -566,10 +568,12 @@ class _ProgramBuilder:
         caller fixes as initializers so that folding can read them, and the caller's own
         buffer already holds those bytes.
         """
-        referenced = {name for node in self.graph.node for name in node.input if name}
+        referenced = Counter(
+            name for node in self.graph.node for name in node.input if name
+        )
         for node in self.graph.node:
             referenced.update(outer_scope_names(node))
-        referenced |= {entry.name for entry in self.graph.output}
+        referenced.update(entry.name for entry in self.graph.output)
         uniform = self.prepared.scalar_weights
         for initializer in (*self.graph.initializer, *uniform.values()):
             if initializer.name not in referenced or initializer.name in self.slots:
@@ -581,7 +585,12 @@ class _ProgramBuilder:
                 _, shape = self._tensor_type(
                     initializer.name, f"weight `{initializer.name}`"
                 )
-            self.slots[initializer.name] = _Slot(symbol, initializer.data_type, shape)
+            self.slots[initializer.name] = _Slot(
+                symbol,
+                initializer.data_type,
+                shape,
+                private_weight=referenced[initializer.name] == 1,
+            )
             self.weights.append(
                 StaticBuffer(
                     initializer.name,
@@ -1321,6 +1330,7 @@ class _ProgramBuilder:
             nullable=nullable,
             string_parts=self.string_parts.get(name, 1) if self.depth == 0 else 1,
             uniform=name in self.prepared.scalar_weights,
+            private_weight=slot.private_weight,
         )
 
     def _write_ref(self, name: str) -> TensorRef | None:
