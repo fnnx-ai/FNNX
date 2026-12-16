@@ -146,6 +146,7 @@ _REDUCED_FORMATS = {
     "CausalConvWithState": HALF_TYPES,
     "Compress": HALF_TYPES,
     "Conv": HALF_TYPES,
+    "DepthToSpace": HALF_TYPES,
     "Einsum": HALF_TYPES,
     "LinearAttention": HALF_TYPES,
     "MatMul": HALF_TYPES,
@@ -156,6 +157,7 @@ _REDUCED_FORMATS = {
     "ReduceMin": HALF_TYPES,
     "ReverseSequence": HALF_TYPES,
     "Softmax": HALF_TYPES,
+    "SpaceToDepth": HALF_TYPES,
     "Unique": HALF_TYPES,
 }
 

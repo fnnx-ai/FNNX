@@ -72,11 +72,8 @@ _SLICE_OPERAND_VERSIONS = (10, 11, 13)
 # single axis to apply it to, not the per-axis repeat vector every revision since 6 takes.
 _TILE_VERSIONS = (6, 13)
 
-# DepthToSpace gained its `mode` at 11 and SpaceToDepth never changed; 13 widened the types
-# of both. Only 13 is claimed for either: it is the revision the reference evaluator is
-# version-faithful for and the one both corpus tests import, so it is the only one anything
-# can vouch for. A model importing an older one gets the unsupported-version error.
-_BLOCK_VERSIONS = (13,)
+# SpaceToDepth-28 adds CRD order, the inverse of DepthToSpace in that mode.
+_BLOCK_VERSIONS = (13, 28)
 
 _COPY_TEMPLATE = Template("""\
 static void $name(
@@ -641,14 +638,7 @@ def _depth_to_space(context: NodeContext) -> NodeEmission:
         context.require_output(0),
         (batch, depth, rows * block, columns * block),
     )
-    mode = context.attribute("mode", b"DCR")
-    mode = mode.decode() if isinstance(mode, bytes) else str(mode)
-    if mode not in ("DCR", "CRD"):
-        raise CompileError(
-            f"Node `{context.label}`: `DepthToSpace` asks for `mode` `{mode}`, which is "
-            "not one of the modes ONNX defines (`DCR`, `CRD`)."
-        )
-    if mode == "DCR":
+    if _block_mode(context) == "DCR":
         return _block_shuffle(
             context, (batch, block, block, depth, rows, columns), (0, 3, 4, 1, 5, 2)
         )
@@ -674,8 +664,19 @@ def _space_to_depth(context: NodeContext) -> NodeEmission:
     return _block_shuffle(
         context,
         (batch, channels, rows // block, block, columns // block, block),
-        (0, 3, 5, 1, 2, 4),
+        (0, 3, 5, 1, 2, 4) if _block_mode(context) == "DCR" else (0, 1, 3, 5, 2, 4),
     )
+
+
+def _block_mode(context: NodeContext) -> str:
+    mode = context.attribute("mode", b"DCR")
+    mode = mode.decode() if isinstance(mode, bytes) else str(mode)
+    if mode not in ("DCR", "CRD"):
+        raise CompileError(
+            f"Node `{context.label}`: `{context.node.op_type}` asks for `mode` `{mode}`, which is "
+            "not one of the modes ONNX defines (`DCR`, `CRD`)."
+        )
+    return mode
 
 
 def _image(context: NodeContext) -> tuple[int, int, int, int]:

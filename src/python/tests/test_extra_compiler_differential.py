@@ -3504,7 +3504,15 @@ _SPACE_TO_DEPTH_VARIANTS = _typed_at(
             ("empty_channels", (2, 0, 6, 4), 2),
         )
     )
-    + (Variant("typed", ((2, 2, 6, 4),), {"blocksize": 2}),),
+    + (
+        Variant("typed", ((2, 2, 6, 4),), {"blocksize": 2}),
+        Variant(
+            "channel_first",
+            ((2, 3, 6, 4),),
+            {"blocksize": 2, "mode": "CRD"},
+            versions=(28,),
+        ),
+    ),
     "typed",
 )
 

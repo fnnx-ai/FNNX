@@ -146,3 +146,42 @@ def test_malformed_einsum_rejected_before_shape_inference(equation: str) -> None
     model = helper.make_model(helper.make_graph([branch], "outer", [], []))
     with pytest.raises(CompileError, match="contract"):
         load_model(model)
+
+
+@pytest.mark.skipif(
+    defs.onnx_opset_version() < 28, reason="SpaceToDepth with mode needs opset 28"
+)
+@pytest.mark.parametrize("mode", ["DCR", "CRD"])
+def test_block_shuffle_half_round_trip(tmp_path: Path, mode: str) -> None:
+    from fnnx.extras.compilers.c import CompileError
+
+    dtype = helper.tensor_dtype_to_np_dtype(T.BFLOAT16)
+    values = np.arange(108, dtype=np.float32).reshape(1, 2, 6, 9).astype(dtype)
+    shape: list[int | None] = [1, 18, 2, 3]
+    attrs = {"blocksize": 3, "mode": mode}
+    packed = _run(
+        tmp_path, 28, T.BFLOAT16, "SpaceToDepth", {"x": values}, shape, **attrs
+    )
+    expected = values[0, :, ::3, ::3].copy()
+    np.testing.assert_array_equal(packed[0, :: 9 if mode == "CRD" else 1][:2], expected)
+    unpacked = _run(
+        tmp_path,
+        28,
+        T.BFLOAT16,
+        "DepthToSpace",
+        {"x": packed},
+        list(values.shape),
+        **attrs,
+    )
+    np.testing.assert_array_equal(unpacked.view(np.uint16), values.view(np.uint16))
+    with pytest.raises(CompileError, match="mode"):
+        _run(
+            tmp_path,
+            28,
+            T.BFLOAT16,
+            "SpaceToDepth",
+            {"x": values},
+            shape,
+            blocksize=3,
+            mode="bad",
+        )
