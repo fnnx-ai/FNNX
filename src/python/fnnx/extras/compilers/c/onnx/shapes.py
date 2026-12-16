@@ -517,7 +517,7 @@ def _resolve_alias(
     return True
 
 
-def _resolve_scan_aliases(graph: GraphProto) -> bool:
+def _resolve_scan_layouts(graph: GraphProto) -> bool:
     # ONNX can leave a body result symbolic even after it has resolved the
     # identical input. The output must then use that exact input layout.
     changed = False
@@ -528,7 +528,10 @@ def _resolve_scan_aliases(graph: GraphProto) -> bool:
             if attr.name != "body" or attr.type != AttributeProto.GRAPH:
                 continue
             body = attr.g
-            changed |= _resolve_scan_aliases(body)
+            changed |= _resolve_scan_layouts(body)
+            # Expose invariant inner Loop states before inferring the stacked result.
+            if any(inner.op_type == "Loop" for inner in body.node):
+                changed |= _constrain_checked_shapes(body)
             inputs = {v.name: v.type for v in body.input}
             for entry in body.output:
                 source = inputs.get(entry.name)
@@ -571,7 +574,7 @@ def _fill_underived_shapes(graph: GraphProto) -> bool:
     propagated = _constrain_pointwise_shapes(graph)
     checked = _constrain_checked_shapes(graph)
     return (
-        _resolve_scan_aliases(graph)
+        _resolve_scan_layouts(graph)
         or _infer_ml_types(graph)
         or preserved
         or checked
