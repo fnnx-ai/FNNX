@@ -9,8 +9,6 @@
   "test_bernoulli_expanded": "random-op",
   "test_bernoulli_seed": "random-op",
   "test_bernoulli_seed_expanded": "random-op",
-  "test_if_opt": "non-tensor-io",
-  "test_if_seq": "non-tensor-io",
   "test_image_decoder_decode_bmp_rgb": "external-codec",
   "test_image_decoder_decode_jpeg2k_rgb": "external-codec",
   "test_image_decoder_decode_jpeg_bgr": "external-codec",

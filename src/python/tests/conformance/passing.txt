@@ -803,6 +803,8 @@ test_identity
 test_identity_opt
 test_identity_sequence
 test_if
+test_if_opt
+test_if_seq
 test_instancenorm_epsilon
 test_instancenorm_example
 test_isinf

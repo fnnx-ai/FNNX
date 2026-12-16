@@ -364,9 +364,8 @@
       "disposition": "native-kernel"
     },
     "Optional": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces an optional value, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "The presence bit of a terminal optional sequence is carried alongside the borrowed item views."
     },
     "OptionalGetElement": {
       "disposition": "folding-or-graph-pass",
@@ -508,9 +507,8 @@
       "note": "Reads a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
     },
     "SequenceConstruct": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "Terminal sequences of fixed inputs and constants are emitted as borrowed spans, including those returned through conditional branches."
     },
     "SequenceEmpty": {
       "disposition": "unsupported",
