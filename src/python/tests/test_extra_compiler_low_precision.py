@@ -518,3 +518,105 @@ def test_float8_predicates_decode_special_values(
     result = compile_onnx(model, tmp_path).load().run(x=x)
     np.testing.assert_array_equal(result["negative"], np.isneginf(values))
     np.testing.assert_array_equal(result["nan"], np.isnan(values))
+
+
+@pytest.mark.skipif(T.BFLOAT16 not in HALF_TYPES, reason="bfloat16 unavailable")
+@pytest.mark.parametrize("source", [T.INT32, T.UINT32, T.INT64, T.UINT64])
+def test_wide_integer_to_bfloat16_rounds_only_once(source: int, tmp_path: Path) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(source)
+    numbers: list[int] = []
+    rounded: list[int] = []
+    for exponent in range(24, element_bits(source) - int(dtype.kind == "i")):
+        gap = 1 << (exponent - 7)
+        for significand in (128, 129):
+            lower = significand * gap
+            midpoint = lower + gap // 2
+            for sign in (-1, 1) if dtype.kind == "i" else (1,):
+                numbers.extend([sign * (midpoint + diff) for diff in (-1, 0, 1)])
+                rounded.extend(
+                    [
+                        sign * (lower + diff)
+                        for diff in (0, (significand % 2) * gap, gap)
+                    ]
+                )
+    x = np.array(numbers, dtype=dtype)
+    model = _model(
+        [helper.make_node("Cast", ["x"], ["y"], to=T.BFLOAT16)],
+        source,
+        {"y": T.BFLOAT16},
+        x.size,
+    )
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(
+        actual.astype(np.float64), np.array(rounded, dtype=np.float64)
+    )
+
+
+@pytest.mark.parametrize("target", [T.INT8, T.UINT8, T.INT64, T.UINT64])
+def test_reduced_float_to_integer_checks_range_after_truncation(
+    target: int, tmp_path: Path
+) -> None:
+    from fnnx.extras.compilers.c.errors import HarnessError
+
+    model = _model(
+        [helper.make_node("Cast", ["x"], ["y"], to=target)],
+        T.FLOAT16,
+        {"y": target},
+        3,
+    )
+    native = compile_onnx(model, tmp_path).load()
+    dtype = helper.tensor_dtype_to_np_dtype(target)
+    lower = -128.75 if dtype.kind == "i" else -0.75
+    x = np.array([lower, 1.75, 127.5], dtype=np.float16)
+    np.testing.assert_array_equal(native.run(x=x)["y"], x.astype(dtype))
+    invalid = [np.nan, np.inf, -np.inf]
+    if target in (T.INT8, T.UINT8):
+        invalid += [256.0, -129.0]
+    for bad in invalid:
+        x[2] = bad
+        with pytest.raises(HarnessError, match="status 1"):
+            native.run(x=x)
+
+
+@pytest.mark.parametrize("source", sorted(SUBBYTE_INTS))
+def test_subbyte_integer_sign_extension_and_widening(
+    source: int, tmp_path: Path
+) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(source)
+    raw = np.arange(1 << element_bits(source), dtype=np.uint8)
+    inputs = raw.view(dtype)
+    targets = (T.INT8, T.UINT8, T.INT16, T.UINT16, T.INT32, T.UINT32, T.INT64, T.UINT64)
+    outputs: dict[str, int] = {f"out{t}": t for t in targets}
+    model = _model(
+        [helper.make_node("Cast", ["x"], [name], to=t) for name, t in outputs.items()],
+        source,
+        outputs,
+        inputs.size,
+    )
+    actual = compile_onnx(model, tmp_path).load().run(x=inputs)
+    signed = inputs.astype(np.int32)
+    for name, target in outputs.items():
+        expected = signed.astype(helper.tensor_dtype_to_np_dtype(target))
+        np.testing.assert_array_equal(actual[name], expected)
+
+
+@pytest.mark.skipif(T.BFLOAT16 not in HALF_TYPES, reason="bfloat16 unavailable")
+@pytest.mark.parametrize("target", [T.INT64, T.UINT64])
+def test_bfloat16_checks_integer_limit_before_cast(target: int, tmp_path: Path) -> None:
+    from fnnx.extras.compilers.c.errors import HarnessError
+
+    model = _model(
+        [helper.make_node("Cast", ["x"], ["y"], to=target)],
+        T.BFLOAT16,
+        {"y": target},
+        1,
+    )
+    native = compile_onnx(model, tmp_path).load()
+    dtype = helper.tensor_dtype_to_np_dtype(T.BFLOAT16)
+    high = 2 ** (63 if target == T.INT64 else 64)
+    below = high - high // 256
+    for value in (below, -high if target == T.INT64 else 0):
+        result = native.run(x=np.array([float(value)], dtype=dtype))
+        assert int(result["y"][0]) == value
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(x=np.array([float(high)], dtype=dtype))
