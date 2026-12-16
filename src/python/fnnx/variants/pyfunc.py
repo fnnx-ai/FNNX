@@ -62,18 +62,19 @@ class Context:
 
     @property
     def accelerator(self) -> str | DeviceMap:
-        warnings.warn(
-            "Context.accelerator is deprecated and will be removed in a future release; "
-            "use Context.device_config.accelerator instead",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self._accelerator
+        return self._deprecated_accelerator("accelerator")
 
     @property
     def device(self) -> str | DeviceMap:
-        # Deprecated too, but silent: mlflow models converted by fnnx 0.1.0 and older read
-        # it from code inside the artifact, which their users cannot change.
+        return self._deprecated_accelerator("device")
+
+    def _deprecated_accelerator(self, name: str) -> str | DeviceMap:
+        warnings.warn(
+            f"Context.{name} is deprecated and will be removed in a future release; "
+            "use Context.device_config.accelerator instead",
+            DeprecationWarning,
+            stacklevel=3,
+        )
         return self._accelerator
 
     def _scan(self, model_path):

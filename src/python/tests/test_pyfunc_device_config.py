@@ -142,25 +142,20 @@ class TestPyFuncDeviceConfig(_PyFuncModelTestCase):
 
 
 class TestDeprecatedDeviceNames(_PyFuncModelTestCase):
-    def test_accelerator_returns_the_device_map_and_warns_at_the_caller(self) -> None:
+    def test_old_names_return_the_device_map_and_warn_at_the_caller(self) -> None:
         device_map = DeviceMap(accelerator="cuda", node_device_map={})
         context = self._context(self._runtime(_NEW_FIELD_MODEL, device_map))
 
-        with self.assertWarnsRegex(
-            DeprecationWarning, "device_config.accelerator"
-        ) as caught:
-            value = context.accelerator
+        for name in ("accelerator", "device"):
+            with self.subTest(name=name):
+                with self.assertWarnsRegex(
+                    DeprecationWarning,
+                    rf"Context\.{name} is deprecated.*device_config\.accelerator",
+                ) as caught:
+                    value = getattr(context, name)
 
-        self.assertIs(value, device_map)
-        self.assertEqual(caught.filename, __file__)
-
-    def test_device_returns_the_device_map_without_a_warning(self) -> None:
-        device_map = DeviceMap(accelerator="cuda", node_device_map={})
-        context = self._context(self._runtime(_NEW_FIELD_MODEL, device_map))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            self.assertIs(context.device, device_map)
+                self.assertIs(value, device_map)
+                self.assertEqual(caught.filename, __file__)
 
     def test_warning_points_at_the_model_code(self) -> None:
         runtime = self._runtime(_OLD_NAMES_MODEL, "cuda")
@@ -175,8 +170,9 @@ class TestDeprecatedDeviceNames(_PyFuncModelTestCase):
             for warning in caught
             if issubclass(warning.category, DeprecationWarning)
         ]
-        self.assertEqual(len(deprecations), 1)
-        self.assertTrue(deprecations[0].filename.endswith("__pyfunc__.py"))
+        self.assertEqual(len(deprecations), 2)
+        for deprecation in deprecations:
+            self.assertTrue(deprecation.filename.endswith("__pyfunc__.py"))
 
 
 class TestContextConstructor(unittest.TestCase):
@@ -194,7 +190,8 @@ class TestContextConstructor(unittest.TestCase):
         self.assertEqual(context.device_config, DeviceConfig("cpu", None))
         with self.assertWarns(DeprecationWarning):
             self.assertEqual(context.accelerator, "cpu")
-        self.assertEqual(context.device, "cpu")
+        with self.assertWarns(DeprecationWarning):
+            self.assertEqual(context.device, "cpu")
 
     def test_plain_string_with_explicit_device_config(self) -> None:
         context = Context(
