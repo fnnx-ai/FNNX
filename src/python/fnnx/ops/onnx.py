@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from os.path import basename, normpath
 from os.path import join as pjoin
 from typing import Any
@@ -49,6 +50,16 @@ class OnnxOp_V1(BaseOp):
                 f"Could not create ONNX Runtime session for op instance "
                 f"`{op_instance_id}`: {error}"
             ) from error
+        if (
+            self._device_config.accelerator == "cuda"
+            and CUDA_EXECUTION_PROVIDER not in self._sess.get_providers()
+        ):
+            warnings.warn(
+                f"ONNX op instance `{op_instance_id}` requested CUDA, but ONNX Runtime "
+                "runs it on the CPU.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self._ort_inputs = [i.name for i in self._sess.get_inputs()]
         self._ort_outputs = [o.name for o in self._sess.get_outputs()]
         self._verify_arity(op_instance_id)
