@@ -292,6 +292,14 @@ _DROPOUT_VARIANTS = (
     Variant("ratio_zero", ((4, 8), ()), values={1: 0.0}),
     Variant("ratio_nan", ((4, 8), ()), values={1: float("nan")}),
     Variant(
+        "seeded_mask",
+        ((3, 5, 23), (), ()),
+        {"seed": 197},
+        values={1: 0.375, 2: 1.0},
+        operand_types={2: TensorProto.BOOL},
+        outputs=2,
+    ),
+    Variant(
         "training_zero_ratio",
         ((4, 8), (), ()),
         values={1: 0.0, 2: 1.0},

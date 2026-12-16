@@ -34,6 +34,7 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     math_suffix,
     pointwise,
 )
+from fnnx.extras.compilers.c.onnx.ops.seeded import seeded_dropout
 
 # Numpy-style multidirectional broadcasting arrived at opset 7; 13 and 14 only widened the
 # type constraints.
@@ -380,7 +381,9 @@ def _clip_from_inputs(context: NodeContext) -> NodeEmission:
     )
 
 
-def _dropout_guard(context: NodeContext) -> tuple[str, ...]:
+def _dropout_training(
+    context: NodeContext, mask: TensorRef | None
+) -> tuple[str, ...] | NodeEmission:
     mode = context.optional_input(2)
     if mode is None:
         return ()
@@ -399,6 +402,8 @@ def _dropout_guard(context: NodeContext) -> tuple[str, ...]:
     fixed_ratio = context.constant_input(1)
     if fixed_ratio is not None and not fixed_ratio.any():
         return ()
+    if context.node.attribute:
+        return seeded_dropout(context, mode, ratio, mask)
     if ratio is None or (training is not None and fixed_ratio is not None):
         raise CompileError(
             f"Node `{context.label}`: Dropout requires inference mode or zero ratio, but "
@@ -413,20 +418,23 @@ def _dropout_guard(context: NodeContext) -> tuple[str, ...]:
 
 
 def _dropout(context: NodeContext) -> NodeEmission:
-    guard = _dropout_guard(context)
     source = context.require_input(0)
     result = context.require_output(0)
     verify_same_shape(context, source, result)
-    emission = copy_tensor(source, result)
     mask = context.outputs[1] if len(context.outputs) > 1 else None
+    if mask is not None:
+        verify_same_shape(context, result, mask)
+        mask_type = source.elem_type if context.since_version == 7 else TensorProto.BOOL
+        if mask.elem_type != mask_type:
+            raise CompileError(
+                f"Node `{context.label}`: invalid Dropout mask element type."
+            )
+    guard = _dropout_training(context, mask)
+    if isinstance(guard, NodeEmission):
+        return guard
+    emission = copy_tensor(source, result)
     if mask is None:
         return replace(emission, statements=guard + emission.statements)
-    verify_same_shape(context, result, mask)
-    mask_type = source.elem_type if context.since_version == 7 else TensorProto.BOOL
-    if mask.elem_type != mask_type:
-        raise CompileError(
-            f"Node `{context.label}`: invalid Dropout mask element type."
-        )
     ones = elementwise(
         context,
         expression=expand("$one", mask.elem_type),
