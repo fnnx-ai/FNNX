@@ -797,3 +797,52 @@ def test_float6_quantization_without_zero_preserves_sign(
     result = compile_onnx(model, tmp_path).load().run(feeds)
     for name, value in zip(("q", "y"), expected, strict=True):
         np.testing.assert_array_equal(result[name].view(np.uint8), value.view(np.uint8))
+
+
+@pytest.mark.parametrize("target", sorted(SUBBYTE_INTS))
+@pytest.mark.parametrize("source", [T.FLOAT16, T.BFLOAT16, T.FLOAT, T.DOUBLE])
+def test_constant_and_runtime_subbyte_casts_use_finite_modulo(
+    tmp_path: Path, source: int, target: int
+) -> None:
+    from fnnx.extras.compilers.c.errors import HarnessError
+
+    width = element_bits(target)
+    dtype = helper.tensor_dtype_to_np_dtype(source)
+    target_dtype = helper.tensor_dtype_to_np_dtype(target)
+    rng = np.random.default_rng(1287)
+    values = np.concatenate(
+        (
+            rng.uniform(-1e3, 1e3, 180),
+            np.arange(-20, 21, 0.25),
+            [-0.0, 2.0**14, -(2.0**14)],
+        )
+    ).astype(dtype)
+    names = ("runtime", "fixed", "runtime_like", "fixed_like")
+    model = _model(
+        [
+            helper.make_node("Cast", ["x"], ["runtime"], to=target),
+            helper.make_node("Cast", ["w"], ["fixed"], to=target),
+            helper.make_node("CastLike", ["x", "z"], ["runtime_like"]),
+            helper.make_node("CastLike", ["w", "z"], ["fixed_like"]),
+        ],
+        source,
+        dict.fromkeys(names, target),
+        values.size,
+    )
+    model.opset_import[0].version = 25
+    model.graph.initializer.extend(
+        [
+            numpy_helper.from_array(values, "w"),
+            numpy_helper.from_array(np.zeros(1, dtype=target_dtype), "z"),
+        ]
+    )
+    expected = np.array([int(value) % (1 << width) for value in values], dtype=np.uint8)
+    result = compile_onnx(model, tmp_path).load().run(x=values)
+    for name in names:
+        np.testing.assert_array_equal(result[name].view(np.uint8), expected)
+
+    invalid = values.copy()
+    invalid[1] = np.inf
+    model.graph.initializer[0].CopyFrom(numpy_helper.from_array(invalid, "w"))
+    with pytest.raises(HarnessError, match="status 1"):
+        compile_onnx(model, tmp_path / "nonfinite").load().run(x=values)

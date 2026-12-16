@@ -30,7 +30,13 @@ from onnx.reference.ops.aionnxml._op_list import (
 )
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES, E8M0
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    BINARY_FORMATS,
+    C_TYPES,
+    E8M0,
+    FLOAT_TYPES,
+    SUBBYTE_INTS,
+)
 from fnnx.extras.compilers.c.onnx.loader import (
     ML_DOMAIN,
     OPTIMIZER_DOMAIN,
@@ -559,6 +565,21 @@ def _integer_range(
     return from_array(values, node.output[0])
 
 
+def _subbyte_target(node: NodeProto, inputs: list[TensorProto]) -> int | None:
+    if not inputs or normalize_domain(node.domain) != STANDARD_DOMAIN:
+        return None
+    source = inputs[0].data_type
+    if source not in FLOAT_TYPES and source not in BINARY_FORMATS and source != E8M0:
+        return None
+    if node.op_type == "Cast":
+        target = next((a.i for a in node.attribute if a.name == "to"), 0)
+    elif node.op_type == "CastLike" and len(inputs) == 2:
+        target = inputs[1].data_type
+    else:
+        return None
+    return target if target in SUBBYTE_INTS else None
+
+
 def _evaluate(
     node: NodeProto, inputs: list[TensorProto], opsets: Mapping[str, int]
 ) -> list[TensorProto] | None:
@@ -577,6 +598,17 @@ def _evaluate(
         ],
     )
     try:
+        target = _subbyte_target(node, inputs)
+        if target is not None:
+            # ONNX leaves float overflow undefined, and ml_dtypes releases
+            # disagree. Match the runtime kernel's finite truncation and wrap.
+            values = to_array(inputs[0]).astype(np.float64)
+            if not np.isfinite(values).all():
+                return None
+            width, _ = SUBBYTE_INTS[target]
+            bits = np.asarray(np.trunc(values) % (1 << width), dtype=np.uint8)
+            encoded = bits.view(helper.tensor_dtype_to_np_dtype(target))
+            return [from_array(encoded, outputs[0])]
         results = ReferenceEvaluator(model).run(None, {})
         folded = [
             from_array(np.asarray(value), name) for name, value in zip(outputs, results)
