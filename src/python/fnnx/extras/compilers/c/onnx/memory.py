@@ -341,8 +341,8 @@ def _remap_buffers(program: Program, aliases: dict[str, str]) -> Program:
 
 # Leave small functions alone so the C compiler can fold cheap constants.
 # Some C99 toolchains reserve a separate frame slot for every compound literal,
-# even when each call has its own block. 64 index words cost 256 B on ILP32.
-_INLINE_INDEX_WORDS = 64
+# even when each call has its own block. Pool from 128 B on ILP32.
+_POOL_INDEX_WORDS = 32
 _INDEX_LITERAL = re.compile(
     r'"(?:[^"\\]|\\.)*"|/\*.*?\*/|'
     r"\(const (size_t|ptrdiff_t)\[\]\)\{(-?[0-9]+u?(?:, -?[0-9]+u?)*)\}",
@@ -360,7 +360,7 @@ def share_index_tables(program: Program) -> Program:
             for match in _INDEX_LITERAL.finditer(line)
             if match[1]
         )
-        > _INLINE_INDEX_WORDS
+        >= _POOL_INDEX_WORDS
         for body in bodies
     ]
     if not any(eligible):

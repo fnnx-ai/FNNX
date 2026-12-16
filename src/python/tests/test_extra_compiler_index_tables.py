@@ -98,7 +98,7 @@ def test_runtime_extents_stay_dynamic_across_pipeline_nodes(tmp_path: Path) -> N
         np.testing.assert_array_equal(native.run_node("layer1", {"x": data})["y"], data)
 
 
-@pytest.mark.parametrize("batch,depth", [(0, 20), (2, 1)])
+@pytest.mark.parametrize("batch,depth", [(0, 20), (2, 1), (2, 3)])
 def test_empty_and_small_models_do_not_gain_tables(
     tmp_path: Path, batch: int, depth: int
 ) -> None:
@@ -121,3 +121,10 @@ def test_literal_text_and_variable_expressions_are_untouched() -> None:
     rewritten = share_index_tables(replace(program, body=(*program.body, *extra)))
     assert len(rewritten.index_tables) == 6
     assert rewritten.body[-len(extra) :] == extra
+
+
+def test_repeated_small_shape_literals_share_tables(tmp_path: Path) -> None:
+    artifact = compile_onnx(_transposes(2, 4), tmp_path)
+    assert artifact.report["memory"]["index_tables"]["tables"] == 6
+    data = np.arange(30, dtype=np.float32).reshape(2, 3, 5)
+    np.testing.assert_array_equal(artifact.load().run(x=data)["y"], data)
