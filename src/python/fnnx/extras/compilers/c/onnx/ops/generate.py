@@ -34,6 +34,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import expand, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.shape_checks import axis_extent
 
 # OneHot-11 only clarified how a negative axis is counted; EyeLike-22 and Trilu's single
 # revision widened nothing this compiler compiles differently. ReverseSequence has one
@@ -142,15 +143,14 @@ static int $name(
 def _one_hot(context: NodeContext) -> NodeEmission:
     """OneHot: the depth axis set at the position each index names, elsewhere the off value.
 
-    `depth` decides the extent of that axis, so it has to be fixed at compile time; the two
-    values it selects between decide nothing about any shape and are read at run time.
+    A runtime depth must match the declared output extent after conversion to int64.
     """
     indices = context.require_input(0)
     values = context.require_input(2)
     result = context.require_output(0)
     rank = len(indices.shape)
     axis = normalize_axis(context, context.int_attribute("axis"), rank + 1)
-    depth = _depth(context)
+    depth, checks = axis_extent(context, axis)
     verify_shape(context, result, (*indices.shape[:axis], depth, *indices.shape[axis:]))
     if values.elem_count != 2:
         raise CompileError(
@@ -158,7 +158,7 @@ def _one_hot(context: NodeContext) -> NodeEmission:
             f"`{values.name}`, which holds {values.elem_count}; ONNX defines it as two."
         )
     if result.elem_count == 0:
-        return NodeEmission(functions=(), statements=())
+        return NodeEmission(functions=(), statements=checks)
 
     fold = _fold(context, indices.elem_type)
     name = kernel_name(context, c_type(result.elem_type), c_type(indices.elem_type))
@@ -175,7 +175,8 @@ def _one_hot(context: NodeContext) -> NodeEmission:
                 ),
             ),
         ),
-        statements=(
+        statements=checks
+        + (
             call_kernel(
                 name,
                 [
@@ -189,19 +190,6 @@ def _one_hot(context: NodeContext) -> NodeEmission:
             ),
         ),
     )
-
-
-def _depth(context: NodeContext) -> int:
-    operand = context.require_input(1)
-    fixed = context.constant_input(1)
-    if fixed is None or fixed.size != 1:
-        raise CompileError(
-            f"Node `{context.label}`: `OneHot` takes its depth from `{operand.name}`, "
-            f"which holds {'no single value' if fixed is not None else 'no value'} known "
-            "at compile time; the shape of the result then depends on input data, which "
-            "the C compiler cannot compile."
-        )
-    return int(fixed.reshape(-1)[0])
 
 
 def _fold(context: NodeContext, elem_type: int) -> CFunction:

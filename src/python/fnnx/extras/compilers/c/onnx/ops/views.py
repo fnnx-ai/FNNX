@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from functools import partial
 from string import Template
 
@@ -39,12 +40,12 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents
+from fnnx.extras.compilers.c.onnx.ops.shape_checks import (
+    check_values,
+    reject_if,
+    relabel_check,
+)
 
-# None of the ops below read the operand that decides their result's shape — the shape ONNX
-# inferred is what every buffer and every stride is derived from — so a revision that only
-# moved that operand between an attribute and an input, or widened the types it accepts,
-# emits the identical code and is served by the same generator.
-#
 # Reshape moved `shape` to an input at 5 and gained `allowzero` at 14; Squeeze and Unsqueeze
 # moved `axes` to an input at 13; Flatten, Transpose and Concat kept their attributes
 # throughout. Concat-1 is the one revision left out: it defaulted `axis` to 1 while its
@@ -214,7 +215,10 @@ def _relabel(context: NodeContext) -> NodeEmission:
             f"{source.elem_count} element(s) from `{source.name}` but writes "
             f"{result.elem_count} to `{result.name}`; this op only relabels axes."
         )
-    return copy_tensor(source, result)
+    copy = copy_tensor(source, result)
+    if context.optional_input(1) is not None and context.constant_input(1) is None:
+        return _combined((relabel_check(context), copy))
+    return copy
 
 
 def _transpose(context: NodeContext) -> NodeEmission:
@@ -299,7 +303,11 @@ def _split(context: NodeContext) -> NodeEmission:
             )
         )
         offset += result.shape[axis]
-    return _combined(emissions)
+    combined = _combined(emissions)
+    if context.optional_input(1) is not None and context.constant_input(1) is None:
+        checks = check_values(context, [result.shape[axis] for result in results])
+        return replace(combined, statements=checks + combined.statements)
+    return combined
 
 
 def _verify_bands(
@@ -455,12 +463,11 @@ def _expand(context: NodeContext) -> NodeEmission:
     """Expand: the operand stretched onto the shape it broadcasts with.
 
     A stretched axis is a stride of zero, so every coordinate along it reads the same
-    element; which axes those are follows from the shape ONNX inferred for the result, the
-    same shape the `shape` operand had to be constant to produce.
+    element. A runtime target can itself be broadcast against the source.
     """
     source = context.require_input(0)
     result = context.require_output(0)
-    return copy_elements(
+    copy = copy_elements(
         context,
         source=source,
         result=result,
@@ -469,6 +476,29 @@ def _expand(context: NodeContext) -> NodeEmission:
             source, result.shape, node_label=context.label
         ),
     )
+    if context.constant_input(1) is not None:
+        return copy
+    target = context.require_input(1)
+    rank = len(result.shape)
+    if (
+        target.shape != (target.elem_count,)
+        or max(len(source.shape), target.elem_count) != rank
+    ):
+        raise CompileError(f"Node `{context.label}`: incompatible Expand ranks.")
+    padded = (1,) * (rank - len(source.shape)) + source.shape
+    offset = rank - target.elem_count
+    if padded[:offset] != result.shape[:offset]:
+        raise CompileError(
+            f"Node `{context.label}`: incompatible leading Expand dimensions."
+        )
+    conditions = []
+    for i, size in enumerate(result.shape[offset:]):
+        value = f"{target.expr}[{i}]"
+        condition = f"{value} != {size}"
+        if padded[offset + i] == size and size != 1:
+            condition = f"({condition} && {value} != 1)"
+        conditions.append(condition)
+    return replace(copy, statements=reject_if(context, conditions) + copy.statements)
 
 
 def _tile(context: NodeContext) -> NodeEmission:
@@ -482,14 +512,27 @@ def _tile(context: NodeContext) -> NodeEmission:
     source = context.require_input(0)
     result = context.require_output(0)
     repeats = context.constant_input(1)
+    checks: tuple[str, ...] = ()
     if repeats is None:
-        raise CompileError(
-            f"Node `{context.label}`: `Tile` takes its repeat counts from "
-            f"`{context.require_input(1).name}`, which is not known at compile time; the "
-            "shape of the result then depends on input data, which the C compiler cannot "
-            "compile."
+        operand = context.require_input(1)
+        if operand.shape != (len(source.shape),) or len(result.shape) != len(
+            source.shape
+        ):
+            raise CompileError(f"Node `{context.label}`: incompatible Tile ranks.")
+        counts = tuple(
+            out // dim if dim else 0 for dim, out in zip(source.shape, result.shape)
         )
-    counts = tuple(int(count) for count in repeats.reshape(-1))
+        checks = reject_if(
+            context,
+            [
+                f"{operand.expr}[{i}] != {count}"
+                if source.shape[i]
+                else f"{operand.expr}[{i}] < 0"
+                for i, count in enumerate(counts)
+            ],
+        )
+    else:
+        counts = tuple(int(count) for count in repeats.reshape(-1))
     if len(counts) != len(source.shape):
         raise CompileError(
             f"Node `{context.label}`: `Tile` was given {len(counts)} repeat count(s) for "
@@ -507,13 +550,14 @@ def _tile(context: NodeContext) -> NodeEmission:
     for axis, count in enumerate(counts):
         interleaved += [count, source.shape[axis]]
         source_strides += [0, strides[axis]]
-    return copy_elements(
+    copy = copy_elements(
         context,
         source=source,
         result=result,
         shape=interleaved,
         source_strides=source_strides,
     )
+    return replace(copy, statements=checks + copy.statements)
 
 
 def _block_shuffle(

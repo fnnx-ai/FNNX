@@ -36,6 +36,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import expand, extents
+from fnnx.extras.compilers.c.onnx.ops.shape_checks import axis_extent
 
 # Gather-11 defined the negative index Gather-1 left undefined, and 13 added bfloat16;
 # GatherElements arrived at 11 and gained bfloat16 at 13. Accepting a negative index at
@@ -413,7 +414,11 @@ def _top_k(context: NodeContext, *, from_attribute: bool) -> NodeEmission:
             "is a scalar and has none."
         )
     axis = normalize_axis(context, context.int_attribute("axis"), rank)
-    wanted = _wanted(context, from_attribute=from_attribute)
+    checks: tuple[str, ...]
+    if from_attribute:
+        wanted, checks = context.int_attribute("k"), ()
+    else:
+        wanted, checks = axis_extent(context, axis)
     if not 0 <= wanted <= source.shape[axis]:
         raise CompileError(
             f"Node `{context.label}`: `TopK` asks for {wanted} element(s) along axis "
@@ -423,7 +428,7 @@ def _top_k(context: NodeContext, *, from_attribute: bool) -> NodeEmission:
     verify_shape(context, values, expected)
     verify_shape(context, indices, expected)
     if values.elem_count == 0:
-        return NodeEmission(functions=(), statements=())
+        return NodeEmission(functions=(), statements=checks)
 
     # `largest` and `sorted` arrived at 11; the revisions before it always take the largest
     # in sorted order, which is what the two attributes default to. Sorted output answers
@@ -447,7 +452,8 @@ def _top_k(context: NodeContext, *, from_attribute: bool) -> NodeEmission:
                 ),
             ),
         ),
-        statements=(
+        statements=checks
+        + (
             call_kernel(
                 name,
                 [
@@ -462,22 +468,6 @@ def _top_k(context: NodeContext, *, from_attribute: bool) -> NodeEmission:
             ),
         ),
     )
-
-
-def _wanted(context: NodeContext, *, from_attribute: bool) -> int:
-    """How many elements TopK selects, from wherever this revision states it."""
-    if from_attribute:
-        return context.int_attribute("k")
-    operand = context.require_input(1)
-    fixed = context.constant_input(1)
-    if fixed is None or fixed.size != 1:
-        raise CompileError(
-            f"Node `{context.label}`: `TopK` takes `k` from `{operand.name}`, which holds "
-            f"{'no single value' if fixed is not None else 'no value'} known at compile "
-            "time; the shape of the result then depends on input data, which the C "
-            "compiler cannot compile."
-        )
-    return int(fixed.reshape(-1)[0])
 
 
 def _precedes(context: NodeContext, elem_type: int, *, largest: bool) -> CFunction:

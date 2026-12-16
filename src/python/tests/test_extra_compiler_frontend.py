@@ -764,9 +764,8 @@ class StaticVerificationTest(unittest.TestCase):
     def test_every_operand_a_view_takes_its_shape_from_is_checked(self):
         """Each of these ops reads a shape, an axis list or a repeat count as data.
 
-        Whichever operand carries it, the result's shape is a function of its *values*, so a
-        model that computes one at run time is rejected by name rather than compiled for
-        whatever the operand happened to hold.
+        Keep one singleton axis so Expand can change an extent. A view with
+        no fixed output shape must still be rejected by name.
         """
         cases = (
             ("Reshape", ["x", "p"], {}),
@@ -786,7 +785,7 @@ class StaticVerificationTest(unittest.TestCase):
                         )
                     ],
                     [
-                        _tensor("x", TensorProto.FLOAT, [2, 3]),
+                        _tensor("x", TensorProto.FLOAT, [1, 3]),
                         _tensor("p", TensorProto.INT64, [2]),
                     ],
                     [_unshaped("y")],

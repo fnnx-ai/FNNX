@@ -124,6 +124,19 @@ def runtime_shape_operand(
     indices = _shape_defining_inputs(node)
     if indices is None:
         return None
+    # These generators check the runtime operand against the complete fixed
+    # output layout before accessing the corresponding buffers.
+    if node.op_type in {
+        "Reshape",
+        "Squeeze",
+        "Unsqueeze",
+        "Split",
+        "Expand",
+        "Tile",
+        "TopK",
+        "OneHot",
+    } and all(static_shape(types.get(name)) is not None for name in node.output):
+        return None
     for index in indices:
         name = node.input[index] if index < len(node.input) else ""
         if not name or name in constants:
