@@ -530,9 +530,8 @@
       "note": "Reads a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
     },
     "SequenceMap": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Maps a subgraph over a sequence: its operands are sequences, and the body runs a run-time number of times."
+      "disposition": "folding-or-graph-pass",
+      "note": "Stateless maps over checked sequence views support identities, full shapes and floating arithmetic with broadcasting. Computed payloads require caller storage with an exact sizing query."
     },
     "Shape": {
       "disposition": "folding-or-graph-pass",
