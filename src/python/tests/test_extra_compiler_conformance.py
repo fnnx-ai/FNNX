@@ -641,10 +641,13 @@ def test_a_model_the_compiler_rejects_fails_the_case(tmp_path):
     """Fail-closed: a compile error is a failure, never a skip."""
     model = helper.make_model(
         helper.make_graph(
-            [helper.make_node("NonZero", ["x"], ["y"], name="nonzero")],
+            [
+                helper.make_node("NonZero", ["x"], ["indices"], name="nonzero"),
+                helper.make_node("Identity", ["indices"], ["y"]),
+            ],
             "rejected",
             [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
-            [helper.make_tensor_value_info("y", TensorProto.INT64, [2, 6])],
+            [helper.make_tensor_value_info("y", TensorProto.INT64, [2, None])],
         ),
         opset_imports=[helper.make_opsetid("", 21)],
     )

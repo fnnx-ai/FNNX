@@ -561,7 +561,7 @@ def test_a_disposition_the_registry_contradicts_fails_the_suite():
     """Both ways round: a kernel claimed for an op with none, and none for an op with one."""
     table = {
         **_table(),
-        ("", "NonZero"): {"disposition": "native-kernel"},
+        ("", "RandomUniform"): {"disposition": "native-kernel"},
         ("", "Add"): {
             "disposition": "unsupported",
             "reason": "data-dependent-shape",
@@ -574,7 +574,7 @@ def test_a_disposition_the_registry_contradicts_fails_the_suite():
     assert [
         problem
         for problem in problems
-        if "`NonZero`" in problem and "does not serve it" in problem
+        if "`RandomUniform`" in problem and "does not serve it" in problem
     ]
     assert [
         problem for problem in problems if "`Add`" in problem and "serves it" in problem
@@ -736,7 +736,7 @@ def test_every_op_served_without_a_kernel_has_evidence():
 def test_an_unproven_claim_to_serve_an_op_fails_the_suite():
     table = {
         **_table(),
-        ("", "NonZero"): {
+        ("", "RandomUniform"): {
             "disposition": "folding-or-graph-pass",
             "note": "invented",
         },
@@ -744,7 +744,7 @@ def test_an_unproven_claim_to_serve_an_op_fails_the_suite():
 
     unevidenced = _unevidenced(table)
 
-    assert [entry for entry in unevidenced if "`NonZero`" in entry]
+    assert [entry for entry in unevidenced if "`RandomUniform`" in entry]
 
 
 @pytest.mark.parametrize(

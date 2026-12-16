@@ -97,9 +97,7 @@
       "disposition": "native-kernel"
     },
     "Compress": {
-      "disposition": "unsupported",
-      "reason": "data-dependent-shape",
-      "note": "Keeps the elements a run-time condition selects, so how many elements its result holds is a function of input values rather than of input shapes."
+      "disposition": "native-kernel"
     },
     "Concat": {
       "disposition": "native-kernel"
@@ -249,9 +247,8 @@
       "disposition": "native-kernel"
     },
     "If": {
-      "disposition": "unsupported",
-      "reason": "control-flow",
-      "note": "Control flow the compiler serves only where constant folding resolves it away; a branch that survives folding is one whose condition is a run-time value, and the two branches need not agree on the shapes they produce."
+      "disposition": "folding-or-graph-pass",
+      "note": "The graph emitter evaluates the selected branch with its captured tensors and requires fixed output layouts."
     },
     "ImageDecoder": {
       "disposition": "unsupported",
@@ -295,9 +292,8 @@
       "disposition": "native-kernel"
     },
     "Loop": {
-      "disposition": "unsupported",
-      "reason": "control-flow",
-      "note": "Control flow the compiler serves only where constant folding resolves it away; a loop that survives folding has a trip count no static buffer can be sized for."
+      "disposition": "folding-or-graph-pass",
+      "note": "The graph emitter reuses fixed loop state and checks each scan write and the final iteration count against the declared output lengths."
     },
     "LpNormalization": {
       "disposition": "native-kernel"
@@ -357,14 +353,10 @@
       "disposition": "function-expansion"
     },
     "NonMaxSuppression": {
-      "disposition": "unsupported",
-      "reason": "data-dependent-shape",
-      "note": "Returns the boxes that survive suppression, so the extent of its result is a function of input values."
+      "disposition": "native-kernel"
     },
     "NonZero": {
-      "disposition": "unsupported",
-      "reason": "data-dependent-shape",
-      "note": "Reports the coordinates of the non-zero elements, so the extent of its result is a function of input values."
+      "disposition": "native-kernel"
     },
     "Not": {
       "disposition": "native-kernel"
