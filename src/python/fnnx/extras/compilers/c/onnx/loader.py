@@ -106,6 +106,10 @@ def load_model(
         )
     _embed_external_data(model, data_dir)
     model = _inline_preview_attention(model)
+    if any(i.domain == OPTIMIZER_DOMAIN for i in model.opset_import):
+        from fnnx.extras.compilers.c.onnx.gradients import lower_gradients
+
+        model = lower_gradients(model)
     _remove_unused_foreign_imports(model)
     return LoadedModel(model=model, opsets=resolve_opsets(model))
 
