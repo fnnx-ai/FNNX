@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -11,6 +12,7 @@ from onnx import GraphProto, NodeProto, TensorProto, TypeProto, helper
 from onnx.numpy_helper import to_array
 
 from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.onnx.dtypes import element_size
 from fnnx.extras.compilers.c.onnx.folding import outer_scope_names
 from fnnx.extras.compilers.c.onnx.loader import normalize_domain
 from fnnx.extras.compilers.c.onnx.shapes import (
@@ -20,7 +22,9 @@ from fnnx.extras.compilers.c.onnx.shapes import (
 )
 
 Shape = tuple[int, ...]
-_BOUNDED_OUTPUT_OPS = frozenset({"NonZero", "Compress", "Unique", "NonMaxSuppression"})
+_BOUNDED_OUTPUT_OPS = frozenset(
+    {"NonZero", "Compress", "Unique", "NonMaxSuppression", "StringSplit"}
+)
 
 
 def selection_shape(node: NodeProto, source: Shape) -> tuple[Shape, int]:
@@ -38,6 +42,18 @@ def _capacities(
     node: NodeProto, inputs: list[Shape], constants: Mapping[str, TensorProto]
 ) -> tuple[tuple[Shape, int | None], ...]:
     source = inputs[0]
+    if node.op_type == "StringSplit":
+        count = math.prod(source)
+        if not count:
+            return (((*source, 0), None), (source, None))
+        limit = next((a.i for a in node.attribute if a.name == "maxsplit"), None)
+        if limit is None:
+            return ()
+        if limit < 0 or count * (limit + 1) > sys.maxsize // element_size(
+            TensorProto.STRING
+        ):
+            raise CompileError(f"Node `{node.name}`: invalid StringSplit maxsplit.")
+        return (((*source, limit + 1), len(source)), (source, None))
     if node.op_type == "NonZero":
         return (((len(source), math.prod(source)), 1),)
     if node.op_type == "Unique":
@@ -102,6 +118,8 @@ def bound_outputs(graph: GraphProto) -> dict[str, int]:
         ):
             continue
         capacities = _capacities(node, inputs, constants)
+        if not capacities:
+            continue
         if not node.output or not node.output[0] or len(node.output) > len(capacities):
             raise CompileError(f"Node `{node.name}`: invalid {node.op_type} outputs.")
         for index, name in enumerate(node.output):
@@ -110,7 +128,7 @@ def bound_outputs(graph: GraphProto) -> dict[str, int]:
             capacity, axis = capacities[index]
             expected = (
                 types[node.input[0]].tensor_type.elem_type
-                if index == 0 and node.op_type in {"Compress", "Unique"}
+                if index == 0 and node.op_type in {"Compress", "Unique", "StringSplit"}
                 else TensorProto.INT64
             )
             shape, axis = _checked_shape(

@@ -6166,6 +6166,14 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     # goes in and has to come back out unchanged, signed zeros included.
     ("", "Transpose"): Sweep(Kind.POINTWISE, _TRANSPOSE_VARIANTS),
     ("", "Concat"): Sweep(Kind.POINTWISE, _CONCAT_VARIANTS),
+    ("", "StringSplit"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant("whitespace", ((3, 5),), {"maxsplit": 2}, outputs=2),
+            Variant("substring", ((8,),), {"delimiter": "a", "maxsplit": 3}, outputs=2),
+        ),
+        storage_types=frozenset({TensorProto.STRING}),
+    ),
     ("", "StringConcat"): Sweep(
         Kind.POINTWISE,
         _BROADCAST_VARIANTS,

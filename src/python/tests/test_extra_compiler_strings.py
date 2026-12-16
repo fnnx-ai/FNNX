@@ -344,3 +344,79 @@ int main(void) {
         check=True,
     )
     subprocess.run([str(binary)], check=True)
+
+
+def _split_model(
+    shape: list[int | str],
+    width: int | str,
+    *,
+    delimiter: str | None = None,
+    maxsplit: int | None = None,
+) -> ModelProto:
+    return _model(
+        [
+            helper.make_node(
+                "StringSplit",
+                ["x"],
+                ["y", "counts"],
+                delimiter=delimiter,
+                maxsplit=maxsplit,
+            )
+        ],
+        {"x": (T.STRING, shape)},
+        {"y": (T.STRING, [*shape, width]), "counts": (T.INT64, shape)},
+    )
+
+
+@pytest.mark.parametrize("delimiter", ["", "🍏\x00", "::"])
+@pytest.mark.parametrize("limit", [0, 1, 4])
+def test_split_packs_slices_up_to_maxsplit(
+    tmp_path: Path, delimiter: str, limit: int
+) -> None:
+    model = _split_model([2, 2], "fields", delimiter=delimiter, maxsplit=limit)
+    native = compile_onnx(model, tmp_path).load()
+    d = delimiter or " \n"
+    for texts in (
+        ["", d * 2, "é", "x\x00y"],
+        [d + "x" + d * 2 + "y" + d, "𝄞", d, "a" + d + "b" + d + "c"],
+        ["", "", "", ""],
+    ):
+        result = native.run(x=np.array(texts, object).reshape(2, 2))
+        expected = [s.split(delimiter or None, limit) for s in texts]
+        width = max(map(len, expected))
+        padded = [fields + [""] * (width - len(fields)) for fields in expected]
+        np.testing.assert_array_equal(
+            result["y"], np.array(padded, object).reshape(2, 2, width)
+        )
+        np.testing.assert_array_equal(
+            result["counts"], np.array(list(map(len, expected))).reshape(2, 2)
+        )
+
+
+def test_split_all_unicode_spaces_and_check_exact_width(tmp_path: Path) -> None:
+    spaces = [chr(i) for i in range(0x110000) if chr(i).isspace()]
+    text = "a".join(spaces) + "b\u200b\u2060"
+    expected = text.split()
+    native = compile_onnx(_split_model([], len(expected)), tmp_path).load()
+    result = native.run(x=text)
+    np.testing.assert_array_equal(result["y"], np.array(expected, object))
+    assert result["counts"].shape == ()
+    assert result["counts"].item() == len(expected)
+    for wrong in ("too short", text + " x"):
+        with pytest.raises(HarnessError):
+            native.run(x=wrong)
+
+
+def test_split_requires_a_proven_bound(tmp_path: Path) -> None:
+    with pytest.raises(CompileError):
+        compile_onnx(_split_model([3], "fields", delimiter=":"), tmp_path)
+    for limit in (-1, 2**63 - 1):
+        with pytest.raises(CompileError, match="maxsplit"):
+            compile_onnx(_split_model([3], "fields", maxsplit=limit), tmp_path)
+
+
+def test_split_empty_tensor_needs_no_bound(tmp_path: Path) -> None:
+    native = compile_onnx(_split_model([2, 0], "fields"), tmp_path).load()
+    result = native.run(x=np.empty((2, 0), object))
+    assert result["y"].shape == (2, 0, 0)
+    assert result["counts"].shape == (2, 0)

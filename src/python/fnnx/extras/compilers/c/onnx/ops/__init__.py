@@ -30,6 +30,7 @@ from fnnx.extras.compilers.c.onnx.ops import (  # noqa: F401
     sequence,
     signal,
     softmax,
+    strings,
     svm,
     tfidf,
     tree,

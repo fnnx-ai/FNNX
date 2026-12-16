@@ -164,6 +164,7 @@ _STRING_OPS = frozenset(
         "Slice",
         "Split",
         "StringConcat",
+        "StringSplit",
         "Squeeze",
         "Tile",
         "Transpose",
