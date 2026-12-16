@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from functools import partial
 from string import Template
 
+import numpy as np
 from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
@@ -193,6 +194,17 @@ static int $name(
 def _pad(context: NodeContext, *, attribute: str | None) -> NodeEmission:
     source = context.require_input(0)
     result = context.require_output(0)
+    fill = context.optional_input(2)
+    if source.elem_type != result.elem_type or (
+        fill is not None and fill.elem_type != source.elem_type
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: Pad requires matching element types."
+        )
+    if source.elem_type == TensorProto.BFLOAT16 and context.since_version < 13:
+        raise CompileError(
+            f"Node `{context.label}`: bfloat16 requires Pad-13 or newer."
+        )
     mode = _mode(context)
     element = c_type(result.elem_type)
     name = kernel_name(context, mode, element)
@@ -379,7 +391,10 @@ def _fill(context: NodeContext, attribute: str | None) -> str:
     """
     result = context.require_output(0)
     if attribute is not None:
-        return scalar_literal(context.float_attribute("value"), result.elem_type)
+        value = context.float_attribute("value")
+        if result.elem_type == TensorProto.FLOAT16:
+            return f"{np.float16(value).view(np.uint16).item()}u"
+        return scalar_literal(value, result.elem_type)
     operand = context.optional_input(2)
     if operand is None:
         return scalar_literal(0, result.elem_type)

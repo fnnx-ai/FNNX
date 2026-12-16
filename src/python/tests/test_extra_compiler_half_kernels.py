@@ -336,3 +336,105 @@ def test_matmul_rejects_mixed_half_formats(tmp_path: Path) -> None:
     )
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("elem_type", sorted(HALF_TYPES))
+@pytest.mark.parametrize("op", ["ReduceMax", "ReduceMin"])
+@pytest.mark.parametrize("runtime", [False, True])
+def test_half_extrema(elem_type: int, op: str, runtime: bool, tmp_path: Path) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    x = np.array(
+        [[-1.25, -np.inf, -7], [np.inf, 2, 0], [1, np.nan, -1], [np.nan, 3, 5]],
+        dtype=dtype,
+    )
+    inputs = {"x": (elem_type, x.shape)}
+    if runtime:
+        inputs["axes"] = (T.INT64, (1,))
+    model = _model(
+        helper.make_node(op, list(inputs), ["y"], axes=[1], keepdims=0)
+        if not runtime
+        else helper.make_node(op, list(inputs), ["y"], keepdims=0),
+        inputs,
+        {"y": (elem_type, (len(x),))},
+        20 if runtime else 13,
+    )
+    run = compile_onnx(model, tmp_path).load().run
+    actual = (
+        run(x=x, axes=np.array([-1], dtype=np.int64))["y"] if runtime else run(x=x)["y"]
+    )
+    reduce = np.max if op == "ReduceMax" else np.min
+    assert actual.dtype == dtype
+    np.testing.assert_array_equal(
+        actual.astype(np.float32), reduce(x.astype(np.float32), axis=1)
+    )
+
+
+@pytest.mark.parametrize("elem_type", sorted(HALF_TYPES))
+@pytest.mark.parametrize("op", ["ReduceMax", "ReduceMin"])
+def test_empty_half_extrema(elem_type: int, op: str, tmp_path: Path) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    model = _model(
+        helper.make_node(op, ["x"], ["y"], axes=[0]),
+        {"x": (elem_type, (0, 3))},
+        {"y": (elem_type, (1, 3))},
+        13,
+    )
+    actual = (
+        compile_onnx(model, tmp_path).load().run(x=np.empty((0, 3), dtype=dtype))["y"]
+    )
+    np.testing.assert_array_equal(
+        actual, np.full((1, 3), -np.inf if op == "ReduceMax" else np.inf, dtype=dtype)
+    )
+
+
+@pytest.mark.parametrize("elem_type", sorted(HALF_TYPES))
+@pytest.mark.parametrize("mode", ["constant", "edge"])
+def test_half_pad_retains_bits(elem_type: int, mode: str, tmp_path: Path) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    x = np.array([4.5, -0.0, np.nan, 2.5], dtype=dtype)
+    fill = np.array(-np.inf, dtype=dtype)
+    model = _model(
+        helper.make_node("Pad", ["x", "pads", "fill"], ["y"], mode=mode),
+        {"x": (elem_type, (4,)), "pads": (T.INT64, (2,)), "fill": (elem_type, ())},
+        {"y": (elem_type, (5,))},
+        13,
+    )
+    actual = (
+        compile_onnx(model, tmp_path)
+        .load()
+        .run(x=x, pads=np.array([-1, 2], dtype=np.int64), fill=fill)["y"]
+    )
+    expected = np.concatenate(
+        (x[1:], np.repeat(fill if mode == "constant" else x[-1], 2))
+    )
+    assert actual.dtype == dtype
+    np.testing.assert_array_equal(actual.view(np.uint16), expected.view(np.uint16))
+
+
+def test_legacy_float16_pad_attribute(tmp_path: Path) -> None:
+    model = _model(
+        helper.make_node("Pad", ["x"], ["y"], pads=[2, 0], value=-1.375),
+        {"x": (T.FLOAT16, (1,))},
+        {"y": (T.FLOAT16, (3,))},
+        2,
+    )
+    actual = (
+        compile_onnx(model, tmp_path).load().run(x=np.array([1], dtype=np.float16))["y"]
+    )
+    np.testing.assert_array_equal(actual, [-1.375, -1.375, 1])
+
+
+@pytest.mark.parametrize("op", ["Pad", "ReduceMax", "ReduceMin"])
+def test_old_opsets_disallow_bfloat16(op: str, tmp_path: Path) -> None:
+    model = _model(
+        helper.make_node(op, ["x", "pads"], ["y"])
+        if op == "Pad"
+        else helper.make_node(op, ["x"], ["y"]),
+        {"x": (T.BFLOAT16, (1,)), "pads": (T.INT64, (2,))}
+        if op == "Pad"
+        else {"x": (T.BFLOAT16, (1,))},
+        {"y": (T.BFLOAT16, (1,))},
+        11,
+    )
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)

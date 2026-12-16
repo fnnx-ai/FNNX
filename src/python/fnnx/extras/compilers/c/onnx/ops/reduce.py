@@ -19,7 +19,9 @@ from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
+    BINARY_FORMATS,
     FLOAT_TYPES,
+    HALF_TYPES,
     UNSIGNED_TYPES,
     c_type,
     numpy_dtype_name,
@@ -49,6 +51,7 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     extents,
     math_suffix,
 )
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # The revisions that take `axes` as an attribute, and the ones that take it as an input.
 # ReduceSum moved at 13 and the rest of the family at 18; the revisions listed alongside each
@@ -252,6 +255,27 @@ def _log_sum_fold(context: NodeContext) -> Fold:
 
 def _extremum_fold(context: NodeContext, *, largest: bool) -> Fold:
     elem_type = context.require_output(0).elem_type
+    if elem_type != context.require_input(0).elem_type:
+        raise CompileError(
+            f"Node `{context.label}`: extremum requires matching element types."
+        )
+    if elem_type == TensorProto.BFLOAT16 and context.since_version < 13:
+        raise CompileError(
+            f"Node `{context.label}`: bfloat16 extrema require opset 13 or newer."
+        )
+    if elem_type in HALF_TYPES:
+        conversions = Conversions(context.prefix)
+        left = conversions.read(elem_type, "total")
+        right = conversions.read(elem_type, "x")
+        comparison = ">" if largest else "<"
+        # Both 16-bit formats encode infinity just above the largest finite magnitude.
+        fmt = BINARY_FORMATS[elem_type]
+        identity = (fmt.largest + 1) | ((1 << (fmt.bits - 1)) if largest else 0)
+        return Fold(
+            identity=f"{identity}u",
+            combine=f"({left} {comparison} {right} || isnan({left})) ? total : x",
+            helpers=tuple(conversions.helpers),
+        )
     helper = combiner(context, elem_type, largest=largest)
     return Fold(
         identity=extremum_identity(elem_type, largest=largest),
