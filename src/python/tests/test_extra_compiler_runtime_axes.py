@@ -117,3 +117,50 @@ def test_axes_must_be_an_int64_vector(tmp_path: Path) -> None:
         model.graph.input[1].CopyFrom(axes)
         with pytest.raises(CompileError, match="axes"):
             compile_onnx(model, tmp_path)
+
+
+def test_output_shape_reaches_a_checked_reduction_through_unary_ops(
+    tmp_path: Path,
+) -> None:
+    model = _model("ReduceSum", (2, 3, 3), 1, (2, 3))
+    model.graph.node[0].output[0] = "total"
+    model.graph.node.extend(
+        [
+            helper.make_node("Neg", ["total"], ["negative"]),
+            helper.make_node("Tanh", ["negative"], ["active"]),
+            helper.make_node("Cast", ["active"], ["converted"], to=TensorProto.DOUBLE),
+            helper.make_node("Identity", ["converted"], ["y"]),
+        ]
+    )
+    model.graph.output[0].type.tensor_type.elem_type = TensorProto.DOUBLE
+    compiled = compile_onnx(model, tmp_path).load()
+    x = np.arange(18, dtype=np.float32).reshape(2, 3, 3) / 18
+    for axis in (1, -1):
+        output = compiled.run({"x": x, "axes": np.array([axis], dtype=np.int64)})
+        np.testing.assert_allclose(output["y"], -np.tanh(x.sum(axis=axis)), atol=1e-6)
+    with pytest.raises(HarnessError, match="status 1"):
+        compiled.run({"x": x, "axes": np.array([0], dtype=np.int64)})
+
+
+def test_broadcast_cannot_fix_its_inputs_shape(tmp_path: Path) -> None:
+    model = _model("ReduceSum", (2, 3), 1, (2, 3))
+    model.graph.node[0].output[0] = "partial"
+    model.graph.node.append(helper.make_node("Add", ["partial", "x"], ["y"]))
+    with pytest.raises(CompileError, match="depends on input data"):
+        compile_onnx(model, tmp_path)
+
+
+def test_conflicting_unary_output_shapes_are_rejected(tmp_path: Path) -> None:
+    model = _model("ReduceSum", (2, 3, 2), 1, (2, 3))
+    model.graph.node[0].output[0] = "total"
+    model.graph.node.extend(
+        [
+            helper.make_node("Abs", ["total"], ["y"]),
+            helper.make_node("Neg", ["total"], ["z"]),
+        ]
+    )
+    model.graph.output.append(
+        helper.make_tensor_value_info("z", TensorProto.FLOAT, [3, 2])
+    )
+    with pytest.raises(CompileError, match="conflicting"):
+        compile_onnx(model, tmp_path)

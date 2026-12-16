@@ -41,6 +41,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     normalize_axis,
     offset_helper,
     verify_group_count,
+    verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     combiner,
@@ -421,7 +422,13 @@ def _reduce(
         tuple(range(rank)) if axes is None else normalize_axes(context, axes, rank)
     )
     grouping = group_axes(source.shape, selected)
-    verify_group_count(context, grouping, result)
+    keepdims = context.int_attribute("keepdims")
+    expected = tuple(
+        1 if axis in selected else size
+        for axis, size in enumerate(source.shape)
+        if keepdims or axis not in selected
+    )
+    verify_shape(context, result, expected)
 
     kernel, helpers = build(context)
     return NodeEmission(

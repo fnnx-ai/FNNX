@@ -33,6 +33,35 @@ UNBOUND_DIM_DEFAULT = 1
 # `_propagate_preserved_shapes`.
 SHAPE_PRESERVING_OPS = frozenset({"GroupNormalization"})
 
+# These preserve the first input's exact shape, even when they change its type.
+_SAME_SHAPE_AS_FIRST = frozenset(
+    {
+        "Abs",
+        "Cast",
+        "CastLike",
+        "Ceil",
+        "Clip",
+        "Erf",
+        "Exp",
+        "Floor",
+        "Identity",
+        "IsInf",
+        "IsNaN",
+        "Log",
+        "LogSoftmax",
+        "Neg",
+        "Not",
+        "Reciprocal",
+        "Relu",
+        "Round",
+        "Sigmoid",
+        "Sign",
+        "Softmax",
+        "Sqrt",
+        "Tanh",
+    }
+)
+
 # `ai.onnx.ml` ops the installed `onnx` package ships no type-and-shape inference function
 # for at all, plus the ones it has a function for that stop short of a case; see
 # `_infer_ml_types`.
@@ -368,9 +397,49 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
 
 
 def _fill_underived_shapes(graph: GraphProto) -> bool:
-    """Both passes over what ONNX's inference left untyped, neither short-circuiting."""
     preserved = _propagate_preserved_shapes(graph)
-    return _infer_ml_types(graph) or preserved
+    reductions = _constrain_reduction_shapes(graph)
+    return _infer_ml_types(graph) or preserved or reductions
+
+
+def _constrain_reduction_shapes(graph: GraphProto) -> bool:
+    """Trace fixed output extents back to reductions whose kernels check every axis."""
+    if not any(node.op_type in REDUCTIONS for node in graph.node):
+        return False
+
+    types = tensor_types(graph)
+    expected = {
+        entry.name: shape
+        for entry in graph.output
+        if (shape := static_shape(entry.type)) is not None
+    }
+    filled = False
+    for node in reversed(graph.node):
+        if (
+            not node.input
+            or not node.output
+            or normalize_domain(node.domain) != STANDARD_DOMAIN
+        ):
+            continue
+        result, source = node.output[0], node.input[0]
+        shape = expected.get(result)
+        if shape is None:
+            continue
+        if node.op_type in _SAME_SHAPE_AS_FIRST:
+            if expected.setdefault(source, shape) != shape:
+                raise CompileError(
+                    f"Graph `{graph_label(graph)}`: conflicting output shapes for `{source}`."
+                )
+        elif node.op_type in REDUCTIONS and static_shape(types.get(result)) is None:
+            source_type = types.get(source)
+            if source_type is None or static_shape(source_type) is None:
+                continue
+            elem_type = source_type.tensor_type.elem_type
+            _set_tensor_type(
+                graph, result, helper.make_tensor_type_proto(elem_type, list(shape))
+            )
+            filled = True
+    return filled
 
 
 def _drop_shapeless_value_info(graph: GraphProto) -> None:
