@@ -110,3 +110,35 @@ def test_range_avoids_quotient_underflow(tmp_path: Path) -> None:
         start=np.array(0.0), limit=np.array(np.nextafter(0.0, 1.0)), delta=np.array(2.0)
     )
     np.testing.assert_array_equal(result["y"], [0.0])
+
+
+@pytest.mark.parametrize("elem_type", [T.INT16, T.INT32, T.INT64, T.FLOAT, T.DOUBLE])
+def test_range_11_static_integer_progressions(elem_type: int, tmp_path: Path) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    native = compile_onnx(_model(elem_type, 5, version=11), tmp_path).load()
+    result = native.run(
+        start=np.array(6, dtype), limit=np.array(-4, dtype), delta=np.array(-2, dtype)
+    )
+    np.testing.assert_array_equal(result["y"], [6, 4, 2, 0, -2])
+
+
+@pytest.mark.parametrize("elem_type", [T.INT32, T.INT64, T.DOUBLE])
+def test_range_11_rejects_lossy_count(elem_type: int, tmp_path: Path) -> None:
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    native = compile_onnx(_model(elem_type, 2, version=11), tmp_path).load()
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(
+            start=np.array(0, dtype),
+            limit=np.array(2**24 + 1, dtype),
+            delta=np.array(2**24, dtype),
+        )
+
+
+def test_range_11_rejects_floating_recurrence(tmp_path: Path) -> None:
+    native = compile_onnx(_model(T.FLOAT, 4, version=11), tmp_path).load()
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(
+            start=np.array(0, np.float32),
+            limit=np.array(1, np.float32),
+            delta=np.array(0.25, np.float32),
+        )

@@ -147,6 +147,20 @@ static int $name(
 }""")
 
 
+# Range-11 casts the distance and stride to float32 before computing the
+# loop count. Accept exact integer progressions where both ways to count agree.
+_LEGACY_INTEGER_GUARD = """\
+    if (distance > 16777216u || step > 16777216u ||
+        ceilf((float)distance / (float)step) != (double)count) return 1;
+"""
+_LEGACY_FLOAT_GUARD = """\
+    if (fabs(start) > 0x1p24 || fabs(limit) > 0x1p24 || fabs(delta) > 0x1p24 ||
+        trunc(start) != start || trunc(limit) != limit || trunc(delta) != delta ||
+        fabs(distance) > 0x1p24 ||
+        ceilf((float)distance / (float)delta) != (double)count) return 1;
+"""
+
+
 _INTEGER_RANGE = Template("""\
 static int $name(
     $type* out, $type start, $type limit, $type delta, size_t count)
@@ -159,7 +173,7 @@ static int $name(
     distance = delta > 0 ? (uint64_t)limit - (uint64_t)start
                          : (uint64_t)start - (uint64_t)limit;
     step = delta > 0 ? (uint64_t)delta : 0u - (uint64_t)delta;
-    if (distance / step + (distance % step != 0) != count) return 1;
+${guard}    if (distance / step + (distance % step != 0) != count) return 1;
     for (i = 0; i < count; ++i) {
         out[i] = start;
         if (i + 1 < count) start += delta;
@@ -179,7 +193,7 @@ static int $name(
     if (delta > 0 ? start >= limit : start <= limit) return count != 0;
     distance = fma(-1.0, start, limit);
     if (!isfinite(distance) || count == 0) return 1;
-    /* Bound the quotient before division, then compare without an integer cast. */
+${guard}    /* Bound the quotient before division, then compare without an integer cast. */
     if (fabs(delta) < 1.0 && fabs(distance) > fabs(delta) * ((double)count + 1.0))
         return 1;
     if (fabs(distance) <= fabs(delta) ? count != 1
@@ -204,8 +218,9 @@ def _range(context: NodeContext) -> NodeEmission:
             f"{label} requires scalar bounds and a vector of the same type."
         )
     conversions = Conversions(context.prefix)
+    legacy = context.since_version == 11
     if elem_type in HALF_TYPES or elem_type in FLOAT_TYPES:
-        stash = context.int_attribute("stash_type")
+        stash = TensorProto.FLOAT if legacy else context.int_attribute("stash_type")
         if stash not in FLOAT_TYPES:
             raise CompileError(f"{label} requires a float or double `stash_type`.")
         if result.elem_count >= 2**53:
@@ -216,12 +231,18 @@ def _range(context: NodeContext) -> NodeEmission:
             name=name,
             type=c_type(elem_type),
             compute=c_type(compute),
+            guard=_LEGACY_FLOAT_GUARD if legacy else "",
             f=math_suffix(compute),
             store=conversions.write(elem_type, "value"),
         )
     elif elem_type in (TensorProto.INT16, TensorProto.INT32, TensorProto.INT64):
         name = kernel_name(context, c_type(elem_type))
-        definition = _INTEGER_RANGE.substitute(name=name, type=c_type(elem_type))
+        guard = _LEGACY_INTEGER_GUARD if legacy else ""
+        if legacy and elem_type == TensorProto.INT16:
+            guard += "    if (distance > (delta > 0 ? 32767u : 32768u)) return 1;\n"
+        definition = _INTEGER_RANGE.substitute(
+            name=name, type=c_type(elem_type), guard=guard
+        )
     else:
         raise CompileError(f"{label} requires a floating or signed integer type.")
     arguments = [
@@ -482,7 +503,7 @@ def _reverse_sequence(context: NodeContext) -> NodeEmission:
     )
 
 
-register_kernel("", "Range", (27,), _range)
+register_kernel("", "Range", (11, 27), _range)
 register_kernel("", "OneHot", _ONE_HOT_VERSIONS, _one_hot)
 register_kernel("", "EyeLike", _EYE_LIKE_VERSIONS, _eye_like)
 register_kernel("", "Trilu", _TRILU_VERSIONS, _trilu)
