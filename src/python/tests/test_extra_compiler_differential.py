@@ -1721,6 +1721,7 @@ _NON_BOOL_TYPES = tuple(
 # the family at 18, with ReduceMax and ReduceMin picking up the int8 families at 12 and the
 # boolean ones at 20.
 _REDUCTION_VERSIONS = ((1, 11, 13), (18,))
+_LOG_REDUCTION_VERSIONS = ((1, 11, 13), (18, 28))
 _SUM_VERSIONS = ((1, 11), (13,))
 _EXTREMUM_VERSIONS = ((1, 11, 12, 13), (18, 20))
 
@@ -6217,10 +6218,10 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     # disagrees with ONNX's own type inference. Their integer kernels are emitted the way the
     # op is defined; the sweep stops where the oracle does.
     ("", "ReduceLogSum"): _reduction_sweep(
-        Kind.ACCUMULATING, *_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
+        Kind.ACCUMULATING, *_LOG_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
     ),
     ("", "ReduceLogSumExp"): _reduction_sweep(
-        Kind.ACCUMULATING, *_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
+        Kind.ACCUMULATING, *_LOG_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
     ),
     ("", "ReduceSumSquare"): _reduction_sweep(
         Kind.ACCUMULATING, *_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
