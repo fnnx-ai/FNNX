@@ -596,7 +596,7 @@ def _integer_range(
     return from_array(values, node.output[0])
 
 
-def _subbyte_target(node: NodeProto, inputs: list[TensorProto]) -> int | None:
+def _float_to_integer_target(node: NodeProto, inputs: list[TensorProto]) -> int | None:
     if not inputs or normalize_domain(node.domain) != STANDARD_DOMAIN:
         return None
     source = inputs[0].data_type
@@ -608,7 +608,11 @@ def _subbyte_target(node: NodeProto, inputs: list[TensorProto]) -> int | None:
         target = inputs[1].data_type
     else:
         return None
-    return target if target in SUBBYTE_INTS else None
+    if target in SUBBYTE_INTS or (
+        target in C_TYPES and target not in FLOAT_TYPES and target != TensorProto.BOOL
+    ):
+        return target
+    return None
 
 
 def _evaluate(
@@ -629,18 +633,49 @@ def _evaluate(
         ],
     )
     try:
-        target = _subbyte_target(node, inputs)
+        target = _float_to_integer_target(node, inputs)
         if target is not None:
-            # ONNX leaves float overflow undefined, and ml_dtypes releases
-            # disagree. Match the runtime kernel's finite truncation and wrap.
-            values = to_array(inputs[0]).astype(np.float64)
+            values = np.trunc(to_array(inputs[0]).astype(np.float64))
             if not np.isfinite(values).all():
                 return None
-            width, _ = SUBBYTE_INTS[target]
-            bits = np.asarray(np.trunc(values) % (1 << width), dtype=np.uint8)
-            encoded = bits.view(helper.tensor_dtype_to_np_dtype(target))
-            return [from_array(encoded, outputs[0])]
-        results = ReferenceEvaluator(model).run(None, {})
+            dtype = helper.tensor_dtype_to_np_dtype(target)
+            if target in SUBBYTE_INTS:
+                # Match the runtime's low-bit policy across ml_dtypes releases.
+                width, _ = SUBBYTE_INTS[target]
+                encoded = np.asarray(values % (1 << width), dtype=np.uint8).view(dtype)
+            else:
+                bounds = np.iinfo(dtype)
+                if np.any(values < bounds.min) or np.any(
+                    values >= float(bounds.max + 1)
+                ):
+                    return None
+                encoded = values.astype(dtype)
+            return [from_array(np.asarray(encoded), outputs[0])]
+        evaluate = ReferenceEvaluator(model)
+        if (
+            normalize_domain(node.domain) == STANDARD_DOMAIN
+            and node.op_type in {"Div", "Pow", "Gemm", "ConvInteger", "QLinearConv"}
+            and inputs
+            and helper.tensor_dtype_to_np_dtype(inputs[0].data_type).kind in "iu"
+        ):
+            # Gemm scales integer dot products through double, losing low bits
+            # on int64. Unsigned fractional casts can also silently wrap.
+            if node.op_type == "Gemm":
+                attrs = {a.name: a.f for a in node.attribute}
+                scales = (attrs.get("alpha", 1.0), attrs.get("beta", 1.0))
+                # Only fold if both products and their sum are exact in double.
+                if (
+                    inputs[0].data_type not in (TensorProto.INT32, TensorProto.UINT32)
+                    or not all(scale.is_integer() for scale in scales)
+                    or sum(map(abs, scales)) * (2**32 - 1) > 2**53
+                ):
+                    return None
+            # Integer convolution uses a floating intermediate in the reference.
+            # Invalid narrowing and division by zero must reach the native checks.
+            with np.errstate(invalid="raise", divide="raise", over="raise"):
+                results = evaluate.run(None, {})
+        else:
+            results = evaluate.run(None, {})
         folded = [
             from_array(np.asarray(value), name) for name, value in zip(outputs, results)
         ]
