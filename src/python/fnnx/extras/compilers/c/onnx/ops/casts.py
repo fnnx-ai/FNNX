@@ -110,7 +110,7 @@ def _checked_integer_cast(context: NodeContext) -> NodeEmission:
     )
 
 
-def _signed_integer(prefix: str, width: int) -> CFunction:
+def signed_integer(prefix: str, width: int) -> CFunction:
     # Narrowing to unsigned is modulo 2**width. Reconstruct the signed value
     # without converting an out-of-range unsigned integer to a signed type.
     name = f"{prefix}_signed_{width}"
@@ -178,7 +178,7 @@ def _cast(context: NodeContext) -> NodeEmission:
         and element_bits(source.elem_type) >= element_bits(result.elem_type)
     ):
         width = element_bits(result.elem_type)
-        signed = _signed_integer(context.prefix, width)
+        signed = signed_integer(context.prefix, width)
         conversions.helpers.append(signed)
         value = f"{signed.name}((uint{width}_t)x0)"
         variant = "_signed"

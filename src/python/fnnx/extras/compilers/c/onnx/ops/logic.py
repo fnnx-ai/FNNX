@@ -7,13 +7,14 @@ from functools import partial
 from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_size
+from fnnx.extras.compilers.c.onnx.dtypes import UNSIGNED_TYPES, c_type, element_size
 from fnnx.extras.compilers.c.onnx.kernels import (
     NodeContext,
     NodeEmission,
     register_kernel,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import elementwise, expand, pointwise
+from fnnx.extras.compilers.c.onnx.ops.casts import signed_integer
 
 # Predicates over two operands, with the schema revisions each expression covers. Revision 1
 # of the older ones carried the legacy broadcast attributes and is left unregistered; the
@@ -33,7 +34,7 @@ _BINARY_PREDICATES: dict[str, tuple[tuple[int, ...], str]] = {
 _NOT_VERSIONS = (1,)
 _BITWISE_VERSIONS = (18,)
 _BITWISE_OPERATORS = {"BitwiseAnd": "&", "BitwiseOr": "|", "BitwiseXor": "^"}
-_BIT_SHIFT_VERSIONS = (11,)
+_BIT_SHIFT_VERSIONS = (11, 28)
 # IsInf-10 and IsNaN-9/13 predate the float8 types the later revisions accept; neither op's
 # behaviour on the compilable types has changed.
 _IS_INF_VERSIONS = (10, 20)
@@ -76,24 +77,33 @@ def _binary(context: NodeContext, *, expression: str) -> NodeEmission:
 
 
 def _bit_shift(context: NodeContext) -> NodeEmission:
-    """BitShift, whose operands are unsigned, so both directions shift in zeros.
-
-    A shift by the operand's own width or more is undefined in C and unstated by ONNX; numpy
-    — the spec's executable form, and this compiler's oracle — yields zero, which the guard
-    reproduces rather than leaving to whatever the target's shift instruction does.
-    """
     result = context.require_output(0)
     direction = _shift_direction(context)
     width = 8 * element_size(result.elem_type)
-    # The narrow types promote to `int`, where a left shift can overflow into the sign bit;
-    # shifting in the widest unsigned type instead keeps every intermediate defined.
     promoted = c_type(TensorProto.UINT64 if width == 64 else TensorProto.UINT32)
     shift = f"(({promoted})x0 {_SHIFT_OPERATORS[direction]} x1)"
+    helpers = []
+    if result.elem_type in UNSIGNED_TYPES:
+        expression = f"($element)(x1 >= {width}u ? 0u : {shift})"
+    else:
+        if context.since_version < 28:
+            raise CompileError("Signed BitShift requires opset 28.")
+        invalid = f"x1 < 0 || x1 >= {width}"
+        if direction == "LEFT":
+            # Shift unsigned bits, truncate, then reconstruct the signed value.
+            signed = signed_integer(context.prefix, width)
+            helpers.append(signed)
+            expression = f"{invalid} ? 0 : {signed.name}((uint{width}_t){shift})"
+        else:
+            # Right shift of a negative signed value is implementation-defined in C99.
+            expression = (
+                f"{invalid} ? (x0 < 0 ? -1 : 0) : "
+                "x0 < 0 ? -1 - ((-1 - x0) >> x1) : x0 >> x1"
+            )
     return elementwise(
         context,
-        expression=expand(
-            f"($element)(x1 >= {width}u ? 0u : {shift})", result.elem_type
-        ),
+        expression=expand(expression, result.elem_type),
+        helpers=helpers,
         operands=(context.require_input(0), context.require_input(1)),
         result=result,
         variant=f"_{direction.lower()}",
