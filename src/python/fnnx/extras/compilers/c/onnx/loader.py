@@ -102,9 +102,40 @@ def load_model(
             f"({onnx.__version__}) supports (at most {onnx.IR_VERSION}); "
             "upgrade `onnx` to compile this model."
         )
-    _remove_unused_foreign_imports(model)
     _embed_external_data(model, data_dir)
+    model = _inline_preview_attention(model)
+    _remove_unused_foreign_imports(model)
     return LoadedModel(model=model, opsets=resolve_opsets(model))
+
+
+def _inline_preview_attention(model: ModelProto) -> ModelProto:
+    """Convert schema-defined FlexAttention to ordinary ONNX nodes before dispatch."""
+    domain = "ai.onnx.preview"
+    function = (domain, "FlexAttention")
+    if not any((n.domain, n.op_type) == function for n in model.graph.node):
+        return model
+    versions = {i.version for i in model.opset_import if i.domain == domain}
+    if versions != {1} or model.functions or model.training_info:
+        raise CompileError(
+            "FlexAttention requires preview opset 1 and a graph without local "
+            "functions or training bodies."
+        )
+    try:
+        # The schema and the inliner option both postdate the minimum ONNX
+        # version. Require a fully checked expansion under the caller's opsets.
+        from onnx import inliner
+
+        onnx.defs.get_schema(function[1], 1, domain)
+        onnx.checker.check_model(model, full_check=True, check_custom_domain=True)
+        expanded = inliner.inline_selected_functions(
+            model, [function], inline_schema_functions=True
+        )
+        onnx.checker.check_model(expanded, full_check=True, check_custom_domain=True)
+    except Exception as error:
+        raise CompileError(
+            f"Installed ONNX could not expand and validate FlexAttention: {error}"
+        ) from error
+    return expanded
 
 
 def _attribute_nodes(attributes: Iterable[AttributeProto]) -> Iterable[NodeProto]:
