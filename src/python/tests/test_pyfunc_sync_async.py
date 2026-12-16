@@ -191,6 +191,8 @@ import sys
 from fnnx.runtime import Runtime
 
 kept = Runtime(sys.argv[1])
+# onnxruntime may print hardware warnings while it is imported.
+print("loaded", file=sys.stderr, flush=True)
 kept.compute({"x": {"op": "echo", "value": 1}}, {})
 asyncio.run(kept.compute_async({"x": {"op": "echo", "value": 2}}, {}))
 
@@ -560,7 +562,7 @@ class TestAsyncPyFuncLifetime(_PyFuncModelTestCase):
 
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(completed.stdout, "done\n")
-        self.assertEqual(completed.stderr, "")
+        self.assertEqual(completed.stderr.partition("loaded\n")[1:], ("loaded\n", ""))
 
 
 class TestAsyncPyFuncInBrowser(_PyFuncModelTestCase):
