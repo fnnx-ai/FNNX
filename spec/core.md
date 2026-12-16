@@ -343,7 +343,11 @@ This specification standardizes the grammar and the comparison rule only. It nev
 
 An annotation is a tag that carries a value: a key and a string. Annotations appear in the `annotations` field of every object that can carry tags, which are the manifest, its IO entries, its Vars, and metadata entries. The field is optional everywhere. Its absence, null and an empty object mean the same.
 
-Annotation keys follow the rules for [tags](#tags). They are opaque strings compared by exact equality, the same `<namespace>::<name>` grammar is RECOMMENDED for them, and consumers MUST ignore keys they do not recognize. Values are strings, and whoever defines the key defines their meaning. Data with more structure belongs in the `payload` of a metadata entry.
+An annotation key works like a [tag](#tags). It is an opaque string compared by exact equality, and consumers MUST ignore keys they do not recognize.
+
+The RECOMMENDED grammar for annotation keys is the same as for tags: `<namespace>::<name>`, as in `example.org::docs_url:v1`. The namespace, the name and the qualifiers follow the conventions described in [Tags](#tags), including the version qualifier. A changed meaning needs a new key rather than a redefinition.
+
+Values are strings, and whoever defines the key defines their meaning. Data with more structure belongs in the `payload` of a metadata entry.
 
 ```json
 {
