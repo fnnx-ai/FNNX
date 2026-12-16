@@ -658,6 +658,15 @@ def _evaluate(
             and inputs
             and helper.tensor_dtype_to_np_dtype(inputs[0].data_type).kind in "iu"
         ):
+            if node.op_type == "Div":
+                # Some evaluators divide in float first. Correct floor division
+                # toward zero without losing any low bits of the quotient.
+                x, y = to_array(inputs[0]), to_array(inputs[-1])
+                with np.errstate(divide="raise", over="raise"):
+                    quotient, remainder = np.divmod(x, y)
+                if x.dtype.kind == "i":
+                    quotient = quotient + ((quotient < 0) & (remainder != 0))
+                return [from_array(np.asarray(quotient), outputs[0])]
             # Gemm scales integer dot products through double, losing low bits
             # on int64. Unsigned fractional casts can also silently wrap.
             if node.op_type == "Gemm":
@@ -671,7 +680,7 @@ def _evaluate(
                 ):
                     return None
             # Integer convolution uses a floating intermediate in the reference.
-            # Invalid narrowing and division by zero must reach the native checks.
+            # Invalid narrowing must reach the native checks.
             with np.errstate(invalid="raise", divide="raise", over="raise"):
                 results = evaluate.run(None, {})
         else:

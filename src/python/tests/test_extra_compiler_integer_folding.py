@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import TensorProto as T, helper, numpy_helper
+from onnx import TensorProto as T, defs, helper, numpy_helper
 
 from fnnx.extras.compilers.c import CompiledModel, HarnessError, compile_onnx
 
@@ -27,8 +27,36 @@ def _constant(
         [helper.make_tensor_value_info("out", dtype, None)],
         initializer=constants,
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 25)])
+    # Exercise the version-faithful Cast path, and older integer Div evaluators.
+    opset = min(25, defs.onnx_opset_version()) if op == "Cast" else 17
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
     return compile_onnx(model, tmp_path).load()
+
+
+@pytest.mark.parametrize("name", ["int8", "int16", "int32", "int64", "uint64"])
+def test_integer_division_uses_exact_truncating_broadcast(
+    tmp_path: Path, name: str
+) -> None:
+    dtype = np.dtype(name)
+    limits = np.iinfo(dtype)
+    signed = dtype.kind == "i"
+    numerators = np.array([[limits.max - 1], [limits.min], [17]], dtype)
+    divisors = np.array([3, 7, -7, -2] if signed else [3, 7], dtype)
+    model = _constant(
+        tmp_path,
+        "Div",
+        [numerators, divisors],
+        helper.np_dtype_to_tensor_dtype(dtype),
+    )
+    assert not model.report["kernels"]
+    expected = [
+        [
+            (abs(x) // abs(y)) * (-1 if (x < 0) != (y < 0) else 1)
+            for y in divisors.tolist()
+        ]
+        for x in numerators.ravel().tolist()
+    ]
+    np.testing.assert_array_equal(model.run()["out"], np.array(expected, dtype))
 
 
 def test_integer_division_folds_valid_shapes_and_rejects_zero(tmp_path: Path) -> None:
