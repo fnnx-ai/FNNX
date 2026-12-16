@@ -23,17 +23,12 @@ _SINGLE_TENSOR_SENTINEL = "__single__"
 _MLFLOW_DEVICE_ENV = "MLFLOW_DEFAULT_PREDICTION_DEVICE"
 
 
-def _fnnx_device_to_mlflow(accelerator) -> str | None:
+def _fnnx_device_to_mlflow(accelerator: str) -> str | None:
     """Map an FNNX ``device_map`` accelerator to an mlflow prediction device.
 
-    Accepts a bare string or a ``DeviceMap``.
     Returns ``None`` when there is no actionable device hint (``"auto"`` or an
     unknown accelerator), leaving mlflow's own auto-detection in charge.
     """
-    if hasattr(accelerator, "accelerator"):  # a DeviceMap flowed through
-        accelerator = accelerator.accelerator
-    if not isinstance(accelerator, str):
-        return None
     a = accelerator.strip().lower()
     if a == "cpu":
         return "cpu"
@@ -42,15 +37,6 @@ def _fnnx_device_to_mlflow(accelerator) -> str | None:
     if a.startswith("cuda:"):
         return accelerator  # preserve an explicit index, e.g. "cuda:1"
     return None  # auto / mps / unknown -> let mlflow decide
-
-
-def _context_accelerator(context: object) -> object:
-    device_config: Any = getattr(context, "device_config", None)
-    if hasattr(device_config, "accelerator"):
-        return device_config.accelerator
-    # This file ships inside artifacts and may run on fnnx 0.0.12 to 0.1.0, where
-    # device_config is unset and ``device`` holds the DeviceMap without warning.
-    return getattr(context, "device", None)
 
 
 @contextmanager
@@ -131,7 +117,7 @@ class MLflowModel(PyFunc):
         # default device_map accelerator is "cpu", so a converted model runs on
         # CPU unless the runtime is given device_map="cuda" (or an explicit
         # MLFLOW_DEFAULT_PREDICTION_DEVICE env var, which still wins).
-        device = _fnnx_device_to_mlflow(_context_accelerator(self.fnnx_context))
+        device = _fnnx_device_to_mlflow(self.fnnx_context.device_config.accelerator)
         with _prediction_device(device):
             self.model = mlflow.pyfunc.load_model(model_dir)
 

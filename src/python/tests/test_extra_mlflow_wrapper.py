@@ -20,6 +20,7 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 
+from fnnx.device import DeviceConfig, DeviceMap
 from fnnx.variants.pyfunc import Context
 from fnnx.extras._mlflow_wrapper import MLflowModel, _to_jsonable
 from fnnx.extras.builder import PyfuncBuilder, PyFuncSpec, PYTHON_VERSION
@@ -30,13 +31,11 @@ class _FakeContext:
         self,
         values: dict,
         dirs: dict | None = None,
-        device: object | None = None,
-        device_config: object | None = None,
+        accelerator: str = "cpu",
     ):
         self._values = values
         self._dirs = dirs or {}
-        self.device = device
-        self.device_config = device_config
+        self.device_config = DeviceConfig(accelerator=accelerator, device_config=None)
 
     def get_value(self, key):
         return self._values.get(key)
@@ -347,11 +346,11 @@ class TestWarmupDevice(unittest.TestCase):
         "param_names": [],
     }
 
-    def _warmup_with_device(self, device_attr) -> dict:
+    def _warmup_with_device(self, accelerator: str) -> dict:
         ctx = _FakeContext(
             {"fnnx_mlflow": self._CFG},
             dirs={"mlflow_model": "/abs/x"},
-            device=device_attr,  # fnnx <= 0.1.0 leaves device_config unset
+            accelerator=accelerator,
         )
         return self._warmup(ctx)
 
@@ -385,8 +384,6 @@ class TestWarmupDevice(unittest.TestCase):
         return seen
 
     def test_context_device_config_drives_the_device(self):
-        from fnnx.device import DeviceMap
-
         with tempfile.TemporaryDirectory() as model_path:
             os.makedirs(
                 os.path.join(model_path, "variant_artifacts", "extra_files", "m")
@@ -406,25 +403,11 @@ class TestWarmupDevice(unittest.TestCase):
             seen = self._warmup(ctx)
         self.assertEqual(seen["env"], "cuda")
 
-    def test_device_config_wins_over_device(self):
-        from fnnx.device import DeviceConfig
-
-        ctx = _FakeContext(
-            {"fnnx_mlflow": self._CFG},
-            dirs={"mlflow_model": "/abs/x"},
-            device="cpu",
-            device_config=DeviceConfig(accelerator="cuda", device_config=None),
-        )
-        self.assertEqual(self._warmup(ctx)["env"], "cuda")
-
-    def test_cuda_devicemap_sets_env_during_load_and_restores(self):
-        from fnnx.device import DeviceMap
+    def test_cuda_sets_env_during_load_and_restores(self):
         from fnnx.extras._mlflow_wrapper import _MLFLOW_DEVICE_ENV
 
         self.assertNotIn(_MLFLOW_DEVICE_ENV, os.environ)
-        seen = self._warmup_with_device(
-            DeviceMap(accelerator="cuda", node_device_map={})
-        )
+        seen = self._warmup_with_device("cuda")
         self.assertEqual(seen["env"], "cuda")
         # restored after load — process env not leaked
         self.assertNotIn(_MLFLOW_DEVICE_ENV, os.environ)
@@ -434,11 +417,7 @@ class TestWarmupDevice(unittest.TestCase):
         self.assertEqual(seen["env"], "cpu")
 
     def test_cuda_indexed_preserved(self):
-        from fnnx.device import DeviceMap
-
-        seen = self._warmup_with_device(
-            DeviceMap(accelerator="cuda:1", node_device_map={})
-        )
+        seen = self._warmup_with_device("cuda:1")
         self.assertEqual(seen["env"], "cuda:1")
 
     def test_unknown_accelerator_leaves_env_unset(self):
@@ -446,14 +425,11 @@ class TestWarmupDevice(unittest.TestCase):
         self.assertIsNone(seen["env"])
 
     def test_external_env_var_wins(self):
-        from fnnx.device import DeviceMap
         from fnnx.extras._mlflow_wrapper import _MLFLOW_DEVICE_ENV
 
         os.environ[_MLFLOW_DEVICE_ENV] = "cuda:3"
         try:
-            seen = self._warmup_with_device(
-                DeviceMap(accelerator="cpu", node_device_map={})
-            )
+            seen = self._warmup_with_device("cpu")
             self.assertEqual(seen["env"], "cuda:3")  # device_map did not override
         finally:
             os.environ.pop(_MLFLOW_DEVICE_ENV, None)
