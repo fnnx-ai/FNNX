@@ -47,7 +47,11 @@ from onnx.backend.test.runner import Runner  # noqa: E402
 
 from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
 from fnnx.extras.compilers.c.errors import CompileError  # noqa: E402
-from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES  # noqa: E402
+from fnnx.extras.compilers.c.onnx.dtypes import (  # noqa: E402
+    C_TYPES,
+    STORAGE_TYPES,
+    supports_storage,
+)
 from fnnx.extras.compilers.c.onnx.folding import fold_constants  # noqa: E402
 from fnnx.extras.compilers.c.onnx.functions import (  # noqa: E402
     MAX_EXPANSION_DEPTH,
@@ -59,6 +63,7 @@ from fnnx.extras.compilers.c.onnx.loader import (  # noqa: E402
     normalize_domain,
     resolve_opsets,
 )
+from fnnx.extras.compilers.c.onnx.scan import unroll_scans  # noqa: E402
 from fnnx.extras.compilers.c.onnx.shapes import (  # noqa: E402
     infer_shapes,
     runtime_shape_operand,
@@ -201,10 +206,14 @@ def _classify(model: ModelProto) -> str | None:
         return "runtime-strings"
     # UNDEFINED is a tensor whose element type the model does not state, not one whose
     # element type is unsupported; the compiler's own verification rejects it by name.
-    if not declared <= set(C_TYPES) | {TensorProto.UNDEFINED}:
+    if not declared <= set(C_TYPES) | set(STORAGE_TYPES) | {TensorProto.UNDEFINED}:
         return "unsupported-dtype"
 
-    op_types = {node.op_type for node in nodes}
+    folded = _folded_graph(model)
+    types = tensor_types(folded)
+    if any(not supports_storage(node, types) for node in _nodes(folded)):
+        return "unsupported-dtype"
+    op_types = {node.op_type for node in _nodes(folded)}
     for category, family in (
         ("control-flow", CONTROL_FLOW_OPS),
         ("data-dependent-shape", DATA_DEPENDENT_SHAPE_OPS),
@@ -220,8 +229,6 @@ def _classify(model: ModelProto) -> str | None:
         opsets = resolve_opsets(model)
     except CompileError:
         return "op-not-implemented"
-    folded = _folded_graph(model)
-    types = tensor_types(folded)
     constants = {initializer.name for initializer in folded.initializer}
     # An op that takes its output shape from an operand's values — a reduction's axes — has a
     # data-dependent output shape unless the graph fixes that operand, whatever kernel serves
@@ -313,7 +320,7 @@ def _folded_graph(model: ModelProto) -> GraphProto:
     try:
         opsets = resolve_opsets(folded)
         folded = infer_shapes(folded)
-        while fold_constants(folded, opsets):
+        while fold_constants(folded, opsets) or unroll_scans(folded, opsets):
             folded = infer_shapes(folded)
     except CompileError:
         return model.graph
