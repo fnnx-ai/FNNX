@@ -9,6 +9,7 @@ from onnx import ModelProto
 
 from fnnx.extras.compilers.c.onnx import folding, shapes
 from fnnx.extras.compilers.c.onnx.bounds import bound_outputs
+from fnnx.extras.compilers.c.onnx.branches import inline_constant_branches
 from fnnx.extras.compilers.c.onnx.constraints import constrain_inputs
 from fnnx.extras.compilers.c.onnx.layout import infer_layouts
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
@@ -51,6 +52,7 @@ def prepare_model(
     scan_budget = ScanBudget()
     while (
         folding.fold_constants(model, loaded.opsets)
+        or inline_constant_branches(model.graph)
         or unroll_scans(model, loaded.opsets, scan_budget)
         or infer_layouts(model.graph)
     ):

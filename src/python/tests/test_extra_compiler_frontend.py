@@ -585,7 +585,7 @@ class ConstantFoldingTest(unittest.TestCase):
             _initializer(prepared, "y"), _reference_outputs(original, {})[0]
         )
 
-    def test_subgraph_reading_a_runtime_value_keeps_the_node(self):
+    def test_subgraph_reading_a_runtime_value_keeps_the_capture(self):
         """An `If` reading a captured runtime tensor must retain the dependency."""
         passthrough = helper.make_graph(
             [helper.make_node("Identity", ["x"], ["t"])], "then", [], [_unshaped("t")]
@@ -608,7 +608,8 @@ class ConstantFoldingTest(unittest.TestCase):
         )
 
         prepared = _prepare(original)
-        self.assertEqual(_op_types(prepared), ["If"])
+        self.assertNotIn("If", _op_types(prepared))
+        self.assertEqual(prepared.model.graph.node[0].input[0], "x")
         _assert_matches_reference(
             self, original, prepared, {"x": np.array([3, 5], dtype=np.float32)}
         )
