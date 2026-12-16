@@ -194,13 +194,17 @@ def buffer_bytes(buffers: Iterable[StaticBuffer]) -> int:
     )
 
 
-def _footprint_value(buffers: tuple[StaticBuffer, ...]) -> str:
+def _footprint_value(buffers: tuple[StaticBuffer, ...], default_items: int = 0) -> str:
     views = sum(b.declared_count for b in buffers if b.elem_type == TensorProto.STRING)
     size = buffer_bytes(buffers)
-    if not views:
+    if not (views or default_items):
         return str(size)
-    fixed = size - views * element_size(TensorProto.STRING)
-    return f"({fixed} + {views} * sizeof(fnnx_string_view))"
+    parts = [str(size - views * element_size(TensorProto.STRING))]
+    if views:
+        parts.append(f"{views} * sizeof(fnnx_string_view)")
+    if default_items:
+        parts.append(f"{default_items} * sizeof(fnnx_tensor_view)")
+    return "(" + " + ".join(parts) + ")"
 
 
 def _preamble(program: Program) -> list[str]:
@@ -262,6 +266,10 @@ def _preamble(program: Program) -> list[str]:
         " *",
         *(
             [
+                " * Static memory includes default sequence items. See the target-sized footprint macros."
+            ]
+            if program.default_item_count
+            else [
                 " * Static memory includes string views. See the target-sized footprint macros."
             ]
             if any(
@@ -318,9 +326,9 @@ def _footprint_macros(program: Program) -> list[str]:
     upper = program.prefix.upper()
     return [
         "/* Static memory footprint, in bytes: constant data, scratch space, and the sum. */",
-        f"#define {upper}_WEIGHTS_BYTES {_footprint_value(program.weights)}",
+        f"#define {upper}_WEIGHTS_BYTES {_footprint_value(program.weights, program.default_item_count)}",
         f"#define {upper}_ARENA_BYTES {_footprint_value(program.scratch)}",
-        f"#define {upper}_STATIC_BYTES {_footprint_value(program.weights + program.scratch)}",
+        f"#define {upper}_STATIC_BYTES {_footprint_value(program.weights + program.scratch, program.default_item_count)}",
         "",
     ]
 

@@ -25,6 +25,7 @@ from fnnx.extras.compilers.c.sequence_view import (
     SequencePart,
     SequenceView,
     SequenceBuffer,
+    TensorView,
 )
 
 COMPILER = "fnnx.extras.compilers.c"
@@ -105,7 +106,9 @@ def write_artifact(
 
 def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]:
     """Machine-readable description of the artifact, for tooling and for the harness."""
-    weights_bytes = buffer_bytes(program.weights)
+    weights_bytes = buffer_bytes(
+        program.weights
+    ) + program.default_item_count * ctypes.sizeof(TensorView)
     arena_bytes = buffer_bytes(program.scratch)
     string_views = {
         role: sum(
@@ -118,6 +121,11 @@ def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]
         "arena_bytes": arena_bytes,
         "static_bytes": weights_bytes + arena_bytes,
     }
+    if program.default_item_count:
+        memory["sequence_defaults"] = {
+            "items": program.default_item_count,
+            "host_item_bytes": ctypes.sizeof(TensorView),
+        }
     if any(string_views.values()):
         memory["string_views"] = {
             **string_views,

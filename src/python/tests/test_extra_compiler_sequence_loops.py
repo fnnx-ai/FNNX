@@ -1,3 +1,4 @@
+import ctypes
 from pathlib import Path
 
 import numpy as np
@@ -5,10 +6,11 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, ValueInfoProto, helper
+from onnx import ModelProto, TensorProto, ValueInfoProto, helper, numpy_helper
 
 from fnnx.extras.compilers.c import compile_onnx
 from fnnx.extras.compilers.c.errors import CompileError, HarnessError
+from fnnx.extras.compilers.c.sequence_view import TensorView
 
 
 def _loop(
@@ -147,3 +149,75 @@ def test_non_independent_state_and_control_are_rejected(tmp_path: Path) -> None:
     body.node[-1].op_type = "Not"
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
+
+
+def _optional_loop(count: int) -> ModelProto:
+    model = _loop(compute=False)
+    body = model.graph.node[0].attribute[0].g
+    seq = helper.make_sequence_type_proto(
+        helper.make_tensor_type_proto(TensorProto.DOUBLE, None)
+    )
+    optional = helper.make_optional_type_proto(seq)
+    model.graph.input[2].type.CopyFrom(optional)
+    body.input[2].type.CopyFrom(optional)
+    getter = helper.make_graph(
+        [helper.make_node("OptionalGetElement", ["carried"], ["value"])],
+        "present",
+        [],
+        [helper.make_value_info("value", seq)],
+    )
+    values = [
+        helper.make_node(
+            "Constant",
+            [],
+            [f"v{i}"],
+            value=numpy_helper.from_array(np.array([1.0, i])),
+        )
+        for i in range(count)
+    ]
+    default = helper.make_graph(
+        [
+            *values,
+            helper.make_node(
+                "SequenceConstruct", [f"v{i}" for i in range(count)], ["list"]
+            ),
+        ],
+        "missing",
+        [],
+        [helper.make_value_info("list", seq)],
+    )
+    body.node[1].CopyFrom(
+        helper.make_node("OptionalHasElement", ["carried"], ["exists"])
+    )
+    body.node.insert(
+        2,
+        helper.make_node(
+            "If", ["exists"], ["saved"], then_branch=getter, else_branch=default
+        ),
+    )
+    return model
+
+
+def test_optional_loop_defaults_are_immutable_static_weights(tmp_path: Path) -> None:
+    count = 8
+    artifact = compile_onnx(_optional_loop(count), tmp_path)
+    header = artifact.header_path.read_text(encoding="utf-8")
+    assert "static const fnnx_tensor_view defaults[8]" in header
+    assert "8 * sizeof(fnnx_tensor_view)" in header
+    memory = artifact.report["memory"]
+    expected = count * (16 + ctypes.sizeof(TensorView)) + 8
+    assert memory["weights_bytes"] == memory["static_bytes"] == expected
+    assert memory["arena_bytes"] == 0
+    native = artifact.load()
+    stream = [np.arange(5.0)]
+    for prefix in (None, [], [np.array(7.0)], None):
+        result = native.run(
+            stream=stream, before=prefix, limit=np.int64(1), go=np.bool_(True)
+        )["output"]
+        initial = (
+            [np.array([1.0, i]) for i in range(count)] if prefix is None else prefix
+        )
+        for got, want in zip(result, initial + stream, strict=True):
+            np.testing.assert_array_equal(got, want)
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(stream=stream, before=None, limit=np.int64(0), go=np.bool_(True))

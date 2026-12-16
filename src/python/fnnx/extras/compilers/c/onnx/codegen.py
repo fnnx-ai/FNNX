@@ -174,6 +174,7 @@ class Program:
     runtime_dims: tuple[RuntimeDim, ...] = ()
     body_owners: tuple[str, ...] = ()
     buffer_uses: tuple[tuple[str, ...], ...] = ()
+    default_item_count: int = 0
 
 
 def build_program(
@@ -266,6 +267,7 @@ class _ProgramBuilder:
     buffer_sources: dict[str, str] = field(default_factory=dict, init=False)
     string_buffers: dict[str, tuple[str, str]] = field(default_factory=dict, init=False)
     shape_tables: dict[tuple[int, ...], str] = field(default_factory=dict, init=False)
+    default_item_count: int = field(default=0, init=False)
     prechecks: list[str] = field(default_factory=list, init=False)
     lengths: dict[str, str] = field(default_factory=dict, init=False)
     slots: dict[str, _Slot] = field(default_factory=dict, init=False)
@@ -377,6 +379,7 @@ class _ProgramBuilder:
             runtime_dims=self.runtime_dims,
             body_owners=tuple([""] * len(prologue) + self.statement_owners),
             buffer_uses=tuple(self.buffer_uses),
+            default_item_count=self.default_item_count,
         )
 
     def _plan_string_buffers(self) -> None:
@@ -751,9 +754,13 @@ class _ProgramBuilder:
         items = "NULL"
         if values:
             items = self.names.assign("defaults", fallback="defaults")
-            contents = ", ".join(self._literal_item(source.name, v) for v in values)
+            self.default_item_count += len(values)
             self._emit(
-                (f"const fnnx_tensor_view {items}[{len(values)}] = {{{contents}}};",),
+                (
+                    f"static const fnnx_tensor_view {items}[{len(values)}] = {{",
+                    *(f"    {self._literal_item(source.name, v)}," for v in values),
+                    "};",
+                ),
                 label,
             )
         initial = self.names.assign("initial", fallback="initial")
