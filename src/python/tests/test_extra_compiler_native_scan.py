@@ -48,6 +48,24 @@ def _coupled(length: int | str, width: int | str = 3) -> ModelProto:
     )
 
 
+def test_single_step_binds_nonleading_frames_and_states_without_scratch(
+    tmp_path: Path,
+) -> None:
+    model = _coupled(1)
+    scan = model.graph.node[0]
+    for key in ("scan_input_axes", "scan_output_axes"):
+        scan.attribute.append(helper.make_attribute(key, [1]))
+    model.graph.input[-1].CopyFrom(_tensor("x", 3, 1))
+    model.graph.output[-1].CopyFrom(_tensor("ys", 3, 1))
+    result = compile_onnx(model, tmp_path)
+    assert result.report["memory"]["arena_bytes"] == 0
+    s, t, x = np.arange(9, dtype=np.float32).reshape(3, 3)
+    actual = result.load().run({"s": s, "t": t, "x": x[:, None]})
+    np.testing.assert_array_equal(actual["left"], t + x)
+    np.testing.assert_array_equal(actual["right"], s - x)
+    np.testing.assert_array_equal(actual["ys"], s[:, None])
+
+
 def test_native_scan_state_reads_precede_all_writes(tmp_path: Path) -> None:
     result = compile_onnx(
         _coupled("time", "width"), tmp_path, runtime_dims={"time": 9, "width": 4}

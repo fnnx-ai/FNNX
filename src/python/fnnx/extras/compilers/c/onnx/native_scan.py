@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from onnx import AttributeProto, GraphProto, NodeProto, defs
 
@@ -13,7 +13,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_type_name
 from fnnx.extras.compilers.c.onnx.emit import UniqueNames
 from fnnx.extras.compilers.c.onnx.folding import free_names
 from fnnx.extras.compilers.c.onnx.kernels import TensorRef
-from fnnx.extras.compilers.c.onnx.loop import LoopPlan, plan_states
+from fnnx.extras.compilers.c.onnx.loop import LoopPlan, StatePlan, plan_states
 
 
 @dataclass(frozen=True)
@@ -117,9 +117,17 @@ def plan_scan(
     outputs: tuple[TensorRef, ...],
     names: UniqueNames,
     prefix: str,
+    *,
+    runtime_shapes: bool,
 ) -> tuple[GraphProto, LoopPlan]:
     graph, count, length, sources, targets = _layout(node, opset, inputs, outputs)
-    states = plan_states(inputs[:count], outputs[:count], names, prefix)
+    # A single iteration reads only caller inputs and every frame is contiguous.
+    single = length == 1 and not runtime_shapes
+    states = (
+        StatePlan(inputs[:count], outputs[:count], (), set(), [], [], [])
+        if single
+        else plan_states(inputs[:count], outputs[:count], names, prefix)
+    )
     scratch = list(states.scratch)
     referenced = set(states.referenced)
     steps = names.assign(f"{prefix}_scan_steps", fallback="steps")
@@ -140,6 +148,8 @@ def plan_scan(
     def frame(spec: _Slice, write: bool) -> TensorRef:
         tensor, axis = spec.tensor, spec.axis
         shape = tensor.shape[:axis] + tensor.shape[axis + 1 :]
+        if single:
+            return replace(tensor, shape=shape)
         name = names.assign(f"{prefix}_scan_frame", fallback="frame")
         ref = TensorRef(tensor.name, tensor.elem_type, shape, name)
         position = f"({steps} - 1u - {index})" if spec.reverse else index

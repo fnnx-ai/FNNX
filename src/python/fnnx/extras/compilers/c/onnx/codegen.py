@@ -1008,6 +1008,7 @@ class _ProgramBuilder:
                 outputs,
                 self.names,
                 self.scope.prefix,
+                runtime_shapes=bool(self.runtime_dims),
             )
         else:
             graph = node.attribute[0].g
