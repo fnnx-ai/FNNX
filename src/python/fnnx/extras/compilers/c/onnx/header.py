@@ -194,16 +194,25 @@ def buffer_bytes(buffers: Iterable[StaticBuffer]) -> int:
     )
 
 
-def _footprint_value(buffers: tuple[StaticBuffer, ...], default_items: int = 0) -> str:
+def _footprint_value(
+    buffers: tuple[StaticBuffer, ...], program: Program | None = None
+) -> str:
     views = sum(b.declared_count for b in buffers if b.elem_type == TensorProto.STRING)
     size = buffer_bytes(buffers)
-    if not (views or default_items):
+    if not views and not (
+        program and (program.default_item_count or program.index_tables)
+    ):
         return str(size)
     parts = [str(size - views * element_size(TensorProto.STRING))]
     if views:
         parts.append(f"{views} * sizeof(fnnx_string_view)")
-    if default_items:
-        parts.append(f"{default_items} * sizeof(fnnx_tensor_view)")
+    if program:
+        if program.default_item_count:
+            parts.append(f"{program.default_item_count} * sizeof(fnnx_tensor_view)")
+        parts.extend(
+            f"{count} * sizeof({dtype})"
+            for dtype, count in program.index_counts.items()
+        )
     return "(" + " + ".join(parts) + ")"
 
 
@@ -266,9 +275,9 @@ def _preamble(program: Program) -> list[str]:
         " *",
         *(
             [
-                " * Static memory includes default sequence items. See the target-sized footprint macros."
+                " * Static memory includes target-sized tables. See the footprint macros below."
             ]
-            if program.default_item_count
+            if program.default_item_count or program.index_tables
             else [
                 " * Static memory includes string views. See the target-sized footprint macros."
             ]
@@ -326,9 +335,9 @@ def _footprint_macros(program: Program) -> list[str]:
     upper = program.prefix.upper()
     return [
         "/* Static memory footprint, in bytes: constant data, scratch space, and the sum. */",
-        f"#define {upper}_WEIGHTS_BYTES {_footprint_value(program.weights, program.default_item_count)}",
+        f"#define {upper}_WEIGHTS_BYTES {_footprint_value(program.weights, program)}",
         f"#define {upper}_ARENA_BYTES {_footprint_value(program.scratch)}",
-        f"#define {upper}_STATIC_BYTES {_footprint_value(program.weights + program.scratch, program.default_item_count)}",
+        f"#define {upper}_STATIC_BYTES {_footprint_value(program.weights + program.scratch, program)}",
         "",
     ]
 
@@ -640,6 +649,12 @@ def _signature(
 
 def _weight_definitions(program: Program) -> list[str]:
     lines: list[str] = []
+    for table in program.index_tables:
+        lines.append(
+            f"static const {table.c_type} {table.symbol}[{len(table.values)}] = {{"
+        )
+        lines.extend(initializer_lines(table.values))
+        lines.extend(("};", ""))
     for buffer in program.weights:
         literals = list(_literals(buffer))
         if not literals:

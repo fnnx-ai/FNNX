@@ -268,7 +268,14 @@ def test_concat_chain_flattens_borrowed_segments(tmp_path: Path) -> None:
     memory = artifact.report["memory"]
     assert memory["string_views"]["arena"] == 75
     assert memory["string_views"]["weights"] == 1
-    assert memory["weights_bytes"] == ctypes.sizeof(StringView) + len("☀\x00".encode())
+    assert memory["index_tables"]["entries"] == {"size_t": 9, "ptrdiff_t": 21}
+    index_bytes = 9 * ctypes.sizeof(ctypes.c_size_t) + 21 * ctypes.sizeof(
+        ctypes.c_ssize_t
+    )
+    assert memory["index_tables"]["host_bytes"] == index_bytes
+    assert memory["weights_bytes"] == (
+        ctypes.sizeof(StringView) + len("☀\x00".encode()) + index_bytes
+    )
     native = artifact.load()
     y = np.array(["α", "", "long" * 3000], object)
     for count in (1, 5, 3):

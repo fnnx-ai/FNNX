@@ -120,6 +120,13 @@ class StaticBuffer:
 
 
 @dataclass(frozen=True)
+class IndexTable:
+    symbol: str
+    c_type: str
+    values: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class LabelTable:
     """Class names the header publishes alongside the output tensor they describe."""
 
@@ -184,6 +191,14 @@ class Program:
     body_owners: tuple[str, ...] = ()
     buffer_uses: tuple[tuple[str, ...], ...] = ()
     default_item_count: int = 0
+    index_tables: tuple[IndexTable, ...] = ()
+
+    @property
+    def index_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for table in self.index_tables:
+            counts[table.c_type] = counts.get(table.c_type, 0) + len(table.values)
+        return counts
 
 
 def build_program(

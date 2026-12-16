@@ -17,7 +17,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import element_size, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model
 from fnnx.extras.compilers.c.onnx.header import buffer_bytes, render_header
 from fnnx.extras.compilers.c.onnx.loader import display_domain, load_model
-from fnnx.extras.compilers.c.onnx.memory import plan_memory
+from fnnx.extras.compilers.c.onnx.memory import plan_memory, share_index_tables
 from fnnx.extras.compilers.c.onnx.runtime_dims import ShapeTerm, resolve_runtime_dims
 from fnnx.extras.compilers.c.onnx.specialize import specialize
 from fnnx.extras.compilers.c.result import CompileResult
@@ -81,7 +81,7 @@ def write_artifact(
     The last step of every compilation, and the only one that writes: a model that fails to
     compile leaves no partial artifact behind.
     """
-    planned = plan_memory(program)
+    planned = share_index_tables(plan_memory(program))
     report = build_report(planned, options=options)
     original_bytes = buffer_bytes(program.scratch)
     report["memory_plan"] = {
@@ -106,9 +106,15 @@ def write_artifact(
 
 def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]:
     """Machine-readable description of the artifact, for tooling and for the harness."""
-    weights_bytes = buffer_bytes(
-        program.weights
-    ) + program.default_item_count * ctypes.sizeof(TensorView)
+    counts = program.index_counts
+    index_bytes = counts.get("size_t", 0) * ctypes.sizeof(ctypes.c_size_t) + counts.get(
+        "ptrdiff_t", 0
+    ) * ctypes.sizeof(ctypes.c_ssize_t)
+    weights_bytes = (
+        buffer_bytes(program.weights)
+        + program.default_item_count * ctypes.sizeof(TensorView)
+        + index_bytes
+    )
     arena_bytes = buffer_bytes(program.scratch)
     string_views = {
         role: sum(
@@ -121,6 +127,12 @@ def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]
         "arena_bytes": arena_bytes,
         "static_bytes": weights_bytes + arena_bytes,
     }
+    if counts:
+        memory["index_tables"] = {
+            "tables": len(program.index_tables),
+            "entries": counts,
+            "host_bytes": index_bytes,
+        }
     if program.default_item_count:
         memory["sequence_defaults"] = {
             "items": program.default_item_count,
