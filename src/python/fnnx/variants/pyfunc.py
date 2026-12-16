@@ -1,16 +1,22 @@
 from fnnx.device import DeviceConfig, DeviceMap
+from fnnx.utils import to_thread
 from fnnx.variants._base import BaseVariant, OpInstance
 from fnnx.variants._common.validators import validating_op_instance
 from abc import ABC, abstractmethod
+import asyncio
+from collections.abc import Callable, Coroutine
 from contextlib import contextmanager
+import os
 import sys
 from os.path import join as pjoin, relpath
 from os import walk
+import threading
 from threading import Lock
 import importlib.util
 import uuid
 import warnings
-from typing import Any
+import weakref
+from typing import Any, TypeVar
 
 _pyfunc_lock = Lock()
 
@@ -123,6 +129,146 @@ class PyFunc(ABC):
         pass
 
 
+class SyncPyFunc(PyFunc):
+    """A pyfunc that implements `compute`; the default `compute_async` runs it on
+    `context.executor`.
+
+    `compute` must not submit work to `context.executor` and wait for it: the default
+    `compute_async` already occupies a worker of that executor (one by default), so
+    it would hang.
+    """
+
+    async def compute_async(
+        self, inputs: dict[str, Any], dynamic_attributes: dict[str, str]
+    ) -> dict[str, Any]:
+        return await to_thread(
+            self.fnnx_context.executor, self.compute, inputs, dynamic_attributes
+        )
+
+
+_ComputeAsync = Callable[
+    [dict[str, Any], dict[str, str]], Coroutine[Any, Any, dict[str, Any]]
+]
+
+
+def _run_loop(loop: asyncio.AbstractEventLoop) -> None:
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_forever()
+    finally:
+        try:
+            tasks = asyncio.all_tasks(loop)
+            for task in tasks:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        finally:
+            loop.close()
+
+
+def _stop_loop(loop: asyncio.AbstractEventLoop, owner_pid: int) -> None:
+    # A forked child inherits this finalizer, but the loop belongs to the parent.
+    if os.getpid() != owner_pid:
+        return
+    try:
+        loop.call_soon_threadsafe(loop.stop)
+    except RuntimeError:  # the loop thread already died and closed it
+        pass
+
+
+class _BackgroundLoop:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._finalizer: (
+            weakref.finalize[[asyncio.AbstractEventLoop, int], _BackgroundLoop] | None
+        ) = None
+
+    def _running_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            loop, thread = self._loop, self._thread
+            # The thread is also dead in a process forked after the first call.
+            if loop is None or thread is None or not thread.is_alive():
+                if self._finalizer is not None:
+                    self._finalizer.detach()
+                loop = asyncio.new_event_loop()
+                thread = threading.Thread(
+                    target=_run_loop, args=(loop,), name="fnnx-pyfunc-loop", daemon=True
+                )
+                self._loop, self._thread = loop, thread
+                self._finalizer = weakref.finalize(self, _stop_loop, loop, os.getpid())
+                # At exit the daemon thread is simply abandoned; stopping it then would
+                # race interpreter shutdown. (typeshed stubs this property as a slot.)
+                self._finalizer.atexit = False  # type: ignore[misc]
+                thread.start()
+            return loop
+
+    def run(
+        self,
+        compute_async: _ComputeAsync,
+        inputs: dict[str, Any],
+        dynamic_attributes: dict[str, str],
+    ) -> dict[str, Any]:
+        if threading.current_thread() is self._thread:
+            raise RuntimeError(
+                "AsyncPyFunc.compute was called from the model's own event loop, "
+                "where it would deadlock; await compute_async instead"
+            )
+        loop = self._running_loop()
+        future = asyncio.run_coroutine_threadsafe(
+            compute_async(inputs, dynamic_attributes), loop
+        )
+        try:
+            return future.result()
+        except BaseException:
+            future.cancel()
+            raise
+
+    async def run_async(
+        self,
+        compute_async: _ComputeAsync,
+        inputs: dict[str, Any],
+        dynamic_attributes: dict[str, str],
+    ) -> dict[str, Any]:
+        loop = self._running_loop()
+        future = asyncio.run_coroutine_threadsafe(
+            compute_async(inputs, dynamic_attributes), loop
+        )
+        return await asyncio.wrap_future(future)
+
+
+_AsyncPyFuncT = TypeVar("_AsyncPyFuncT", bound="AsyncPyFunc")
+
+
+class AsyncPyFunc(PyFunc):
+    """A pyfunc that implements `compute_async`.
+
+    Both `compute` and the runtime's `compute_async` run it on one background event
+    loop owned by the instance, so clients, locks and queues it creates always stay on
+    the same loop. In the browser (Pyodide) no thread can be started: there
+    `compute_async` runs on the page's loop and the default `compute` raises.
+    """
+
+    _fnnx_loop: _BackgroundLoop
+
+    # Not in __init__, so that a subclass that skips super().__init__ still works.
+    def __new__(cls: type[_AsyncPyFuncT], *args: Any, **kwargs: Any) -> _AsyncPyFuncT:
+        instance = super().__new__(cls)
+        instance._fnnx_loop = _BackgroundLoop()
+        return instance
+
+    def compute(
+        self, inputs: dict[str, Any], dynamic_attributes: dict[str, str]
+    ) -> dict[str, Any]:
+        if sys.platform == "emscripten":
+            raise RuntimeError(
+                "AsyncPyFunc.compute needs a background thread, which the browser "
+                "cannot start; use compute_async instead"
+            )
+        return self._fnnx_loop.run(self.compute_async, inputs, dynamic_attributes)
+
+
 class PyFuncVariant(BaseVariant):
     def _post_init(self):
         self.context = Context(
@@ -177,4 +323,8 @@ class PyFuncVariant(BaseVariant):
     async def compute_async(
         self, inputs: dict[str, Any], dynamic_attributes: dict[str, str]
     ) -> dict[str, Any]:
+        if isinstance(self.pyfunc, AsyncPyFunc) and sys.platform != "emscripten":
+            return await self.pyfunc._fnnx_loop.run_async(
+                self.pyfunc.compute_async, inputs, dynamic_attributes
+            )
         return await self.pyfunc.compute_async(inputs, dynamic_attributes)
