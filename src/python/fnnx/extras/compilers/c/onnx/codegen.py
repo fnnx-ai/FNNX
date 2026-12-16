@@ -140,6 +140,7 @@ class Program:
     nodes: tuple[NodeEntry, ...] = ()
     runtime_dims: tuple[RuntimeDim, ...] = ()
     body_owners: tuple[str, ...] = ()
+    buffer_uses: tuple[tuple[str, ...], ...] = ()
 
 
 def build_program(
@@ -214,6 +215,7 @@ class _ProgramBuilder:
     functions: dict[str, CFunction] = field(default_factory=dict, init=False)
     statements: list[str] = field(default_factory=list, init=False)
     statement_owners: list[str] = field(default_factory=list, init=False)
+    buffer_uses: list[tuple[str, ...]] = field(default_factory=list, init=False)
 
     def __post_init__(self) -> None:
         graph = self.prepared.model.graph
@@ -282,6 +284,7 @@ class _ProgramBuilder:
             labels=labels,
             runtime_dims=self.runtime_dims,
             body_owners=tuple([""] * len(unused) + self.statement_owners),
+            buffer_uses=tuple(self.buffer_uses),
         )
 
     def _plan_labels(self, outputs: tuple[IOTensor, ...]) -> tuple[LabelTable, ...]:
@@ -443,6 +446,14 @@ class _ProgramBuilder:
             self._embed_constant(constant)
         for buffer in emission.scratch:
             self._reserve_scratch(buffer)
+        # A kernel can emit multiple statements. Its operands overlap for the entire call.
+        self.buffer_uses.append(
+            tuple(
+                ref.expr
+                for ref in (*context.inputs, *context.outputs)
+                if ref is not None
+            )
+        )
         self._mark_emitted(context, emission.statements)
         self._emit(emission.statements, label)
 
@@ -551,6 +562,7 @@ class _ProgramBuilder:
             return
         self.referenced.add(ref.expr)
         self._mark_used(slot)
+        self.buffer_uses.append((ref.expr, slot.expr))
         self._emit(
             (f"memcpy({ref.expr}, {slot.expr}, {count}u * sizeof(*{ref.expr}));",),
             label,

@@ -16,6 +16,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_size, numpy_dtyp
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model
 from fnnx.extras.compilers.c.onnx.header import buffer_bytes, render_header
 from fnnx.extras.compilers.c.onnx.loader import display_domain, load_model
+from fnnx.extras.compilers.c.onnx.memory import plan_memory
 from fnnx.extras.compilers.c.onnx.runtime_dims import ShapeTerm, resolve_runtime_dims
 from fnnx.extras.compilers.c.onnx.specialize import specialize
 from fnnx.extras.compilers.c.result import CompileResult
@@ -73,8 +74,16 @@ def write_artifact(
     The last step of every compilation, and the only one that writes: a model that fails to
     compile leaves no partial artifact behind.
     """
-    report = build_report(program, options=options)
-    header = render_header(program)
+    planned = plan_memory(program)
+    report = build_report(planned, options=options)
+    original_bytes = buffer_bytes(program.scratch)
+    report["memory_plan"] = {
+        "original_arena_bytes": original_bytes,
+        "saved_bytes": original_bytes - report["memory"]["arena_bytes"],
+        "original_buffers": len(program.scratch),
+        "planned_buffers": len(planned.scratch),
+    }
+    header = render_header(planned)
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     header_path = directory / report["header"]

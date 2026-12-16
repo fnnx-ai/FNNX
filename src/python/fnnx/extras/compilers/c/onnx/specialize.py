@@ -90,17 +90,23 @@ def specialize(
     )
     del programs
 
+    same_schedule = True
+
     def checked(binding: dict[str, int]) -> Program:
+        nonlocal same_schedule
         program = seeds.pop(tuple(binding.values()), None)
         if program is None:
             program = _build_at(build, dim_bindings, binding, dims)
         try:
             _check_binding(plan, program, binding, dims)
+            same_schedule &= program.buffer_uses == plan.buffer_uses
         except CompileError as error:
             raise CompileError(f"At {_probe_label(binding, dims)}: {error}") from error
         return program
 
-    return _specialize_bodies(plan, dims, checked)
+    verified = _specialize_bodies(plan, dims, checked)
+    # A single static allocation must be safe in every runtime branch.
+    return verified if same_schedule else replace(verified, buffer_uses=())
 
 
 # --------------------------------------------------------------------------------------

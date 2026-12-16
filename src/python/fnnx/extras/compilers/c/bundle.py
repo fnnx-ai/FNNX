@@ -605,6 +605,15 @@ class _PipelineBuilder:
         )
         edges, buffers = self._plan_edges(ordered, ports, (*inputs, *outputs))
         body, body_owners = self._emit_body(ordered, entries, edges, inputs)
+        buffer_uses = []
+        for node in ordered:
+            # Both sides of the call must stay live while the callee uses its own scratch.
+            ports_used = tuple(
+                edges[name].expr for name in (*node.inputs, *node.outputs)
+            )
+            buffer_uses.append(ports_used)
+            buffer_uses.extend(programs[node.instance.id].buffer_uses)
+            buffer_uses.append(ports_used)
         return Program(
             prefix=self.prefix,
             graph_name=self.bundle.label,
@@ -625,6 +634,7 @@ class _PipelineBuilder:
             nodes=entries,
             runtime_dims=self.runtime_dims,
             body_owners=body_owners,
+            buffer_uses=tuple(buffer_uses),
         )
 
     def _compile_nodes(self, ordered: Sequence[PipelineNode]) -> dict[str, Program]:
