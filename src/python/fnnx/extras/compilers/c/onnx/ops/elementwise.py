@@ -49,7 +49,7 @@ _ACCUMULATE_VERSIONS = (6, 8, 13)
 # Pow-7 introduced broadcasting, 12 let the exponent carry its own type, and 13 and 15 only
 # widened the type constraints.
 _POW_VERSIONS = (1, 7, 12, 13, 15)
-_MOD_VERSIONS = (10, 13)
+_MOD_VERSIONS = (10, 13, 28)
 # Identity has never changed for tensors; every revision listed adds element or container
 # types, and the ones this compiler does not support are rejected before dispatch.
 _IDENTITY_VERSIONS = (1, 13, 14, 16, 19, 21, 23, 24, 25)
@@ -97,6 +97,8 @@ _ABS_VERSIONS = _NEG_VERSIONS = (6, 13)
 _FLOORED_MOD_TEMPLATE = Template("""\
 static $element $name($element left, $element right)
 {
+    /* Avoid division by zero and INT_MIN / -1, both undefined in C. */
+    if (!right || right == -1) return 0;
     $element remainder = left % right;
     /* C truncates toward zero; ONNX's fmod=0 takes the divisor's sign, as numpy does. */
     if (remainder != 0 && ((remainder < 0) != (right < 0))) {
@@ -104,6 +106,20 @@ static $element $name($element left, $element right)
     }
     return remainder;
 }""")
+
+_FLOAT_MOD_TEMPLATE = Template("""\
+static $element $name($element left, $element right)
+{
+    if (!isfinite(left) || isnan(right) || right == 0) return NAN;
+    $element remainder = isinf(right) ? left : fmod$suffix(left, right);
+$adjust
+    return remainder;
+}""")
+
+_FLOAT_FLOOR_ADJUST = Template("""\
+    if (remainder == 0) return copysign$suffix(0, right);
+    if ((remainder < 0) != (right < 0)) remainder += right;""")
+
 
 # Integer exponentiation, which numpy performs exactly rather than through `pow`. The
 # squaring runs in the unsigned counterpart of the element type so that an overflow wraps —
@@ -230,20 +246,33 @@ def _mod(context: NodeContext) -> NodeEmission:
     left = context.require_input(0)
     right = context.require_input(1)
     result = context.require_output(0)
-    truncated = bool(context.attribute("fmod", 0))
+    truncated = context.int_attribute("fmod")
+    if truncated not in (0, 1):
+        raise CompileError(f"Node `{context.label}`: Mod requires fmod=0 or 1.")
     floating = result.elem_type in FLOAT_TYPES | HALF_TYPES
-    if floating and not truncated:
+    if floating and not truncated and context.since_version < 28:
         raise CompileError(
             f"Node `{context.label}`: Mod on `{element_type_name(result.elem_type)}` "
             "tensors requires the `fmod` attribute to be 1, as the ONNX spec does."
         )
     helpers: tuple[CFunction, ...] = ()
     if floating:
-        expression = f"fmod{math_suffix(result.elem_type)}(x0, x1)"
-        variant = "_truncated"
+        variant = "_truncated" if truncated else "_floored"
+        element = "double" if result.elem_type == TensorProto.DOUBLE else "float"
+        name = f"{context.prefix}{variant}_mod_{element}"
+        suffix = math_suffix(result.elem_type)
+        definition = _FLOAT_MOD_TEMPLATE.substitute(
+            name=name,
+            element=element,
+            suffix=suffix,
+            adjust="" if truncated else _FLOAT_FLOOR_ADJUST.substitute(suffix=suffix),
+        )
+        helpers = (CFunction(name, definition),)
+        expression = f"{name}(x0, x1)"
     elif truncated or result.elem_type in UNSIGNED_TYPES:
         # For the unsigned families both definitions agree: no remainder is ever negative.
-        expression = "x0 % x1"
+        guard = "!x1" if result.elem_type in UNSIGNED_TYPES else "!x1 || x1 == -1"
+        expression = f"({guard}) ? 0 : x0 % x1"
         variant = "_truncated"
     else:
         name = f"{context.prefix}_floored_mod_{c_type(result.elem_type)}"

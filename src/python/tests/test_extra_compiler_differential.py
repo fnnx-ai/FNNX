@@ -308,20 +308,32 @@ _DROPOUT_VARIANTS = (
     ),
 )
 
-# ONNX defines Mod's fmod=0 for the integer families only, so the floored formula is swept
-# there alone; the broadcasting it shares with fmod=1 is covered by the shape family above.
+# Mod-28 also defines floored remainders for floating-point inputs.
 _INTEGER_TYPES = tuple(
     elem_type
     for elem_type in sorted(C_TYPES)
     if elem_type not in FLOAT_TYPES and elem_type != TensorProto.BOOL
 )
-_MOD_VARIANTS = tuple(
-    replace(variant, label=f"{variant.label}_fmod", attributes={"fmod": 1})
-    for variant in _BROADCAST_VARIANTS
-) + tuple(
-    replace(variant, label=f"{variant.label}_floored", elem_types=_INTEGER_TYPES)
-    for variant in _BROADCAST_VARIANTS
-    if variant.label in ("wide", "trailing_axis")
+_MOD_VARIANTS = (
+    tuple(
+        replace(variant, label=f"{variant.label}_fmod", attributes={"fmod": 1})
+        for variant in _BROADCAST_VARIANTS
+    )
+    + tuple(
+        replace(variant, label=f"{variant.label}_floored", elem_types=_INTEGER_TYPES)
+        for variant in _BROADCAST_VARIANTS
+        if variant.label in ("wide", "trailing_axis")
+    )
+    + tuple(
+        replace(
+            variant,
+            label=f"{variant.label}_floored",
+            elem_types=tuple(sorted(FLOAT_TYPES)),
+            versions=(28,),
+        )
+        for variant in _BROADCAST_VARIANTS
+        if variant.label in ("wide", "trailing_axis")
+    )
 )
 
 # BitShift's direction is a required attribute, so every shape carries one of the two.
