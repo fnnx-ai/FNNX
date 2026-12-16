@@ -648,9 +648,7 @@
       "disposition": "native-kernel"
     },
     "Unique": {
-      "disposition": "unsupported",
-      "reason": "data-dependent-shape",
-      "note": "Returns the distinct elements, so the extent of its result is a function of input values."
+      "disposition": "native-kernel"
     },
     "Unsqueeze": {
       "disposition": "native-kernel"
