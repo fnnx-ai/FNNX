@@ -220,6 +220,16 @@ def _range(context: NodeContext) -> NodeEmission:
     conversions = Conversions(context.prefix)
     legacy = context.since_version == 11
     if elem_type in HALF_TYPES or elem_type in FLOAT_TYPES:
+        if legacy and result.elem_count:
+            for index in range(len(inputs)):
+                bound = context.constant_input(index)
+                if bound is None:
+                    continue
+                value = float(bound.item())
+                if not value.is_integer() or abs(value) > 2**24:
+                    raise CompileError(
+                        f"{label} at revision 11 requires exact integer bounds and stride."
+                    )
         stash = TensorProto.FLOAT if legacy else context.int_attribute("stash_type")
         if stash not in FLOAT_TYPES:
             raise CompileError(f"{label} requires a float or double `stash_type`.")

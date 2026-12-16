@@ -142,3 +142,12 @@ def test_range_11_rejects_floating_recurrence(tmp_path: Path) -> None:
             limit=np.array(1, np.float32),
             delta=np.array(0.25, np.float32),
         )
+
+
+def test_legacy_range_rejects_known_fractional_bounds_before_emission(
+    tmp_path: Path,
+) -> None:
+    model = _model(T.DOUBLE, 4, version=11)
+    model.graph.initializer.append(helper.make_tensor("start", T.DOUBLE, [], [1.5]))
+    with pytest.raises(CompileError, match="exact integer"):
+        compile_onnx(model, tmp_path)
