@@ -32,6 +32,7 @@ from onnx import (
 )
 
 from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.onnx.folding import outer_scope_names
 from fnnx.extras.compilers.c.onnx.frontend import PreparedModel, prepare_model
 from fnnx.extras.compilers.c.onnx.kernels import TensorRef
 from fnnx.extras.compilers.c.onnx.loader import (
@@ -360,5 +361,6 @@ def _reachable(nodes: Sequence[NodeProto], wanted: set[str]) -> list[NodeProto]:
             continue
         kept.append(node)
         live |= {name for name in node.input if name}
+        live |= outer_scope_names(node)
     kept.reverse()
     return kept

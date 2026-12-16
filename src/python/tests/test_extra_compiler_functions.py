@@ -25,11 +25,13 @@ from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
 from fnnx.extras.compilers.c.onnx import codegen  # noqa: E402
+from fnnx.extras.compilers.c.onnx.folding import free_names  # noqa: E402
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model  # noqa: E402
 from fnnx.extras.compilers.c.onnx.functions import (  # noqa: E402
     Expansion,
     expand_function,
     function_body,
+    function_model,
 )
 from fnnx.extras.compilers.c.onnx.kernels import KERNELS  # noqa: E402
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel, resolve_opsets  # noqa: E402
@@ -461,3 +463,14 @@ def test_an_operand_the_graph_fixes_reaches_the_body(tmp_path):
     expected = ReferenceEvaluator(model).run(None, feeds)
     assert isinstance(expected, list)
     np.testing.assert_array_equal(outputs["y"], expected[0])
+
+
+def test_function_body_retains_external_captures_of_nested_branches() -> None:
+    node = helper.make_node("AffineGrid", ["values", "target"], ["result"])
+    types = [
+        helper.make_tensor_type_proto(TensorProto.FLOAT, [3, 2, 3]),
+        helper.make_tensor_type_proto(TensorProto.INT64, [4]),
+    ]
+    built = function_model(node, "", 20, types)
+    assert built is not None
+    assert not free_names(built.model.graph)
