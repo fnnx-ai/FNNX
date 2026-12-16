@@ -37,6 +37,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
 from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
 from fnnx.extras.compilers.c.onnx.loop import plan_loop
 from fnnx.extras.compilers.c.onnx.map_kernels import map_kernel
+from fnnx.extras.compilers.c.onnx.native_scan import plan_scan
 from fnnx.extras.compilers.c.onnx.registry import KernelSpec
 from fnnx.extras.compilers.c.onnx.runtime_dims import RuntimeDim, ShapeTerm
 from fnnx.extras.compilers.c.onnx.sequence_views import (
@@ -700,7 +701,7 @@ class _ProgramBuilder:
                 )
             self._emit_optional(node, _bound(inputs[0]), _bound(outputs[0]), label)
             return
-        if domain == "" and node.op_type == "Loop":
+        if domain == "" and node.op_type in {"Loop", "Scan"}:
             self._emit_loop(node, inputs, tuple(_bound(out) for out in outputs), label)
             return
         if domain == "" and node.op_type == "If":
@@ -998,11 +999,21 @@ class _ProgramBuilder:
     ) -> None:
         if self.depth >= MAX_EXPANSION_DEPTH:
             raise CompileError(f"Node `{label}`: too many nested control-flow bodies.")
-        graph = node.attribute[0].g
+        if node.op_type == "Scan":
+            graph, plan = plan_scan(
+                node,
+                self.prepared.opsets[""],
+                tuple(_bound(t) for t in inputs),
+                outputs,
+                self.names,
+                self.scope.prefix,
+            )
+        else:
+            graph = node.attribute[0].g
+            plan = plan_loop(inputs, outputs, self.names, self.scope.prefix)
         captures = tuple(
             _bound(self._read_ref(name, label)) for name in sorted(free_names(graph))
         )
-        plan = plan_loop(inputs, outputs, self.names, self.scope.prefix)
         for ref in plan.scratch:
             self.scratch.append(
                 StaticBuffer(ref.name, ref.expr, ref.elem_type, ref.shape, None)
@@ -1024,7 +1035,9 @@ class _ProgramBuilder:
                 expansion, (*plan.arguments, *captures), plan.results, label
             )
         except CompileError as error:
-            raise CompileError(f"Node `{label}`, Loop body: {error}") from error
+            raise CompileError(
+                f"Node `{label}`, {node.op_type} body: {error}"
+            ) from error
         self._emit(plan.after, label)
         self.buffer_uses.append(pinned)
 

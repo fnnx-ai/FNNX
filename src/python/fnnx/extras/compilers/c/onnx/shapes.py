@@ -478,23 +478,55 @@ def _resolve_constant_outputs(graph: GraphProto) -> None:
         value = values.get(entry.name)
         if value is None or entry.type.WhichOneof("value") not in (None, "tensor_type"):
             continue
-        tensor = entry.type.tensor_type
-        if tensor.elem_type not in (0, value.data_type) or (
+        _resolve_alias(entry, value.data_type, tuple(value.dims), "initializer")
+
+
+def _resolve_alias(
+    entry: ValueInfoProto, dtype: int, shape: tuple[int, ...], source: str
+) -> bool:
+    tensor = entry.type.tensor_type
+    if (
+        entry.type.WhichOneof("value") not in (None, "tensor_type")
+        or tensor.elem_type not in (0, dtype)
+        or (
             tensor.HasField("shape")
             and (
-                len(tensor.shape.dim) != len(value.dims)
+                len(tensor.shape.dim) != len(shape)
                 or any(
                     dim.HasField("dim_value") and dim.dim_value != size
-                    for dim, size in zip(tensor.shape.dim, value.dims, strict=True)
+                    for dim, size in zip(tensor.shape.dim, shape, strict=True)
                 )
             )
-        ):
-            raise CompileError(
-                f"Output `{entry.name}` conflicts with its initializer layout."
-            )
-        entry.type.CopyFrom(
-            helper.make_tensor_type_proto(value.data_type, list(value.dims))
         )
+    ):
+        raise CompileError(f"Output `{entry.name}` conflicts with its {source} layout.")
+    if static_shape(entry.type) == shape and tensor.elem_type == dtype:
+        return False
+    entry.type.CopyFrom(helper.make_tensor_type_proto(dtype, list(shape)))
+    return True
+
+
+def _resolve_scan_aliases(graph: GraphProto) -> bool:
+    # ONNX can leave a body result symbolic even after it has resolved the
+    # identical input. The output must then use that exact input layout.
+    changed = False
+    for node in graph.node:
+        if node.op_type != "Scan" or normalize_domain(node.domain):
+            continue
+        for attr in node.attribute:
+            if attr.name != "body" or attr.type != AttributeProto.GRAPH:
+                continue
+            body = attr.g
+            changed |= _resolve_scan_aliases(body)
+            inputs = {v.name: v.type for v in body.input}
+            for entry in body.output:
+                source = inputs.get(entry.name)
+                shape = static_shape(source)
+                if source is not None and shape is not None:
+                    changed |= _resolve_alias(
+                        entry, source.tensor_type.elem_type, shape, "Scan input"
+                    )
+    return changed
 
 
 def _infer_dropout_masks(graph: GraphProto) -> bool:
@@ -527,7 +559,13 @@ def _fill_underived_shapes(graph: GraphProto) -> bool:
     preserved = _propagate_preserved_shapes(graph)
     propagated = _constrain_pointwise_shapes(graph)
     checked = _constrain_checked_shapes(graph)
-    return _infer_ml_types(graph) or preserved or checked or propagated
+    return (
+        _resolve_scan_aliases(graph)
+        or _infer_ml_types(graph)
+        or preserved
+        or checked
+        or propagated
+    )
 
 
 def _constrain_pointwise_shapes(graph: GraphProto) -> bool:

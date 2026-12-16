@@ -101,6 +101,7 @@ _STORAGE_OPS = frozenset(
         "QLinearMatMul",
         "QuantizeLinear",
         "Reshape",
+        "Scan",
         "Shape",
         "Size",
         "Slice",

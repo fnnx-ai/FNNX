@@ -144,13 +144,26 @@ def _verify_node(
             )
         return
     if node.op_type == "Scan":
-        raise CompileError(
-            f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
-            "op `Scan`, which requires equal nonempty static scan lengths, "
-            "no variable sequence lengths and a deterministic body with valid captures and no subgraphs. "
-            "Unrolling per graph is limited to "
-            f"{MAX_SCAN_NODES} generated nodes and {MAX_SCAN_BODY_BYTES} bytes of copied body nodes."
-        )
+        bodies = [a.g for a in node.attribute if a.name == "body"]
+        if (
+            not node.input
+            or not node.output
+            or len(bodies) != 1
+            or len(bodies[0].input) != len(node.input)
+            or len(bodies[0].output) != len(node.output)
+            or any(n.op_type in NONDETERMINISTIC_OPS for n in bodies[0].node)
+            or any(
+                static_shape(types.get(name)) is None
+                for name in (*node.input, *node.output)
+            )
+        ):
+            raise CompileError(
+                f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
+                "op `Scan`, which requires a deterministic body with fixed tensor layouts. "
+                "Scan-8 additionally requires fixed nonempty batches without sequence lengths "
+                f"and is limited to {MAX_SCAN_NODES} generated nodes and {MAX_SCAN_BODY_BYTES} copied bytes."
+            )
+        return
     if node.op_type == "Loop":
         if (
             len(node.input) < 2

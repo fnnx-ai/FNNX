@@ -401,6 +401,7 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
         # element has the same shape and numpy could stack it as one tensor.
         if node.op_type in NONDETERMINISTIC_OPS or node.op_type in {
             "Loop",
+            "Scan",
             "Optional",
             "SequenceConstruct",
             "SequenceEmpty",
@@ -414,13 +415,6 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
         # Older ONNX evaluators wrap every coordinate in circular mode.
         if node.op_type == "TensorScatter" and any(
             a.name == "mode" and a.s == b"circular" for a in node.attribute
-        ):
-            return True
-        # The evaluator slices and stacks on axis zero even when a mix of
-        # negative and zero axes passes its validation. Use explicit unrolling.
-        if node.op_type == "Scan" and any(
-            a.name in {"scan_input_axes", "scan_output_axes"} and any(a.ints)
-            for a in node.attribute
         ):
             return True
     return any(

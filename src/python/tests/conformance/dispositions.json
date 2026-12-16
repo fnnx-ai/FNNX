@@ -486,7 +486,7 @@
     },
     "Scan": {
       "disposition": "folding-or-graph-pass",
-      "note": "The compiler unrolls bounded deterministic scans with static body shapes and invariant state layouts within its expansion limits."
+      "note": "The graph emitter iterates over fixed tensor slices with checked state layouts for Scan-9 and later. Short fixed-batch Scan-8 graphs use bounded unrolling."
     },
     "Scatter": {
       "disposition": "native-kernel"

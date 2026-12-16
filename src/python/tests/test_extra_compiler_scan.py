@@ -116,13 +116,21 @@ def test_state_only_scalar_scan(tmp_path: Path) -> None:
     np.testing.assert_array_equal(actual, expected)
 
 
-@pytest.mark.parametrize("length", [0, 1_000_000])
-def test_unsupported_scan_length_produces_no_artifact(
-    tmp_path: Path, length: int
-) -> None:
-    with pytest.raises(CompileError, match="Scan"):
-        compile_onnx(_scalar_scan(length), tmp_path)
-    assert not list(tmp_path.iterdir())
+def test_zero_and_long_scans_keep_one_fixed_size_body(tmp_path: Path) -> None:
+    sizes = []
+    for length in (0, 2, 1_000_000):
+        result = compile_onnx(_scalar_scan(length), tmp_path / str(length))
+        header = result.header_path.read_text()
+        assert header.count(" fold_scan_index = 0;") == 1
+        assert result.report["memory"]["arena_bytes"] == 4
+        sizes.append(len(header))
+        feeds = {
+            "init": np.array(3, dtype=np.float32),
+            "x": np.arange(length, dtype=np.float32),
+        }
+        # The recurrence subtracts and restores the initial value on each pair.
+        np.testing.assert_array_equal(result.load().run(feeds)["y"], 3 + length // 2)
+    assert max(sizes) - min(sizes) < 256
 
 
 def test_scan_rejects_a_growing_state(tmp_path: Path) -> None:
@@ -226,26 +234,32 @@ def test_scan_temporary_cannot_fill_in_for_a_missing_capture(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize("cap", ["MAX_SCAN_NODES", "MAX_SCAN_BODY_BYTES"])
-def test_scans_share_one_expansion_budget(
+def test_legacy_scans_share_one_expansion_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap: str
 ) -> None:
     from fnnx.extras.compilers.c.onnx import scan
 
     model = _scalar_scan(3)
+    model.opset_import[0].version = 8
+    model.graph.node[0].input.insert(0, "")
+    model.graph.input[0].CopyFrom(_float("init", 1))
+    model.graph.input[1].CopyFrom(_float("x", 1, 3))
+    model.graph.output[0].CopyFrom(_float("y", 1))
     second = model.graph.node.add()
     second.CopyFrom(model.graph.node[0])
-    second.input[0] = "y"
+    second.input[1] = "y"
     second.output[0] = "z"
-    model.graph.output.append(_float("z"))
+    model.graph.output.append(_float("z", 1))
     body = next(a.g for a in second.attribute if a.name == "body")
-    cost = 7 if cap == "MAX_SCAN_NODES" else 3 * body.node[0].ByteSize()
+    # Seven step/state nodes, two batch gathers, unsqueeze and concat.
+    cost = 11 if cap == "MAX_SCAN_NODES" else 3 * body.node[0].ByteSize()
     monkeypatch.setattr(scan, cap, 2 * cost - 1)
     with pytest.raises(CompileError, match="Scan"):
         compile_onnx(model, tmp_path / "over")
     monkeypatch.setattr(scan, cap, 2 * cost)
     compiled = compile_onnx(model, tmp_path / "exact").load()
     inputs = {
-        "init": np.array(3, dtype=np.float32),
-        "x": np.arange(3, dtype=np.float32),
+        "init": np.array([3], dtype=np.float32),
+        "x": np.arange(3, dtype=np.float32)[None, :],
     }
     np.testing.assert_array_equal(compiled.run(inputs)["z"], inputs["init"])
