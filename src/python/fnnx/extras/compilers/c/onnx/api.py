@@ -21,7 +21,11 @@ from fnnx.extras.compilers.c.onnx.memory import plan_memory
 from fnnx.extras.compilers.c.onnx.runtime_dims import ShapeTerm, resolve_runtime_dims
 from fnnx.extras.compilers.c.onnx.specialize import specialize
 from fnnx.extras.compilers.c.result import CompileResult
-from fnnx.extras.compilers.c.sequence_view import SequencePart, SequenceView
+from fnnx.extras.compilers.c.sequence_view import (
+    SequencePart,
+    SequenceView,
+    SequenceBuffer,
+)
 
 COMPILER = "fnnx.extras.compilers.c"
 
@@ -199,6 +203,14 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
             item_shape=tensor.view.shape,
             optional_sequence=tensor.view.optional,
         )
+        if tensor.view.singleton:
+            report["sequence_singleton"] = True
+        if tensor.view.needs_storage:
+            report.update(
+                c_type="fnnx_sequence_buffer",
+                bytes=ctypes.sizeof(SequenceBuffer),
+                sequence_buffer=True,
+            )
     if tensor.nullable:
         report["nullable"] = True
     if tensor.sequence_axis is not None:

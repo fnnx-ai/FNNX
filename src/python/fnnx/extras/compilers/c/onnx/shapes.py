@@ -310,10 +310,33 @@ def bind_dims(model: ModelProto, dim_bindings: Mapping[str, int]) -> dict[str, i
     graph = model.graph
     initializer_names = {initializer.name for initializer in graph.initializer}
     applied: dict[str, int] = {}
+    mapped = {
+        name
+        for node in graph.node
+        if not normalize_domain(node.domain) and node.op_type == "SequenceMap"
+        for name in node.input
+    }
+    mapped.difference_update(
+        name
+        for node in graph.node
+        if normalize_domain(node.domain) or node.op_type != "SequenceMap"
+        for name in node.input
+    )
     for value_info in graph.input:
         if value_info.name in initializer_names:
             continue
+        value = value_info.type
+        if value.HasField("optional_type"):
+            value = value.optional_type.elem_type
+        if value.HasField("sequence_type"):
+            for dim in _shape_dims(value.sequence_type.elem_type):
+                if dim.dim_param in dim_bindings:
+                    _bind_dim(dim, dim_bindings, applied)
         for dim in _dims(value_info):
+            # A map takes a view of each tensor and validates its rank and extents
+            # on every call. It does not allocate a default-sized input.
+            if value_info.name in mapped and dim.dim_param not in dim_bindings:
+                continue
             _bind_dim(dim, dim_bindings, applied)
 
     bound_inputs = {value_info.name: value_info.type for value_info in graph.input}

@@ -84,3 +84,39 @@ def unpack_sequence(data: np.ndarray, dtype: np.dtype[Any]) -> list[np.ndarray] 
         else:
             outputs.extend(_read_item(part.repeat, dtype) for _ in range(part.count))
     return outputs
+
+
+class SequenceBuffer(ctypes.Structure):
+    _fields_ = [
+        ("items", ctypes.c_void_p),
+        ("shapes", ctypes.c_void_p),
+        ("data", ctypes.c_void_p),
+        ("item_capacity", ctypes.c_size_t),
+        ("shape_capacity", ctypes.c_size_t),
+        ("element_capacity", ctypes.c_size_t),
+        ("count", ctypes.c_size_t),
+        ("dims", ctypes.c_size_t),
+        ("elements", ctypes.c_size_t),
+    ]
+
+
+def size_sequence(data: np.ndarray, dtype: np.dtype[Any], owners: list[Any]) -> None:
+    buffer = SequenceBuffer.from_address(data.ctypes.data)
+    items = (TensorView * max(1, buffer.count))()
+    shapes = np.empty(buffer.dims, dtype=np.int64)
+    values = np.empty(buffer.elements, dtype=dtype)
+    owners.extend((items, shapes, values))
+    buffer.items = ctypes.addressof(items)
+    buffer.shapes = shapes.ctypes.data
+    buffer.data = values.ctypes.data
+    buffer.item_capacity = buffer.count
+    buffer.shape_capacity = buffer.dims
+    buffer.element_capacity = buffer.elements
+
+
+def unpack_buffer(data: np.ndarray, dtype: np.dtype[Any]) -> list[np.ndarray]:
+    buffer = SequenceBuffer.from_address(data.ctypes.data)
+    if buffer.count > buffer.item_capacity:
+        raise HarnessError("The returned tensor sequence exceeds its capacity.")
+    items = (TensorView * buffer.count).from_address(buffer.items)
+    return [_read_item(item, dtype) for item in items]

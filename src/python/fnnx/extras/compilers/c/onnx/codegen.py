@@ -36,6 +36,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
 )
 from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
 from fnnx.extras.compilers.c.onnx.loop import plan_loop
+from fnnx.extras.compilers.c.onnx.map_kernels import map_kernel
 from fnnx.extras.compilers.c.onnx.registry import KernelSpec
 from fnnx.extras.compilers.c.onnx.runtime_dims import RuntimeDim, ShapeTerm
 from fnnx.extras.compilers.c.onnx.sequence_views import (
@@ -588,6 +589,13 @@ class _ProgramBuilder:
             self._emit_construct(inputs, _bound(outputs[0]), label)
             return
         if node.input and node.input[0] in self.prepared.views:
+            if node.op_type == "SequenceMap":
+                self._emit_map(
+                    tuple(_bound(t) for t in inputs),
+                    tuple(_bound(t) for t in outputs),
+                    label,
+                )
+                return
             self._emit_view(node, inputs, _bound(outputs[0]), label)
             return
         if any(ref is not None and ref.nullable for ref in inputs):
@@ -656,6 +664,48 @@ class _ProgramBuilder:
                 ),
                 label,
             )
+
+    def _emit_map(
+        self, inputs: tuple[TensorRef, ...], outputs: tuple[TensorRef, ...], label: str
+    ) -> None:
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        count = f"{inputs[0].expr}->count"
+        views = self.prepared.views
+        self.referenced.update(t.expr for t in (*inputs, *outputs))
+        for ref in inputs[1:]:
+            if not views[ref.name].singleton:
+                self._emit(
+                    (f"if ({ref.expr}->count != {count}) return {status};",), label
+                )
+        for out in outputs:
+            target = views[out.name]
+            action = target.action
+            assert action is not None
+            args = tuple(inputs[i] for i in action.operands)
+            specs = tuple(views[t.name] for t in args)
+            if action.op == "Identity":
+                if specs[0].singleton:
+                    self._emit(
+                        (
+                            f"if (!{out.expr}) return {status};",
+                            f"{out.expr}->items = NULL;",
+                            f"{out.expr}->count = {count};",
+                            f"{out.expr}->repeat = {args[0].expr}->items[0];",
+                            f"{out.expr}->present = 1;",
+                        ),
+                        label,
+                    )
+                else:
+                    self._emit(
+                        transfer_sequence(args[0].expr, out.expr, True, status), label
+                    )
+            else:
+                symbol = self._storage_symbol("map", out.name)
+                self.functions[symbol] = CFunction(
+                    symbol, map_kernel(symbol, target, specs)
+                )
+                params = ", ".join((out.expr, count, *(t.expr for t in args)))
+                self._emit((f"if ({symbol}({params})) return {status};",), label)
 
     def _emit_view(
         self,

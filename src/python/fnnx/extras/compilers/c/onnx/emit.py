@@ -83,6 +83,7 @@ def sanitize_identifier(name: str, *, fallback: str) -> str:
         "fnnx_tensor_view",
         "fnnx_sequence_view",
         "fnnx_sequence_part",
+        "fnnx_sequence_buffer",
     }:
         cleaned = f"{cleaned}_"
     return cleaned

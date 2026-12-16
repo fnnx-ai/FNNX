@@ -16,11 +16,23 @@ from fnnx.extras.compilers.c.onnx.shapes import static_shape, tensor_types
 
 
 @dataclass(frozen=True)
+class MapAction:
+    op: str
+    operands: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class SequenceViewSpec:
     dtype: int
     shape: tuple[int | None, ...] | None
     optional: bool
     parts: int = 0
+    singleton: bool = False
+    action: MapAction | None = None
+
+    @property
+    def needs_storage(self) -> bool:
+        return self.action is not None and self.action.op != "Identity"
 
 
 def _sequence(value: TypeProto, parts: int = 0) -> SequenceViewSpec | None:
@@ -195,6 +207,100 @@ def verify_branch_view(outer: SequenceViewSpec, branch: SequenceViewSpec) -> Non
         raise CompileError("If branch cannot guarantee the required item shape.")
 
 
+def _tensor_item(value: TypeProto) -> SequenceViewSpec:
+    if not value.HasField("tensor_type"):
+        raise CompileError("SequenceMap body requires tensor arguments.")
+    wrapper = TypeProto()
+    wrapper.sequence_type.elem_type.CopyFrom(value)
+    spec = _sequence(wrapper)
+    assert spec is not None
+    return spec
+
+
+def _plan_map(
+    node: NodeProto,
+    graph: GraphProto,
+    types: dict[str, TypeProto],
+    views: dict[str, SequenceViewSpec],
+    terminal: set[str],
+) -> None:
+    if len(node.attribute) != 1 or node.attribute[0].name != "body":
+        raise CompileError("SequenceMap requires a body.")
+    body = node.attribute[0].g
+    if (
+        len(body.input) != len(node.input)
+        or len(body.output) != len(node.output)
+        or not node.input
+        or not node.output
+        or not set(node.output) <= terminal
+        or body.initializer
+        or body.sparse_initializer
+    ):
+        raise CompileError("SequenceMap requires a terminal stateless body.")
+    inputs = {v.name for v in graph.input}
+    for i, (entry, name) in enumerate(zip(body.input, node.input, strict=True)):
+        if name not in inputs:
+            raise CompileError("SequenceMap operands require input views.")
+        view = views.get(name)
+        if view is None:
+            view = replace(_tensor_item(types[name]), singleton=True)
+        arg = _tensor_item(entry.type)
+        if view.optional or (i == 0 and view.singleton) or arg.dtype != view.dtype:
+            raise CompileError("Invalid SequenceMap operand.")
+        if view.singleton and (
+            any(
+                other.op_type != "SequenceMap"
+                and name in (*other.input, *outer_scope_names(other))
+                for other in graph.node
+            )
+            or any(output.name == name for output in graph.output)
+        ):
+            raise CompileError("A mapped tensor view must be exclusive to SequenceMap.")
+        views[name] = replace(view, shape=_merge_shapes(view.shape, arg.shape))
+    aliases = {entry.name: i for i, entry in enumerate(body.input)}
+    actions = {
+        entry.name: MapAction("Identity", (i,)) for i, entry in enumerate(body.input)
+    }
+    for step in body.node:
+        op = step.op_type
+        if (
+            normalize_domain(step.domain)
+            or step.attribute
+            or len(step.output) != 1
+            or op not in {"Identity", "Shape", "Add", "Sub", "Mul", "Div"}
+            or len(step.input) != (1 if op in {"Identity", "Shape"} else 2)
+            or any(key not in aliases for key in step.input)
+            or step.output[0] in actions
+        ):
+            raise CompileError(f"Unsupported SequenceMap operation `{op}`.")
+        indices = tuple(aliases[key] for key in step.input)
+        actions[step.output[0]] = MapAction(op, indices)
+        if op == "Identity":
+            aliases[step.output[0]] = indices[0]
+    for entry, name in zip(body.output, node.output, strict=True):
+        action = actions.get(entry.name)
+        target = _sequence(types[name], 1)
+        if action is None or target is None or target.optional:
+            raise CompileError("SequenceMap must return tensor sequences.")
+        result = _tensor_item(entry.type)
+        shape = _merge_shapes(target.shape, result.shape)
+        operands = tuple(node.input[index] for index in action.operands)
+        dtype = views[operands[0]].dtype
+        if action.op == "Identity":
+            first = views[operands[0]]
+            views[operands[0]] = replace(first, shape=_merge_shapes(first.shape, shape))
+        elif action.op == "Shape":
+            dtype = TensorProto.INT64
+            shape = _merge_shapes(shape, (None,))
+        elif dtype not in (TensorProto.FLOAT, TensorProto.DOUBLE) or any(
+            views[key].dtype != dtype for key in operands
+        ):
+            raise CompileError("Mapped arithmetic requires matching floating types.")
+        if target.dtype != dtype or result.dtype != dtype:
+            raise CompileError("SequenceMap output has the wrong element type.")
+        views[name] = replace(target, shape=shape, action=action)
+
+
 def borrowed_views(graph: GraphProto, opset: int) -> dict[str, SequenceViewSpec]:
     inputs = {
         entry.name: spec
@@ -216,6 +322,13 @@ def borrowed_views(graph: GraphProto, opset: int) -> dict[str, SequenceViewSpec]
     for node in graph.node:
         sources = inputs.keys() & {*node.input, *outer_scope_names(node)}
         if not sources:
+            continue
+        if (
+            node.op_type == "SequenceMap"
+            and not normalize_domain(node.domain)
+            and opset >= 17
+        ):
+            _plan_map(node, graph, types, views, outputs - consumed)
             continue
         name = next(iter(sources))
         source = views[name]
@@ -277,6 +390,7 @@ def borrowed_views(graph: GraphProto, opset: int) -> dict[str, SequenceViewSpec]
 
 
 def sequence_guard(symbol: str, spec: SequenceViewSpec) -> str:
+    singleton = "if (view->count != 1) return 1;" if spec.singleton else ""
     tests = []
     if spec.shape is not None:
         tests.append(f"item->rank != {len(spec.shape)}u")
@@ -290,6 +404,7 @@ def sequence_guard(symbol: str, spec: SequenceViewSpec) -> str:
 {{
     size_t i;
     if (!view) return {int(not spec.optional)};
+    {singleton}
     if ((view->count && !view->items) || view->count > SIZE_MAX / sizeof(*view->items)) return 1;
     for (i = 0; i < view->count; ++i) {{
         const fnnx_tensor_view* item = view->items + i;

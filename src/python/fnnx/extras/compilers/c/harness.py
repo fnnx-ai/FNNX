@@ -36,7 +36,10 @@ if find_spec("numpy") is None:
 import numpy  # noqa: E402
 
 from fnnx.extras.compilers.c.sequence_view import (
+    SequenceBuffer,
     SequencePart,
+    size_sequence,
+    unpack_buffer,
     pack_sequence,
     unpack_sequence,
 )  # noqa: E402
@@ -110,6 +113,8 @@ class TensorSpec:
     axes: tuple[tuple[str | None, int], ...] = ()
     length_axis: int | None = None
     sequence_parts: int | None = None
+    sequence_buffer: bool = False
+    sequence_singleton: bool = False
     string_parts: int = 1
     string_buffer: bool = False
     nullable: bool = False
@@ -279,6 +284,11 @@ class _Entrypoint:
                 item.data = ctypes.addressof(payload)
                 item.capacity = item.required
             status = self.call(*parameters)
+        mapped = [spec for spec in self.outputs if spec.sequence_buffer]
+        if not status and mapped:
+            for spec in mapped:
+                size_sequence(results[spec.name], spec.dtype, owners)
+            status = self.call(*parameters)
         if status != 0:
             raise HarnessError(
                 f"{self.label}: `{self.symbol}` returned status {status}."
@@ -298,6 +308,9 @@ class _Entrypoint:
         outputs: dict[str, numpy.ndarray | list[numpy.ndarray] | None] = {}
         for spec in self.outputs:
             data = results[spec.name]
+            if spec.sequence_buffer:
+                outputs[spec.name] = unpack_buffer(data, spec.dtype)
+                continue
             if spec.sequence_parts is not None:
                 outputs[spec.name] = unpack_sequence(data, spec.dtype)
                 continue
@@ -387,7 +400,12 @@ class _Entrypoint:
         if spec.nullable and value is None:
             return None
         if spec.sequence_parts is not None:
-            return pack_sequence(spec.name, value, spec.dtype, owners)
+            return pack_sequence(
+                spec.name,
+                [value] if spec.sequence_singleton else value,
+                spec.dtype,
+                owners,
+            )
         array = _input_array(spec, value)
         if array.dtype != spec.dtype:
             raise HarnessError(
@@ -407,6 +425,8 @@ class _Entrypoint:
 
 def _output_buffer(spec: TensorSpec, dims: Mapping[str, int]) -> numpy.ndarray:
     shape = spec.shape_at(dims)
+    if spec.sequence_buffer:
+        return numpy.zeros(shape, dtype=SequenceBuffer)
     if spec.sequence_parts is not None:
         return numpy.zeros(shape, dtype=SequencePart)
     if spec.dtype.hasobject:
@@ -478,6 +498,8 @@ def _tensor_specs(
             sequence_axis=description.get("sequence_axis"),
             sequence_keepdims=description.get("sequence_keepdims", True),
             sequence_parts=description.get("sequence_parts"),
+            sequence_buffer=description.get("sequence_buffer", False),
+            sequence_singleton=description.get("sequence_singleton", False),
             string_parts=description.get("string_parts", 1),
             string_buffer="string_buffer_parameter" in description,
         )

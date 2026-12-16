@@ -106,6 +106,19 @@ def _sequence_declarations(program: Program) -> list[str]:
         "    int present;",
         "} fnnx_sequence_part;",
         "#endif",
+        "#ifndef FNNX_SEQUENCE_BUFFER_DEFINED",
+        "#define FNNX_SEQUENCE_BUFFER_DEFINED",
+        "/* Zero all fields to query count, dims and elements. Then supply",
+        " * items[count], shapes[dims] and data[elements] of the output dtype",
+        " * with capacities in their respective units, and run again. */",
+        "typedef struct {",
+        "    fnnx_tensor_view* items;",
+        "    int64_t* shapes;",
+        "    void* data;",
+        "    size_t item_capacity, shape_capacity, element_capacity;",
+        "    size_t count, dims, elements;",
+        "} fnnx_sequence_buffer;",
+        "#endif",
         "",
     ]
 
@@ -398,6 +411,8 @@ def _tensor_label(tensor: IOTensor) -> str:
             if dims is None
             else ", ".join("?" if x is None else str(x) for x in dims)
         )
+        if tensor.view.singleton:
+            return f"one {numpy_dtype_name(tensor.elem_type)}[{shape}] tensor in a sequence view of count 1"
         prefix = "optional " if tensor.view.optional else ""
         return f"{prefix}sequence of {numpy_dtype_name(tensor.elem_type)}[{shape}]"
     if not tensor.runtime_shape:
@@ -594,7 +609,9 @@ def _signature(
         for tensor in inputs
     ]
     parameters += [
-        f"{'fnnx_sequence_part' if tensor.view else c_type(tensor.elem_type)}* {tensor.c_name}"
+        f"fnnx_sequence_buffer* {tensor.c_name}"
+        if tensor.view and tensor.view.needs_storage
+        else f"{'fnnx_sequence_part' if tensor.view else c_type(tensor.elem_type)}* {tensor.c_name}"
         for tensor in outputs
     ]
     parameters += [
