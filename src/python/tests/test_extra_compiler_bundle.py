@@ -29,7 +29,8 @@ kernels = pytest.importorskip("fnnx.extras.compilers.c.onnx.kernels")
 
 from fnnx.extras.compilers.c import compile_bundle  # noqa: E402
 from fnnx.runtime import Runtime  # noqa: E402
-from onnx import TensorProto, helper  # noqa: E402
+from numpy.typing import NDArray  # noqa: E402
+from onnx import ModelProto, TensorProto, helper  # noqa: E402
 from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 OPSET = 21
@@ -84,7 +85,7 @@ class _Node:
     opset: int = OPSET
 
 
-def _affine_model(weight: np.ndarray, bias: float, *, name: str):
+def _affine_model(weight: NDArray[Any], bias: float, *, name: str) -> ModelProto:
     """`y = x * weight + bias` over a symbolic batch, with weights of its own."""
     width = int(weight.size)
     return helper.make_model(
@@ -341,6 +342,7 @@ def test_a_node_entrypoint_computes_what_the_node_computes(tmp_path):
     outputs = compiled.run_node("linreg", feeds)
 
     expected = ReferenceEvaluator(model).run(None, feeds)
+    assert isinstance(expected, list)
     _assert_matches(outputs, {"variable": expected[0]})
 
 
