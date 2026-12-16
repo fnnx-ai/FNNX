@@ -23,6 +23,7 @@ from onnx.external_data_helper import (
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import STORAGE_TYPES, element_bits
+from fnnx.extras.compilers.c.onnx.equation import split_equation, split_term
 
 STANDARD_DOMAIN = ""
 ML_DOMAIN = "ai.onnx.ml"
@@ -108,6 +109,7 @@ def load_model(
         )
     _embed_external_data(model, data_dir)
     _validate_packed_tensors(model)
+    _validate_equations(model)
     model = _inline_preview_attention(model)
     if any(i.domain == OPTIMIZER_DOMAIN for i in model.opset_import):
         from fnnx.extras.compilers.c.onnx.gradients import lower_gradients
@@ -190,13 +192,9 @@ def _model_domains(model: ModelProto) -> tuple[str, ...]:
     return (*SUPPORTED_DOMAINS, OPTIMIZER_DOMAIN)
 
 
-def _remove_unused_foreign_imports(model: ModelProto) -> None:
-    # Exporters may retain a source domain after expanding every call into
-    # standard nodes. Inspect nested graphs and local functions before removal.
+def _model_nodes(model: ModelProto) -> Iterable[NodeProto]:
     pending = list(model.graph.node)
-    domains = set()
     for function in model.functions:
-        domains.add(normalize_domain(function.domain))
         pending.extend(function.node)
         pending.extend(_attribute_nodes(function.attribute_proto))
     for training in model.training_info:
@@ -204,8 +202,28 @@ def _remove_unused_foreign_imports(model: ModelProto) -> None:
         pending.extend(training.algorithm.node)
     while pending:
         node = pending.pop()
-        domains.add(normalize_domain(node.domain))
+        yield node
         pending.extend(_attribute_nodes(node.attribute))
+
+
+def _validate_equations(model: ModelProto) -> None:
+    # ONNX 1.23 shape inference can fail to advance past malformed Einsum tokens.
+    for node in _model_nodes(model):
+        if node.op_type != "Einsum" or normalize_domain(node.domain) != STANDARD_DOMAIN:
+            continue
+        label = node.name or "<unnamed Einsum>"
+        for attr in node.attribute:
+            if attr.name != "equation" or attr.ref_attr_name:
+                continue
+            text, inputs, _ = split_equation(label, attr.s)
+            for term in inputs:
+                split_term(label, term)
+            attr.s = text.encode("ascii")
+
+
+def _remove_unused_foreign_imports(model: ModelProto) -> None:
+    domains = {normalize_domain(n.domain) for n in _model_nodes(model)}
+    domains.update(normalize_domain(f.domain) for f in model.functions)
     allowed = _model_domains(model)
     unsupported = domains.difference(allowed)
     if unsupported:

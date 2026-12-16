@@ -127,3 +127,22 @@ def test_selections_copy_storage_bits_and_validate_lengths(
                 time_axis=1,
                 batch_axis=0,
             )
+
+
+@pytest.mark.parametrize(
+    "equation", ["i1,j->ij", "i,j->i1", "i->i->i", "i..->i", "i...j...->i"]
+)
+def test_malformed_einsum_rejected_before_shape_inference(equation: str) -> None:
+    from fnnx.extras.compilers.c import CompileError
+    from fnnx.extras.compilers.c.onnx.loader import load_model
+
+    node = helper.make_node(
+        "Einsum", ["x", "y"], ["z"], equation=equation, name="contract"
+    )
+    body = helper.make_graph([node], "body", [], [])
+    branch = helper.make_node(
+        "If", ["condition"], ["out"], then_branch=body, else_branch=body
+    )
+    model = helper.make_model(helper.make_graph([branch], "outer", [], []))
+    with pytest.raises(CompileError, match="contract"):
+        load_model(model)
