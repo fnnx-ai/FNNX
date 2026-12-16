@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator, Mapping
 from functools import lru_cache
 
@@ -16,7 +17,7 @@ from onnx import (
     TypeProto,
     helper,
 )
-from onnx.numpy_helper import from_array
+from onnx.numpy_helper import from_array, to_array
 from onnx.reference import ReferenceEvaluator
 
 # The evaluator's versioned implementation classes are the mechanical record of where it
@@ -78,6 +79,15 @@ def evaluator_is_version_faithful(
     implemented = _implemented_revisions(normalized, op_type)
     if implemented and revision in implemented:
         return True
+    # ConstantOfShape-9 through -25 differ only in which fill element types
+    # they admit. Each applies the same one-element broadcast and float32 default.
+    if (
+        normalized == STANDARD_DOMAIN
+        and op_type == "ConstantOfShape"
+        and revision in (9, 20, 21, 23, 24, 25)
+        and _latest_revision(normalized, op_type) in (9, 20, 21, 23, 24, 25)
+    ):
+        return True
     newest = max(implemented) if implemented else _latest_revision(normalized, op_type)
     return newest is not None and revision >= newest
 
@@ -96,8 +106,12 @@ def fold_constants(model: ModelProto, opsets: Mapping[str, int]) -> int:
     folded: list[TensorProto] = []
 
     for node in graph.node:
-        inputs = _constant_inputs(node, constants, types, opsets)
-        results = None if inputs is None else _evaluate(node, inputs, opsets)
+        result = _static_value(node, constants, types, opsets)
+        if result is None:
+            inputs = _constant_inputs(node, constants, opsets)
+            results = None if inputs is None else _evaluate(node, inputs, opsets)
+        else:
+            results = [result]
         if results is None:
             kept.append(node)
             continue
@@ -138,7 +152,6 @@ def prune_stale_value_info(graph: GraphProto) -> None:
 def _constant_inputs(
     node: NodeProto,
     constants: Mapping[str, TensorProto],
-    types: Mapping[str, TypeProto],
     opsets: Mapping[str, int],
 ) -> list[TensorProto] | None:
     """Constant tensors the node reads, or None when it cannot be folded."""
@@ -156,8 +169,6 @@ def _constant_inputs(
         if not name or name in inputs:
             continue
         constant = constants.get(name)
-        if constant is None and domain == STANDARD_DOMAIN:
-            constant = _shape_only_placeholder(node, name, types)
         if constant is None:
             return None
         inputs[name] = constant
@@ -176,20 +187,89 @@ def _draws_at_random(node: NodeProto) -> bool:
     )
 
 
-def _shape_only_placeholder(
-    node: NodeProto, name: str, types: Mapping[str, TypeProto]
+def _static_value(
+    node: NodeProto,
+    constants: Mapping[str, TensorProto],
+    types: Mapping[str, TypeProto],
+    opsets: Mapping[str, int],
 ) -> TensorProto | None:
-    """A zero tensor standing in for a `Shape`/`Size` input of known static shape."""
-    if node.op_type not in _SHAPE_ONLY_OPS:
+    """Exact tensor rules independent of the evaluator's versioned implementations."""
+    if normalize_domain(node.domain) != STANDARD_DOMAIN or len(node.output) != 1:
         return None
-    shape = static_shape(types.get(name))
-    if shape is None:
+    if node.op_type not in _SHAPE_ONLY_OPS and node.op_type not in {
+        "Identity",
+        "Cast",
+        "Range",
+    }:
+        return None
+    revision = _schema_revision(
+        STANDARD_DOMAIN, node.op_type, opsets.get(STANDARD_DOMAIN, 0)
+    )
+    if revision is None:
+        return None
+    if node.op_type == "Range" and revision == 11:
+        return _integer_range(node, constants)
+    if len(node.input) != 1:
+        return None
+
+    source = constants.get(node.input[0])
+    output = node.output[0]
+    attrs = {a.name: a for a in node.attribute}
+    if node.op_type in _SHAPE_ONLY_OPS:
+        shape = (
+            tuple(source.dims)
+            if source is not None
+            else static_shape(types.get(node.input[0]))
+        )
+        if shape is None:
+            return None
+        if node.op_type == "Size":
+            count = math.prod(shape)
+            if count > 2**63 - 1:
+                return None
+            return from_array(np.array(count, dtype=np.int64), output)
+        if attrs and revision < 15:
+            return None
+        start = attrs["start"].i if "start" in attrs else 0
+        end = attrs["end"].i if "end" in attrs else len(shape)
+        return from_array(np.array(shape[start:end], dtype=np.int64), output)
+    if source is None:
+        return None
+    if node.op_type == "Identity" or (
+        node.op_type == "Cast" and "to" in attrs and attrs["to"].i == source.data_type
+    ):
+        result = TensorProto()
+        result.CopyFrom(source)
+        result.name = output
+        return result
+    return None
+
+
+def _integer_range(
+    node: NodeProto, constants: Mapping[str, TensorProto]
+) -> TensorProto | None:
+    if len(node.input) != 3 or not all(name in constants for name in node.input):
+        return None
+    operands = [constants[name] for name in node.input]
+    elem_type = operands[0].data_type
+    if elem_type not in (TensorProto.INT16, TensorProto.INT32, TensorProto.INT64):
+        return None
+    if any(t.dims or t.data_type != elem_type for t in operands):
         return None
     try:
-        dtype = helper.tensor_dtype_to_np_dtype(types[name].tensor_type.elem_type)
-        return from_array(np.zeros(shape, dtype=dtype), name)
-    except Exception:
+        start, limit, step = (int(to_array(t).item()) for t in operands)
+    except (TypeError, ValueError):
         return None
+    # Range-11's function body casts the difference and step to float32 to
+    # compute the trip count. Keep both exactly representable and avoid overflow.
+    dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+    diff = limit - start
+    if not step or max(abs(diff), abs(step)) > 2**24:
+        return None
+    if not np.iinfo(dtype).min <= diff <= np.iinfo(dtype).max:
+        return None
+    values = np.fromiter(range(start, limit, step), dtype=dtype)
+    return from_array(values, node.output[0])
 
 
 def _evaluate(

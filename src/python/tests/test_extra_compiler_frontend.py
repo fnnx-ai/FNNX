@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
@@ -22,7 +23,7 @@ frontend = pytest.importorskip("fnnx.extras.compilers.c.onnx.frontend")
 shapes = pytest.importorskip("fnnx.extras.compilers.c.onnx.shapes")
 verify = pytest.importorskip("fnnx.extras.compilers.c.onnx.verify")
 
-from onnx import ModelProto, TensorProto, helper  # noqa: E402
+from onnx import ModelProto, TensorProto, ValueInfoProto, helper  # noqa: E402
 from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 MODELS_DIR = Path(__file__).parent / "models"
@@ -510,15 +511,14 @@ class ConstantFoldingTest(unittest.TestCase):
         for name, want in zip(("windows", "mel"), expected):
             np.testing.assert_allclose(_initializer(prepared, name), want, rtol=1e-6)
 
-    def test_a_generated_tensor_at_an_unvouchable_revision_is_left_for_dispatch(self):
-        """Resting on folding means resting on where the evaluator is a valid oracle.
-
-        Below the revision it implements, folding declines rather than applying semantics
-        nothing can vouch for — and the node reaches dispatch, which has no kernel for it.
-        """
+    def test_an_older_float_range_is_left_for_dispatch(self) -> None:
+        """The older fill rule is unchanged, but floating Range changed at opset 27."""
         prepared = _prepare(self._generated_tensor_model(BUNDLE_OPSET))
 
-        self.assertEqual(_op_types(prepared), ["ConstantOfShape", "Range", "Add"])
+        self.assertEqual(_op_types(prepared), ["Range", "Add"])
+        np.testing.assert_array_equal(
+            _initializer(prepared, "filled"), np.full((2, 3), 1.5, dtype=np.float32)
+        )
 
     def test_nodes_reading_runtime_values_are_left_alone(self):
         original = _model(
@@ -722,6 +722,10 @@ class EvaluatorFaithfulnessTest(unittest.TestCase):
         )
 
 
+class _AxisAttrs(TypedDict, total=False):
+    axis: int
+
+
 class StaticVerificationTest(unittest.TestCase):
     def test_data_dependent_output_shape_names_the_node_and_op(self):
         model = _model(
@@ -767,7 +771,7 @@ class StaticVerificationTest(unittest.TestCase):
         Keep one singleton axis so Expand can change an extent. A view with
         no fixed output shape must still be rejected by name.
         """
-        cases = (
+        cases: tuple[tuple[str, list[str], _AxisAttrs], ...] = (
             ("Reshape", ["x", "p"], {}),
             ("Expand", ["x", "p"], {}),
             ("Tile", ["x", "p"], {}),
@@ -807,7 +811,9 @@ class StaticVerificationTest(unittest.TestCase):
         function of input data — and a buffer the compiler cannot size.
         """
         float_result = {"y": TensorProto.FLOAT}
-        cases = (
+        cases: tuple[
+            tuple[str, list[str], dict[str, TensorProto.DataType], _AxisAttrs], ...
+        ] = (
             ("ConstantOfShape", ["p"], float_result, {}),
             ("Range", ["s", "s", "s"], {"y": TensorProto.INT64}, {}),
             ("OneHot", ["i", "s", "v"], float_result, {}),
@@ -855,7 +861,7 @@ class StaticVerificationTest(unittest.TestCase):
         result shape it would have had, since ONNX's own inference stops at the same
         operands and would otherwise report an unknown shape instead.
         """
-        cases = (
+        cases: tuple[tuple[str, list[str], list[ValueInfoProto], _AxisAttrs], ...] = (
             ("HannWindow", ["n"], [_tensor("y", TensorProto.FLOAT, [8])], {}),
             ("HammingWindow", ["n"], [_tensor("y", TensorProto.FLOAT, [8])], {}),
             ("BlackmanWindow", ["n"], [_tensor("y", TensorProto.FLOAT, [8])], {}),
