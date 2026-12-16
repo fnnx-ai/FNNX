@@ -40,6 +40,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents
+from fnnx.extras.compilers.c.onnx.ops.runtime_slice import runtime_slice
 from fnnx.extras.compilers.c.onnx.ops.shape_checks import (
     check_values,
     reject_if,
@@ -406,13 +407,16 @@ def _slice(
     """Slice: the operand walked from a per-axis start, by a per-axis step.
 
     A step is a stride multiplier and a start an offset into the operand, so the whole of the
-    op is addressing. The bounds are clamped the way Python's own slice does it, which is
-    what numpy — and through it the ONNX reference evaluator — applies; the extents that come
-    out are checked against the shape ONNX inferred rather than trusted.
+    op is addressing. The extents that come out are checked against the shape ONNX inferred.
     """
     source = context.require_input(0)
     result = context.require_output(0)
     rank = len(source.shape)
+    if any(
+        operand is not None and operand.name not in context.constants
+        for operand in context.inputs[1:]
+    ):
+        return runtime_slice(context)
     starts, ends, axes, steps = bounds(context)
     if axes is None:
         axes = tuple(range(len(starts)))
@@ -443,9 +447,14 @@ def _slice(
                 f"Node `{context.label}`: `Slice` steps by 0 along axis {resolved}, which "
                 "ONNX does not define."
             )
-        first, stop, stride = slice(start, end, step).indices(source.shape[resolved])
+        extent = source.shape[resolved]
+        # ONNX clamps a reverse start that precedes the tensor to zero.
+        if step < 0 and start < -extent:
+            start = 0
+        first, stop, stride = slice(start, end, step).indices(extent)
         sliced[resolved] = len(range(first, stop, stride))
-        walk[resolved] = strides[resolved] * stride
+        # A huge step may overflow ptrdiff_t but is never taken on a singleton axis.
+        walk[resolved] = strides[resolved] * stride if sliced[resolved] > 1 else 0
         base += first * strides[resolved]
 
     verify_shape(context, result, sliced)

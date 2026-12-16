@@ -150,9 +150,9 @@ def runtime_shape_operand(
     """
     if normalize_domain(node.domain) != STANDARD_DOMAIN:
         return None
-    # A reduction with a fixed result checks its axes against each output extent.
+    # These kernels validate every output extent before accessing the tensor.
     if (
-        node.op_type in REDUCTIONS
+        (node.op_type in REDUCTIONS or node.op_type == "Slice")
         and node.output
         and static_shape(types.get(node.output[0])) is not None
     ):
