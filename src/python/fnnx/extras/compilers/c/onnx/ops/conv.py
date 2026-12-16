@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from string import Template
 
 from onnx import TensorProto
+from onnx.defs import get_schema
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_type_name
@@ -392,12 +393,10 @@ static void $name(
     }
 }""")
 
-# Conv arrived at opset 1, 11 revised `auto_pad` and 22 widened the element types. Only 22 is
-# claimed: it is the revision the reference evaluator is version-faithful for and the one
-# every Conv test in the backend corpus imports, so it is the only one anything can vouch
-# for. A model importing an older one gets the unsupported-version error. ConvTranspose (1,
-# 11, 22) and DeformConv (19, 22) are claimed at their newest revision for the same reason.
+# Revision 22 adds bfloat16 to the revision 11 interface. The original
+# revision needs extra checks for its different padding rules.
 _VERSIONS = (22,)
+_LEGACY_VERSIONS = (1, 11)
 
 _CHECKED_COL2IM = Template("""\
 static int $name(
@@ -480,6 +479,55 @@ class Geometry:
             extents(self.dilations),
             offsets(self.pads),
         ]
+
+
+def _legacy_conv(context: NodeContext) -> NodeEmission:
+    op = context.node.op_type
+    schema = get_schema(op, context.since_version, context.domain)
+    label = f"Node `{context.label}`: `{op}` revision {context.since_version}"
+    if not 2 <= len(context.inputs) <= 3 or len(context.outputs) != 1:
+        raise CompileError(f"{label} expects two or three inputs and one output.")
+    elem_type = context.require_input(0).elem_type
+    if elem_type not in (TensorProto.FLOAT, TensorProto.DOUBLE) or any(
+        operand.elem_type != elem_type
+        for operand in (*context.inputs, *context.outputs)
+        if operand is not None
+    ):
+        raise CompileError(f"{label} requires matching float32 or float64 tensors.")
+
+    seen: set[str] = set()
+    for attr in context.node.attribute:
+        declared = schema.attributes.get(attr.name)
+        if attr.name in seen or declared is None or attr.type != declared.type:
+            raise CompileError(
+                f"{label} has an invalid or repeated attribute `{attr.name}`."
+            )
+        seen.add(attr.name)
+    if any(pad < 0 for pad in context.attribute("pads", ())):
+        raise CompileError(f"{label} requires nonnegative `pads`.")
+    if "output_shape" in seen and (context.since_version == 1 or "pads" in seen):
+        # ConvTranspose-1 puts odd padding on the opposite end for explicit
+        # output shapes. Explicit pads with an output shape are ignored by ONNX.
+        raise CompileError(f"{label} cannot serve this use of `output_shape`.")
+
+    rank = len(context.require_input(0).shape) - 2
+    strides = spatial_attribute(context, "strides", rank, 1)
+    if (
+        context.since_version == 1
+        and auto_pad_mode(context).startswith("SAME")
+        and any(stride != 1 for stride in strides)
+    ):
+        raise CompileError(f"{label} uses `auto_pad` SAME with non-unit strides.")
+    if "output_padding" in seen:
+        extra = spatial_attribute(context, "output_padding", rank, 0, minimum=0)
+        dilations = spatial_attribute(context, "dilations", rank, 1)
+        if any(
+            p >= max(s, d) for p, s, d in zip(extra, strides, dilations, strict=True)
+        ):
+            raise CompileError(
+                f"{label} requires `output_padding` below stride or dilation."
+            )
+    return _conv(context) if op == "Conv" else _conv_transpose(context)
 
 
 def _conv(context: NodeContext) -> NodeEmission:
@@ -1074,6 +1122,8 @@ def _shape_operand(context: NodeContext, index: int, role: str) -> tuple[int, ..
     return extents_
 
 
+register_kernel("", "Conv", _LEGACY_VERSIONS, _legacy_conv)
+register_kernel("", "ConvTranspose", _LEGACY_VERSIONS, _legacy_conv)
 register_kernel("", "Conv", _VERSIONS, _conv)
 register_kernel("", "ConvTranspose", _VERSIONS, _conv_transpose)
 register_kernel("", "DeformConv", _VERSIONS, _deform_conv)

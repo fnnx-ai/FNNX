@@ -4618,8 +4618,6 @@ def test_an_einsum_below_its_supported_revision_names_the_nearest_version(tmp_pa
     ("op_type", "shapes", "opset", "nearest"),
     [
         ("Det", ((2, 2),), 21, 22),
-        ("Conv", ((1, 1, 5, 5), (1, 1, 3, 3)), 21, 22),
-        ("ConvTranspose", ((1, 1, 5, 5), (1, 1, 3, 3)), 21, 22),
     ],
 )
 def test_a_matrix_op_below_its_supported_revision_names_the_nearest_version(
