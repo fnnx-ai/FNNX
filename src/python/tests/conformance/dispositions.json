@@ -591,9 +591,7 @@
       "disposition": "native-kernel"
     },
     "StringNormalizer": {
-      "disposition": "unsupported",
-      "reason": "runtime-strings",
-      "note": "Case-folds and filters a run-time string tensor, and drops the elements it filters out, which also makes the extent of its result a function of its values."
+      "disposition": "native-kernel"
     },
     "StringSplit": {
       "disposition": "native-kernel"
