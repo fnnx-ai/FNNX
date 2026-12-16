@@ -16,7 +16,7 @@ import importlib.util
 import uuid
 import warnings
 import weakref
-from typing import Any
+from typing import Any, TypeVar
 
 _pyfunc_lock = Lock()
 
@@ -238,6 +238,9 @@ class _BackgroundLoop:
         return await asyncio.wrap_future(future)
 
 
+_AsyncPyFuncT = TypeVar("_AsyncPyFuncT", bound="AsyncPyFunc")
+
+
 class AsyncPyFunc(PyFunc):
     """A pyfunc that implements `compute_async`.
 
@@ -247,6 +250,14 @@ class AsyncPyFunc(PyFunc):
     `compute_async` runs on the page's loop and the default `compute` raises.
     """
 
+    _fnnx_loop: _BackgroundLoop
+
+    # Not in __init__, so that a subclass that skips super().__init__ still works.
+    def __new__(cls: type[_AsyncPyFuncT], *args: Any, **kwargs: Any) -> _AsyncPyFuncT:
+        instance = super().__new__(cls)
+        instance._fnnx_loop = _BackgroundLoop()
+        return instance
+
     def compute(
         self, inputs: dict[str, Any], dynamic_attributes: dict[str, str]
     ) -> dict[str, Any]:
@@ -255,17 +266,7 @@ class AsyncPyFunc(PyFunc):
                 "AsyncPyFunc.compute needs a background thread, which the browser "
                 "cannot start; use compute_async instead"
             )
-        return self._fnnx_background_loop().run(
-            self.compute_async, inputs, dynamic_attributes
-        )
-
-    def _fnnx_background_loop(self) -> _BackgroundLoop:
-        # Created lazily so that a subclass that skips super().__init__ still works;
-        # setdefault makes concurrent first calls agree on one instance.
-        background_loop = self.__dict__.get("_fnnx_loop")
-        if background_loop is None:
-            background_loop = self.__dict__.setdefault("_fnnx_loop", _BackgroundLoop())
-        return background_loop
+        return self._fnnx_loop.run(self.compute_async, inputs, dynamic_attributes)
 
 
 class PyFuncVariant(BaseVariant):
@@ -323,7 +324,7 @@ class PyFuncVariant(BaseVariant):
         self, inputs: dict[str, Any], dynamic_attributes: dict[str, str]
     ) -> dict[str, Any]:
         if isinstance(self.pyfunc, AsyncPyFunc) and sys.platform != "emscripten":
-            return await self.pyfunc._fnnx_background_loop().run_async(
+            return await self.pyfunc._fnnx_loop.run_async(
                 self.pyfunc.compute_async, inputs, dynamic_attributes
             )
         return await self.pyfunc.compute_async(inputs, dynamic_attributes)
