@@ -435,7 +435,7 @@
     },
     "Range": {
       "disposition": "folding-or-graph-pass",
-      "note": "Reads its result, extent and values alike, out of three operands, so a node the graph fixes them for folds into an initializer. Below opset 27 the folding pass declines -- ONNX revised the op there, and the reference evaluator it folds through cannot be vouched for at the older revision -- and such a node is refused rather than served with semantics nothing can confirm."
+      "note": "The folding pass evaluates constant ranges at supported revisions. For Range-11 it can also compute integer ranges exactly when the trip count is representable."
     },
     "Reciprocal": {
       "disposition": "native-kernel"
