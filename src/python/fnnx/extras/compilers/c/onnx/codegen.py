@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from onnx import GraphProto, NodeProto, TensorProto, TypeProto, helper
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import element_size, element_type_name
+from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_size, element_type_name
 from fnnx.extras.compilers.c.onnx.emit import (
     INVALID_ARGUMENT_STATUS,
     UniqueNames,
@@ -76,6 +76,14 @@ class IOTensor:
     string_buffer: str | None = None
     string_buffer_source: str | None = None
     view: SequenceViewSpec | None = None
+
+    @property
+    def storage_type(self) -> str:
+        if self.view is None:
+            return c_type(self.elem_type)
+        if self.view.needs_storage:
+            return "fnnx_sequence_buffer"
+        return "fnnx_sequence_part" if self.view.parts else "fnnx_sequence_view"
 
     @property
     def elem_count(self) -> int:

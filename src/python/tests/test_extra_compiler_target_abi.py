@@ -1,0 +1,103 @@
+import ctypes
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("onnx")
+
+from onnx import TensorProto, helper
+
+from fnnx.extras.compilers.c import compile_onnx, harness
+from fnnx.extras.compilers.c.sequence_view import (
+    SequenceBuffer,
+    SequencePart,
+    SequenceView,
+)
+from fnnx.extras.compilers.c.string_view import StringView
+
+from test_extra_compiler_sequence_map import _model as _map
+from test_extra_compiler_sequence_views import _model as _sequence
+from test_extra_compiler_strings import _alias, _model, _normalizers
+
+
+def _compiler(bits32: bool) -> list[str]:
+    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not cc:
+        pytest.skip("requires a C compiler")
+    cmd = [cc, *harness.STRICT_FLAGS, "-pedantic-errors", "-x", "c", "-fsyntax-only"]
+    if bits32:
+        cmd.extend(["-m32", "-ffreestanding"])
+        probe = subprocess.run(
+            [*cmd, "-"],
+            input=b"#include <stdint.h>\n#if SIZE_MAX != UINT32_MAX\n#error expected 32-bit size_t\n#endif\n",
+            capture_output=True,
+        )
+        if probe.returncode:
+            pytest.skip("no 32-bit freestanding target")
+    return cmd
+
+
+@pytest.mark.parametrize("bits32", [False, True])
+def test_pointer_containing_buffers_report_target_sizes(
+    tmp_path: Path, bits32: bool
+) -> None:
+    command = _compiler(bits32)
+    layouts = {
+        "fnnx_string_view": (StringView, 8),
+        "fnnx_sequence_view": (SequenceView, 8),
+        "fnnx_sequence_part": (SequencePart, 24),
+        "fnnx_sequence_buffer": (SequenceBuffer, 36),
+    }
+    models = {
+        "views": _alias(3),
+        "emptyviews": _alias(0),
+        "changes": _normalizers(),
+        "joined": _model(
+            [helper.make_node("StringConcat", ["x", "y"], ["z"])],
+            {"x": (TensorProto.STRING, [2]), "y": (TensorProto.STRING, [])},
+            {"z": (TensorProto.STRING, [2])},
+        ),
+        "insert": _sequence("SequenceInsert"),
+        "mapped": _map("Add"),
+    }
+    lines = []
+    observed: set[str] = set()
+    for prefix, model in models.items():
+        artifact = compile_onnx(model, tmp_path, prefix=prefix)
+        lines.append(f'#include "{artifact.header_path.name}"')
+        entry = artifact.report["entrypoint"]
+        for tensor in (*entry["inputs"], *entry["outputs"]):
+            c_type = tensor["c_type"]
+            if c_type not in layouts:
+                continue
+            observed.add(c_type)
+            layout, size32 = layouts[c_type]
+            count = tensor["elem_count"] * tensor.get("string_parts", 1)
+            assert tensor["bytes"] == count * ctypes.sizeof(layout)
+            expected = count * size32 if bits32 else tensor["bytes"]
+            macro = tensor["bytes_macro"]
+            lines.append(f"typedef char test_{macro}[{macro} == {expected} ? 1 : -1];")
+    assert observed == set(layouts)
+    source = tmp_path / "abi.c"
+    source.write_text("\n".join(lines) + "\n", encoding="ascii")
+    subprocess.run([*command, str(source)], check=True)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "count"), [(TensorProto.STRING, 2**29), (TensorProto.FLOAT, 2**30)]
+)
+def test_32bit_target_rejects_an_unrepresentable_byte_count(
+    tmp_path: Path, dtype: int, count: int
+) -> None:
+    target = _compiler(True)
+    info = helper.make_tensor_value_info("x", dtype, [count])
+    model = helper.make_model(
+        helper.make_graph([], "oversize", [info], [info]),
+        opset_imports=[helper.make_opsetid("", 21)],
+    )
+    header = compile_onnx(model, tmp_path).header_path
+    proc = subprocess.run([*target, str(header)], capture_output=True)
+    assert proc.returncode != 0
+    assert b"_fits_size_t" in proc.stderr

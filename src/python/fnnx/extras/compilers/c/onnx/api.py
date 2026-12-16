@@ -13,7 +13,7 @@ from onnx import ModelProto, TensorProto
 
 from fnnx import __version__
 from fnnx.extras.compilers.c.onnx.codegen import IOTensor, Program, build_program
-from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_size, numpy_dtype_name
+from fnnx.extras.compilers.c.onnx.dtypes import element_size, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model
 from fnnx.extras.compilers.c.onnx.header import buffer_bytes, render_header
 from fnnx.extras.compilers.c.onnx.loader import display_domain, load_model
@@ -185,17 +185,18 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
         "c_name": tensor.c_name,
         "macro": tensor.macro,
         "dtype": numpy_dtype_name(tensor.elem_type),
-        "c_type": c_type(tensor.elem_type),
+        "c_type": tensor.storage_type,
         "shape": list(tensor.shape),
         "elem_count": tensor.elem_count,
         "bytes": tensor.elem_count
         * tensor.string_parts
         * element_size(tensor.elem_type),
     }
+    if tensor.view or tensor.elem_type == TensorProto.STRING:
+        report["bytes_macro"] = f"{tensor.macro}_BYTES"
     if tensor.view:
         parts = tensor.view.parts
         report.update(
-            c_type="fnnx_sequence_part" if parts else "fnnx_sequence_view",
             bytes=ctypes.sizeof(SequencePart) * parts
             if parts
             else ctypes.sizeof(SequenceView),
@@ -207,7 +208,6 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
             report["sequence_singleton"] = True
         if tensor.view.needs_storage:
             report.update(
-                c_type="fnnx_sequence_buffer",
                 bytes=ctypes.sizeof(SequenceBuffer),
                 sequence_buffer=True,
             )

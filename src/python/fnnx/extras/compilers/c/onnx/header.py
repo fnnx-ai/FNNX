@@ -365,6 +365,16 @@ def _tensor_macros(
             lines.append(
                 f"#define {tensor.macro}_COUNT {tensor.elem_count * tensor.string_parts}"
             )
+            if tensor.view or tensor.elem_type == TensorProto.STRING:
+                lines.append(
+                    f"#define {tensor.macro}_BYTES ({tensor.macro}_COUNT * sizeof({tensor.storage_type}))"
+                )
+            # Host size_t may be wider than the target's. Reject impossible buffers
+            # before C pointer arithmetic or a memcpy byte count could wrap.
+            lines.append(
+                f"typedef char {tensor.macro}_fits_size_t["
+                f"{tensor.macro}_COUNT <= SIZE_MAX / sizeof({tensor.storage_type}) ? 1 : -1];"
+            )
             if tensor.string_buffer:
                 source = next(
                     t for t in inputs if t.name == tensor.string_buffer_source
@@ -604,16 +614,8 @@ def _signature(
 ) -> str:
     outputs = tuple(outputs)
     parameters = [f"int32_t {dim.c_name}" for dim in program.runtime_dims]
-    parameters += [
-        f"const {'fnnx_sequence_view' if tensor.view else c_type(tensor.elem_type)}* {tensor.c_name}"
-        for tensor in inputs
-    ]
-    parameters += [
-        f"fnnx_sequence_buffer* {tensor.c_name}"
-        if tensor.view and tensor.view.needs_storage
-        else f"{'fnnx_sequence_part' if tensor.view else c_type(tensor.elem_type)}* {tensor.c_name}"
-        for tensor in outputs
-    ]
+    parameters += [f"const {tensor.storage_type}* {tensor.c_name}" for tensor in inputs]
+    parameters += [f"{tensor.storage_type}* {tensor.c_name}" for tensor in outputs]
     parameters += [
         f"size_t* {tensor.length_name}" for tensor in outputs if tensor.length_name
     ]
