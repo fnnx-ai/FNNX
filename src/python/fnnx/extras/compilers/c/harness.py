@@ -100,19 +100,35 @@ class _MappedLibrary:
     """Own the mapping across calls without keeping it alive in ctypes cycles."""
 
     def __init__(self, path: Path) -> None:
-        self.native = ctypes.CDLL(str(path))
-        self.release = _release_on_collection(self)
+        self.__native = ctypes.CDLL(str(path))
+        self.__release = _release_on_collection(self, self.__native._handle)
+
+    def bind(
+        self, symbol: str, dimensions: int, pointers: int, borrows: bool
+    ) -> Callable[..., int]:
+        function = getattr(self.__native, symbol)
+        function.restype = ctypes.c_int
+        function.argtypes = [ctypes.c_int32] * dimensions + [ctypes.c_void_p] * pointers
+
+        def call(*parameters: Any, _copy_views: bool = False) -> int:
+            # Raw calls can leave borrowed views in the caller's output buffers.
+            if borrows and not _copy_views:
+                self.expose()
+            return int(getattr(self.__native, symbol)(*parameters))
+
+        return call
 
     def expose(self) -> ctypes.CDLL:
         # Raw ABI users can retain pointers into the library without retaining
         # their owner. Keep this explicit escape hatch mapped for process life.
-        if self.release is not None:
-            self.release.detach()
-        return self.native
+        if self.__release is not None:
+            self.__release.detach()
+        return self.__native
 
 
 def _release_on_collection(
     library: _MappedLibrary,
+    handle: int,
 ) -> weakref.finalize[[], _MappedLibrary] | None:
     # CPython keeps an OS loader reference after a CDLL dies. Unlinking
     # the file alone therefore retains each compiled model's static arena.
@@ -130,7 +146,6 @@ def _release_on_collection(
     close.argtypes = [ctypes.c_void_p]
     close.restype = ctypes.c_int
     owner = weakref.ref(library)
-    handle = library.native._handle
 
     def release() -> None:
         # Live handles may still be called by other shutdown hooks.
@@ -270,25 +285,25 @@ class CompiledModel:
 
     def _bind(self, description: Mapping[str, Any], label: str) -> _Entrypoint:
         symbol = description["symbol"]
-        try:
-            function = getattr(self._mapping.native, symbol)
-        except AttributeError:
-            raise HarnessError(
-                f"The shared library built from `{self.report['header']}` exports no "
-                f"symbol `{symbol}`, which the compile report names as an entrypoint."
-            ) from None
         inputs = _tensor_specs(description["inputs"])
         outputs = _tensor_specs(description["outputs"])
-        function.restype = ctypes.c_int
-        function.argtypes = [ctypes.c_int32] * len(self._dims) + [ctypes.c_void_p] * (
+        pointers = (
             len(inputs)
             + len(outputs)
             + sum(spec.length_count > 0 for spec in outputs)
             + sum(spec.string_buffer for spec in outputs)
         )
-        return _Entrypoint(
-            label, symbol, inputs, outputs, function, self._mapping, self._dims
+        borrows = any(
+            spec.dtype.hasobject or spec.sequence_parts is not None for spec in outputs
         )
+        try:
+            function = self._mapping.bind(symbol, len(self._dims), pointers, borrows)
+        except AttributeError:
+            raise HarnessError(
+                f"The shared library built from `{self.report['header']}` exports no "
+                f"symbol `{symbol}`, which the compile report names as an entrypoint."
+            ) from None
+        return _Entrypoint(label, symbol, inputs, outputs, function, self._dims)
 
 
 @dataclass
@@ -299,18 +314,8 @@ class _Entrypoint:
     symbol: str
     inputs: tuple[TensorSpec, ...]
     outputs: tuple[TensorSpec, ...]
-    _invoke: Callable[..., int]
-    _mapping: _MappedLibrary
+    call: Callable[..., int]
     dims: tuple[RuntimeDimSpec, ...] = ()
-
-    def call(self, *parameters: Any) -> int:
-        # A raw call can leave a borrowed view in the caller's output buffer.
-        if any(
-            spec.dtype.hasobject or spec.sequence_parts is not None
-            for spec in self.outputs
-        ):
-            self._mapping.expose()
-        return self._invoke(*parameters)
 
     def run(self, values: Mapping[str, Any], dims: Mapping[str, int]) -> dict[str, Any]:
         self._check_names(values)
@@ -334,7 +339,7 @@ class _Entrypoint:
             *[ctypes.byref(length) for length in lengths.values()],
             *[ctypes.byref(item) for item in storage],
         )
-        status = self._invoke(*parameters)
+        status = self.call(*parameters, _copy_views=True)
         if storage:
             if status != 0:
                 raise HarnessError(
@@ -345,12 +350,12 @@ class _Entrypoint:
                 owners.append(payload)
                 item.data = ctypes.addressof(payload)
                 item.capacity = item.required
-            status = self._invoke(*parameters)
+            status = self.call(*parameters, _copy_views=True)
         mapped = [spec for spec in self.outputs if spec.sequence_buffer]
         if not status and mapped:
             for spec in mapped:
                 size_sequence(results[spec.name], spec.dtype, owners)
-            status = self._invoke(*parameters)
+            status = self.call(*parameters, _copy_views=True)
         if status != 0:
             raise HarnessError(
                 f"{self.label}: `{self.symbol}` returned status {status}."

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import gc
 import os
@@ -54,10 +55,13 @@ def _exercise(tmp_path: Path) -> None:
         path = native.library_path
         assert _mapped(path)
         view = native.run(x=x, y=y)["out"][:, 2:]
-        call = native._entry.call
+        copied = copy.copy(native)
+        call = copied._entry.call
         del native
         gc.collect()
         assert _mapped(path)
+        np.testing.assert_array_equal(copied.run(x=x, y=y)["out"], expected)
+        del copied
         direct = np.empty_like(x)
         assert call(x.ctypes.data, y.ctypes.data, direct.ctypes.data) == 0
         del call
@@ -155,7 +159,7 @@ def test_unsupported_runtime_preserves_mappings(
         SimpleNamespace(platform=system, implementation=SimpleNamespace(name=runtime)),
     )
     library = object.__new__(harness._MappedLibrary)
-    assert harness._release_on_collection(library) is None
+    assert harness._release_on_collection(library, 0) is None
 
 
 @pytest.mark.skipif(
