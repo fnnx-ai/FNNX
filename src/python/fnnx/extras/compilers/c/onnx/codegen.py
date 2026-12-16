@@ -38,6 +38,12 @@ from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
 from fnnx.extras.compilers.c.onnx.loop import plan_loop
 from fnnx.extras.compilers.c.onnx.registry import KernelSpec
 from fnnx.extras.compilers.c.onnx.runtime_dims import RuntimeDim, ShapeTerm
+from fnnx.extras.compilers.c.onnx.sequence_views import (
+    SequenceViewSpec,
+    insert_sequence,
+    sequence_guard,
+    transfer_sequence,
+)
 from fnnx.extras.compilers.c.onnx.shapes import graph_label, static_shape, tensor_types
 
 DEFAULT_PREFIX = "fnnx_model"
@@ -65,6 +71,7 @@ class IOTensor:
     sequence_axis: int | None = None
     sequence_keepdims: bool = True
     string_parts: int = 1
+    view: SequenceViewSpec | None = None
 
     @property
     def elem_count(self) -> int:
@@ -291,7 +298,7 @@ class _ProgramBuilder:
             self.statement_owners.append(owner)
 
     def build(self) -> Program:
-        if self.prepared.sequences and (
+        if (self.prepared.sequences or self.prepared.views) and (
             self.requested_scope is not None or self.runtime_dims
         ):
             raise CompileError(
@@ -388,6 +395,13 @@ class _ProgramBuilder:
             elem_type, shape = self._tensor_type(entry.name, f"input `{entry.name}`")
             c_name = self.names.assign(entry.name, fallback="input")
             self.slots[entry.name] = _Slot(c_name, elem_type, shape)
+            view = self.prepared.views.get(entry.name)
+            if view:
+                symbol = self._storage_symbol("check", entry.name)
+                self.functions[symbol] = CFunction(symbol, sequence_guard(symbol, view))
+                status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+                self.referenced.add(c_name)
+                self._emit((f"if ({symbol}({c_name})) return {status};",), entry.name)
             inputs.append(
                 self._io_tensor(entry.name, c_name, "INPUT", elem_type, shape)
             )
@@ -493,6 +507,9 @@ class _ProgramBuilder:
             )
         inputs = tuple(self._read_ref(name, label) for name in node.input)
         outputs = tuple(self._write_ref(name) for name in node.output)
+        if node.input and node.input[0] in self.prepared.views:
+            self._emit_view(node, inputs, _bound(outputs[0]), label)
+            return
         if any(ref is not None and ref.nullable for ref in inputs):
             if (
                 domain != ""
@@ -520,6 +537,51 @@ class _ProgramBuilder:
             raise KERNELS.unsupported_op_error(
                 domain, node.op_type, opset_version, node_name=label
             )
+
+    def _shape_table(self, shape: tuple[int, ...]) -> str:
+        if not shape:
+            return "NULL"
+        symbol = self._storage_symbol("shape", "item")
+        tensor = helper.make_tensor(symbol, TensorProto.INT64, [len(shape)], shape)
+        self.weights.append(
+            StaticBuffer(symbol, symbol, TensorProto.INT64, (len(shape),), tensor)
+        )
+        self.referenced.add(symbol)
+        return symbol
+
+    def _emit_view(
+        self,
+        node: NodeProto,
+        inputs: tuple[TensorRef | None, ...],
+        result: TensorRef,
+        label: str,
+    ) -> None:
+        source = _bound(inputs[0])
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        buffers = tuple(ref.expr for ref in (*inputs, result) if ref is not None)
+        self.referenced.update(buffers)
+        self.buffer_uses.append(buffers)
+        if node.op_type == "SequenceInsert":
+            item = _bound(inputs[1])
+            index = inputs[2] if len(inputs) > 2 else None
+            statements = insert_sequence(
+                source.expr,
+                result.expr,
+                item.expr,
+                len(item.shape),
+                self._shape_table(item.shape),
+                index.expr if index else None,
+                status,
+                self.names,
+            )
+        else:
+            statements = transfer_sequence(
+                source.expr,
+                result.expr,
+                node.op_type == "OptionalGetElement",
+                status,
+            )
+        self._emit(statements, label)
 
     def _emit_optional(
         self, node: NodeProto, source: TensorRef, result: TensorRef, label: str
@@ -948,6 +1010,7 @@ class _ProgramBuilder:
             sequence_axis=sequence_axis,
             sequence_keepdims=sequence.keepdims if sequence else True,
             string_parts=self.string_parts.get(name, 1),
+            view=self.prepared.views.get(name),
         )
 
     def _storage_symbol(self, kind: str, name: str) -> str:
@@ -956,6 +1019,9 @@ class _ProgramBuilder:
         )
 
     def _tensor_type(self, name: str, role: str) -> tuple[int, tuple[int, ...]]:
+        if name in self.prepared.views:
+            view = self.prepared.views[name]
+            return view.dtype, (view.parts or 1,)
         type_proto = self.types.get(name)
         if type_proto is not None and type_proto.HasField("optional_type"):
             type_proto = type_proto.optional_type.elem_type

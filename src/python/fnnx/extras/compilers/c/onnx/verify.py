@@ -33,7 +33,7 @@ DATA_DEPENDENT_SHAPE_OPS = frozenset(
 )
 
 
-def verify_static(model: ModelProto) -> None:
+def verify_static(model: ModelProto, views: Container[str] = ()) -> None:
     """Raise a `CompileError` unless every tensor of the graph is statically compilable."""
     graph = model.graph
     types = tensor_types(graph)
@@ -50,6 +50,8 @@ def verify_static(model: ModelProto) -> None:
         )
 
     for entry in graph.input:
+        if entry.name in views:
+            continue
         value = types.get(entry.name)
         if value is not None and value.HasField("optional_type"):
             if any(out.name == entry.name for out in graph.output):
@@ -67,7 +69,7 @@ def verify_static(model: ModelProto) -> None:
         )
     for node in graph.node:
         for index, name in enumerate(node.output):
-            if not name:
+            if not name or name in views:
                 continue
             _verify_tensor(
                 graph,

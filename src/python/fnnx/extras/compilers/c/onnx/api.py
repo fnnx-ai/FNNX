@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ from fnnx.extras.compilers.c.onnx.memory import plan_memory
 from fnnx.extras.compilers.c.onnx.runtime_dims import ShapeTerm, resolve_runtime_dims
 from fnnx.extras.compilers.c.onnx.specialize import specialize
 from fnnx.extras.compilers.c.result import CompileResult
+from fnnx.extras.compilers.c.sequence_view import SequencePart, SequenceView
 
 COMPILER = "fnnx.extras.compilers.c"
 
@@ -186,6 +188,17 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
         * tensor.string_parts
         * element_size(tensor.elem_type),
     }
+    if tensor.view:
+        parts = tensor.view.parts
+        report.update(
+            c_type="fnnx_sequence_part" if parts else "fnnx_sequence_view",
+            bytes=ctypes.sizeof(SequencePart) * parts
+            if parts
+            else ctypes.sizeof(SequenceView),
+            sequence_parts=parts,
+            item_shape=tensor.view.shape,
+            optional_sequence=tensor.view.optional,
+        )
     if tensor.nullable:
         report["nullable"] = True
     if tensor.sequence_axis is not None:

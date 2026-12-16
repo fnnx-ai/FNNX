@@ -435,6 +435,18 @@ def _tolerance_problems(overrides: Mapping[str, Mapping[str, Any]]) -> list[str]
 # --------------------------------------------------------------------------------------
 
 
+def _read_value(path: Path, value_type: TypeProto) -> Any:
+    if value_type.HasField("optional_type"):
+        optional = onnx.OptionalProto()
+        optional.ParseFromString(path.read_bytes())
+        return numpy_helper.to_optional(optional)
+    if value_type.HasField("sequence_type"):
+        sequence = onnx.SequenceProto()
+        sequence.ParseFromString(path.read_bytes())
+        return numpy_helper.to_list(sequence)
+    return _read_tensor(path)
+
+
 def _read_tensor(path: Path) -> Any:
     tensor = TensorProto()
     tensor.ParseFromString(path.read_bytes())
@@ -447,21 +459,11 @@ def _load_data_set(directory: Path, model: ModelProto) -> tuple[dict[str, Any], 
     for index, entry in enumerate(model.graph.input):
         path = directory / f"input_{index}.pb"
         if path.is_file():
-            if entry.type.HasField("optional_type"):
-                value = onnx.OptionalProto()
-                value.ParseFromString(path.read_bytes())
-                feeds[entry.name] = numpy_helper.to_optional(value)
-            else:
-                feeds[entry.name] = _read_tensor(path)
-    expected = []
-    for index, entry in enumerate(model.graph.output):
-        path = directory / f"output_{index}.pb"
-        if entry.type.HasField("sequence_type"):
-            sequence = onnx.SequenceProto()
-            sequence.ParseFromString(path.read_bytes())
-            expected.append(numpy_helper.to_list(sequence))
-        else:
-            expected.append(_read_tensor(path))
+            feeds[entry.name] = _read_value(path, entry.type)
+    expected = [
+        _read_value(directory / f"output_{index}.pb", entry.type)
+        for index, entry in enumerate(model.graph.output)
+    ]
     return feeds, expected
 
 

@@ -76,7 +76,12 @@ def sanitize_identifier(name: str, *, fallback: str) -> str:
         # C identifiers cannot start with a digit, and a leading underscore is reserved
         # for the implementation at file scope.
         cleaned = f"v_{cleaned}"
-    if cleaned in C_KEYWORDS or cleaned == "fnnx_string_view":
+    if cleaned in C_KEYWORDS or cleaned in {
+        "fnnx_string_view",
+        "fnnx_tensor_view",
+        "fnnx_sequence_view",
+        "fnnx_sequence_part",
+    }:
         cleaned = f"{cleaned}_"
     return cleaned
 

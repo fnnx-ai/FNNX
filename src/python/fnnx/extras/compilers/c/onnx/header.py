@@ -47,6 +47,7 @@ def render_header(program: Program) -> str:
         "#endif",
         "",
         *_string_declarations(program),
+        *_sequence_declarations(program),
         *_status_enum(program),
         *_footprint_macros(program),
         *_runtime_dim_macros(program),
@@ -83,6 +84,29 @@ def render_header(program: Program) -> str:
         f"#endif /* {upper}_IMPLEMENTATION */",
     ]
     return "\n".join(lines) + "\n"
+
+
+def _sequence_declarations(program: Program) -> list[str]:
+    if not any(t.view for t in (*program.inputs, *program.outputs)):
+        return []
+    return [
+        "#ifndef FNNX_SEQUENCE_VIEW_DEFINED",
+        "#define FNNX_SEQUENCE_VIEW_DEFINED",
+        "typedef struct { const void* data; const int64_t* shape; size_t rank; } fnnx_tensor_view;",
+        "typedef struct { const fnnx_tensor_view* items; size_t count; } fnnx_sequence_view;",
+        "/* Output parts borrow input storage. Keep the data and descriptors alive.",
+        " * Read each part in order. A non-null items pointer gives count contiguous",
+        " * descriptors, otherwise repeat the provided tensor count times.",
+        " * An absent optional has present == 0 on its first part. */",
+        "typedef struct {",
+        "    const fnnx_tensor_view* items;",
+        "    size_t count;",
+        "    fnnx_tensor_view repeat;",
+        "    int present;",
+        "} fnnx_sequence_part;",
+        "#endif",
+        "",
+    ]
 
 
 def _string_declarations(program: Program) -> list[str]:
@@ -132,7 +156,7 @@ def _footprint_value(buffers: tuple[StaticBuffer, ...]) -> str:
 
 
 def _preamble(program: Program) -> list[str]:
-    variable = any(t.length_name for t in program.outputs)
+    variable = any(t.length_name or t.view for t in program.outputs)
     upper = program.prefix.upper()
     opsets = ", ".join(
         f"{display_domain(domain)}={version}"
@@ -324,6 +348,15 @@ def _tensor_macros(
 
 def _tensor_label(tensor: IOTensor) -> str:
     """The tensor's type, with any axis that scales named after the dimension it scales with."""
+    if tensor.view:
+        dims = tensor.view.shape
+        shape = (
+            "?"
+            if dims is None
+            else ", ".join("?" if x is None else str(x) for x in dims)
+        )
+        prefix = "optional " if tensor.view.optional else ""
+        return f"{prefix}sequence of {numpy_dtype_name(tensor.elem_type)}[{shape}]"
     if not tensor.runtime_shape:
         return _type_label(tensor.elem_type, tensor.shape)
     axes = [
@@ -492,9 +525,13 @@ def _signature(
     outputs = tuple(outputs)
     parameters = [f"int32_t {dim.c_name}" for dim in program.runtime_dims]
     parameters += [
-        f"const {c_type(tensor.elem_type)}* {tensor.c_name}" for tensor in inputs
+        f"const {'fnnx_sequence_view' if tensor.view else c_type(tensor.elem_type)}* {tensor.c_name}"
+        for tensor in inputs
     ]
-    parameters += [f"{c_type(tensor.elem_type)}* {tensor.c_name}" for tensor in outputs]
+    parameters += [
+        f"{'fnnx_sequence_part' if tensor.view else c_type(tensor.elem_type)}* {tensor.c_name}"
+        for tensor in outputs
+    ]
     parameters += [
         f"size_t* {tensor.length_name}" for tensor in outputs if tensor.length_name
     ]

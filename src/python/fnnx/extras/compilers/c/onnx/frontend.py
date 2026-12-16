@@ -23,6 +23,7 @@ from fnnx.extras.compilers.c.onnx.extents import constrain_extents
 from fnnx.extras.compilers.c.onnx.layout import infer_layouts
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel
 from fnnx.extras.compilers.c.onnx.scan import ScanBudget, unroll_scans
+from fnnx.extras.compilers.c.onnx.sequence_views import SequenceViewSpec, borrowed_views
 from fnnx.extras.compilers.c.onnx.verify import verify_static
 from fnnx.extras.compilers.c.onnx.zipmap import ClassLabels, remove_zipmap
 
@@ -37,6 +38,7 @@ class PreparedModel:
     class_labels: tuple[ClassLabels, ...] = ()
     input_checks: ExtentChecks = field(default_factory=dict)
     output_axes: dict[str, int] = field(default_factory=dict)
+    views: dict[str, SequenceViewSpec] = field(default_factory=dict)
     sequences: dict[str, SequenceLayout] = field(default_factory=dict)
 
 
@@ -77,7 +79,8 @@ def prepare_model(
 
     output_axes = bound_outputs(model.graph)
     sequences = pack_sequences(model.graph)
-    verify_static(model)
+    views = borrowed_views(model.graph, loaded.opsets.get("", 0))
+    verify_static(model, views)
     return PreparedModel(
         model=model,
         opsets=dict(loaded.opsets),
@@ -86,4 +89,5 @@ def prepare_model(
         input_checks=input_checks,
         output_axes=output_axes,
         sequences=sequences,
+        views=views,
     )

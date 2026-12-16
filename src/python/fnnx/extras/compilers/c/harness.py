@@ -35,6 +35,11 @@ if find_spec("numpy") is None:
 
 import numpy  # noqa: E402
 
+from fnnx.extras.compilers.c.sequence_view import (
+    SequencePart,
+    pack_sequence,
+    unpack_sequence,
+)  # noqa: E402
 from fnnx.extras.compilers.c.string_view import StringView, pack_strings, unpack_strings  # noqa: E402
 
 # The artifact's build contract: what the generated header must compile cleanly under.
@@ -99,6 +104,7 @@ class TensorSpec:
     shape: tuple[int, ...]
     axes: tuple[tuple[str | None, int], ...] = ()
     length_axis: int | None = None
+    sequence_parts: int | None = None
     string_parts: int = 1
     nullable: bool = False
     sequence_axis: int | None = None
@@ -233,27 +239,12 @@ class _Entrypoint:
     def run(self, values: Mapping[str, Any], dims: Mapping[str, int]) -> dict[str, Any]:
         self._check_names(values)
         sizes = self._resolve_dims(values, dims)
-        arguments = tuple(
-            None
-            if spec.nullable and values.get(spec.name) is None
-            else self._checked(spec, values[spec.name], sizes)
-            for spec in self.inputs
-        )
         owners: list[Any] = []
         arguments = tuple(
-            pack_strings(array, owners)
-            if array is not None and array.dtype.hasobject
-            else array
-            for array in arguments
+            self._input_buffer(spec, values.get(spec.name), sizes, owners)
+            for spec in self.inputs
         )
-        results = {
-            spec.name: numpy.zeros(
-                (*spec.shape_at(sizes), spec.string_parts), dtype=StringView
-            )
-            if spec.dtype.hasobject
-            else numpy.empty(spec.shape_at(sizes), dtype=spec.dtype)
-            for spec in self.outputs
-        }
+        results = {spec.name: _output_buffer(spec, sizes) for spec in self.outputs}
         lengths = {
             spec.name: (ctypes.c_size_t * spec.length_count)()
             for spec in self.outputs
@@ -281,9 +272,12 @@ class _Entrypoint:
                 )
             shape[spec.length_axis] = length
             results[spec.name] = data.reshape(-1)[: math.prod(shape)].reshape(shape)
-        outputs: dict[str, numpy.ndarray | list[numpy.ndarray]] = {}
+        outputs: dict[str, numpy.ndarray | list[numpy.ndarray] | None] = {}
         for spec in self.outputs:
             data = results[spec.name]
+            if spec.sequence_parts is not None:
+                outputs[spec.name] = unpack_sequence(data, spec.dtype)
+                continue
             if spec.dtype.hasobject:
                 data = unpack_strings(data)
             outputs[spec.name] = (
@@ -364,9 +358,13 @@ class _Entrypoint:
             f"`{dim.name}`, so its size has to be passed as `dims={{'{dim.name}': ...}}`."
         )
 
-    def _checked(
-        self, spec: TensorSpec, value: Any, dims: Mapping[str, int]
-    ) -> numpy.ndarray:
+    def _input_buffer(
+        self, spec: TensorSpec, value: Any, dims: Mapping[str, int], owners: list[Any]
+    ) -> numpy.ndarray | None:
+        if spec.nullable and value is None:
+            return None
+        if spec.sequence_parts is not None:
+            return pack_sequence(spec.name, value, spec.dtype, owners)
         array = _input_array(spec, value)
         if array.dtype != spec.dtype:
             raise HarnessError(
@@ -379,7 +377,18 @@ class _Entrypoint:
                 f"{self.label}: input `{spec.name}` has shape {array.shape}, but the "
                 f"artifact was compiled for {expected}."
             )
+        if spec.dtype.hasobject:
+            return pack_strings(array, owners)
         return numpy.ascontiguousarray(array)
+
+
+def _output_buffer(spec: TensorSpec, dims: Mapping[str, int]) -> numpy.ndarray:
+    shape = spec.shape_at(dims)
+    if spec.sequence_parts is not None:
+        return numpy.zeros(shape, dtype=SequencePart)
+    if spec.dtype.hasobject:
+        return numpy.zeros((*shape, spec.string_parts), dtype=StringView)
+    return numpy.empty(shape, dtype=spec.dtype)
 
 
 def _input_array(spec: TensorSpec, value: Any) -> numpy.ndarray:
@@ -445,6 +454,7 @@ def _tensor_specs(
             nullable=description.get("nullable", False),
             sequence_axis=description.get("sequence_axis"),
             sequence_keepdims=description.get("sequence_keepdims", True),
+            sequence_parts=description.get("sequence_parts"),
             string_parts=description.get("string_parts", 1),
         )
         for description in descriptions
