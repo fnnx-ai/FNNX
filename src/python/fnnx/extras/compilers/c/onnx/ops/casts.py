@@ -85,11 +85,7 @@ def _checked_integer_cast(context: NodeContext) -> NodeEmission:
             result.elem_type, f"(int)fmod(value, {1 << width}.0)"
         )
     else:
-        unsigned = result.elem_type in UNSIGNED_TYPES
-        high = 1 << (width - (0 if unsigned else 1))
-        low = 0 if unsigned else -high
-        # The upper bound is exclusive: UINT64_MAX may round up to 2**64 in C.
-        valid = f"value >= {low}.0 && value < {high}.0"
+        valid = integer_range(result.elem_type, "value")
         stored = f"({target})value"
     definition = f"""static int {name}({target}* out, const {c_type(source.elem_type)}* in, size_t count)
 {{
@@ -108,6 +104,28 @@ def _checked_integer_cast(context: NodeContext) -> NodeEmission:
         functions=(*conversions.helpers, CFunction(name, definition)),
         statements=(call,),
     )
+
+
+def integer_range(elem_type: int, value: str) -> str:
+    """Check a truncated float before casting. UINT64_MAX can round up to 2**64."""
+    unsigned = elem_type in UNSIGNED_TYPES
+    high = 1 << (element_bits(elem_type) - int(not unsigned))
+    low = 0 if unsigned else -high
+    return f"{value} >= {low}.0 && {value} < {high}.0"
+
+
+def integer_result(
+    context: NodeContext, expression: str, helpers: list[CFunction]
+) -> str:
+    """Narrow unsigned arithmetic to the output tensor's integer representation."""
+    elem_type = context.require_output(0).elem_type
+    width = element_bits(elem_type)
+    bits = f"(uint{width}_t)({expression})"
+    if elem_type in UNSIGNED_TYPES:
+        return bits
+    signed = signed_integer(context.prefix, width)
+    helpers.append(signed)
+    return f"{signed.name}({bits})"
 
 
 def signed_integer(prefix: str, width: int) -> CFunction:

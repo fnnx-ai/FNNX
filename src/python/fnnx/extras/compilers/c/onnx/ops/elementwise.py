@@ -14,6 +14,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
     HALF_TYPES,
     UNSIGNED_TYPES,
     c_type,
+    element_bits,
     element_type_name,
 )
 from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS, scalar_literal
@@ -34,6 +35,7 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     math_suffix,
     pointwise,
 )
+from fnnx.extras.compilers.c.onnx.ops.casts import integer_range, integer_result
 from fnnx.extras.compilers.c.onnx.ops.seeded import seeded_dropout
 
 # Numpy-style multidirectional broadcasting arrived at opset 7; 13 and 14 only widened the
@@ -134,12 +136,12 @@ $guard    {
         uint64_t remaining = (uint64_t)exponent;
         while (remaining > 0) {
             if (remaining & 1) {
-                accumulator = ($unsigned)(accumulator * factor);
+                accumulator = ($unsigned)((uintmax_t)accumulator * factor);
             }
-            factor = ($unsigned)(factor * factor);
+            factor = ($unsigned)((uintmax_t)factor * factor);
             remaining >>= 1;
         }
-        return ($element)accumulator;
+        return $store;
     }
 }""")
 
@@ -194,11 +196,28 @@ def _variadic_operands(context: NodeContext) -> tuple[TensorRef, ...]:
 
 
 def _arithmetic(context: NodeContext, *, operator: str) -> NodeEmission:
+    result = context.require_output(0)
+    expression = f"x0 {operator} x1"
+    helpers: list[CFunction] = []
+    checks: tuple[str, ...] = ()
+    if result.elem_type not in FLOAT_TYPES | HALF_TYPES:
+        if operator == "/":
+            checks = ("if (!x1) return 1;",)
+            if result.elem_type not in UNSIGNED_TYPES:
+                minimum = f"INT{element_bits(result.elem_type)}_MIN"
+                expression = f"x0 == {minimum} && x1 == -1 ? x0 : x0 / x1"
+        else:
+            # Even unsigned 16-bit operands can promote to signed int on multiply.
+            expression = integer_result(
+                context, f"(uintmax_t)x0 {operator} (uintmax_t)x1", helpers
+            )
     return elementwise(
         context,
-        expression=f"x0 {operator} x1",
+        expression=expression,
         operands=(context.require_input(0), _right_operand(context)),
-        result=context.require_output(0),
+        result=result,
+        helpers=helpers,
+        checks=checks,
     )
 
 
@@ -301,27 +320,38 @@ def _pow(context: NodeContext) -> NodeEmission:
     base = context.require_input(0)
     exponent = _right_operand(context)
     result = context.require_output(0)
-    helpers: tuple[CFunction, ...] = ()
+    helpers: list[CFunction] = []
+    checks: tuple[str, ...] = ()
     if result.elem_type in FLOAT_TYPES and exponent.elem_type == result.elem_type:
         expression = f"pow{math_suffix(result.elem_type)}(x0, x1)"
-    elif result.elem_type in FLOAT_TYPES or exponent.elem_type in FLOAT_TYPES:
+    elif result.elem_type in FLOAT_TYPES:
         # numpy promotes a mixed pair to float64 and casts the result back to the base's
         # type, so the double-precision call is what has to be matched here.
         expression = f"({c_type(result.elem_type)})pow((double)x0, (double)x1)"
+    elif exponent.elem_type in FLOAT_TYPES:
+        checks = (
+            "const double value = trunc(pow((double)x0, (double)x1));",
+            f"if (!({integer_range(result.elem_type, 'value')})) return 1;",
+        )
+        expression = f"({c_type(result.elem_type)})value"
     else:
-        helper = _integer_pow(context, result.elem_type, exponent.elem_type)
-        helpers = (helper,)
+        store = integer_result(context, "accumulator", helpers)
+        helper = _integer_pow(context, result.elem_type, exponent.elem_type, store)
+        helpers.append(helper)
         expression = f"{helper.name}(x0, x1)"
     return elementwise(
         context,
         expression=expression,
         operands=(base, exponent),
+        checks=checks,
         result=result,
         helpers=helpers,
     )
 
 
-def _integer_pow(context: NodeContext, elem_type: int, exponent_type: int) -> CFunction:
+def _integer_pow(
+    context: NodeContext, elem_type: int, exponent_type: int, store: str
+) -> CFunction:
     name = f"{context.prefix}_integer_pow_{c_type(elem_type)}_{c_type(exponent_type)}"
     return CFunction(
         name,
@@ -330,6 +360,7 @@ def _integer_pow(context: NodeContext, elem_type: int, exponent_type: int) -> CF
             element=c_type(elem_type),
             exponent=c_type(exponent_type),
             unsigned=c_type(_UNSIGNED_COUNTERPARTS[elem_type]),
+            store=store,
             guard="" if exponent_type in UNSIGNED_TYPES else _NEGATIVE_EXPONENT_GUARD,
         ),
     )
@@ -341,7 +372,15 @@ def _abs(context: NodeContext) -> NodeEmission:
         return pointwise(context, "fabs$f(x0)")
     if result.elem_type in UNSIGNED_TYPES:
         return pointwise(context, "x0")
-    return pointwise(context, "(x0 < $zero) ? ($element)-x0 : x0")
+    minimum = f"INT{element_bits(result.elem_type)}_MIN"
+    return pointwise(context, f"x0 < 0 && x0 != {minimum} ? -x0 : x0")
+
+
+def _neg(context: NodeContext) -> NodeEmission:
+    dtype = context.require_output(0).elem_type
+    if dtype in FLOAT_TYPES | HALF_TYPES:
+        return pointwise(context, "-x0")
+    return pointwise(context, f"x0 == INT{element_bits(dtype)}_MIN ? x0 : -x0")
 
 
 def _sign(context: NodeContext) -> NodeEmission:
@@ -499,7 +538,7 @@ register_kernel("", "Mean", _ACCUMULATE_VERSIONS, partial(_accumulate, average=T
 register_kernel("", "Mod", _MOD_VERSIONS, _mod)
 register_kernel("", "Pow", _POW_VERSIONS, _pow)
 register_kernel("", "Abs", _ABS_VERSIONS, _abs)
-register_kernel("", "Neg", _NEG_VERSIONS, partial(pointwise, template="-x0"))
+register_kernel("", "Neg", _NEG_VERSIONS, _neg)
 register_kernel("", "Sign", _SIGN_VERSIONS, _sign)
 register_kernel("", "Clip", _CLIP_ATTRIBUTE_VERSIONS, _clip_from_attributes)
 register_kernel("", "Clip", _CLIP_INPUT_VERSIONS, _clip_from_inputs)

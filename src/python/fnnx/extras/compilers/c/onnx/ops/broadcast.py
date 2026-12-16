@@ -23,7 +23,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
     c_type,
     element_type_name,
 )
-from fnnx.extras.compilers.c.onnx.emit import scalar_literal
+from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS, scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
@@ -34,19 +34,19 @@ from fnnx.extras.compilers.c.onnx.kernels import (
 from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 _POINTWISE_TEMPLATE = Template("""\
-static void $name(
+static $returns $name(
 $parameters,
     size_t count)
 {
     size_t index;
     for (index = 0; index < count; ++index) {
-$reads
+$reads$checks
         out[index] = $expression;
-    }
+    }$finish
 }""")
 
 _BROADCAST_TEMPLATE = Template("""\
-static void $name(
+static $returns $name(
 $parameters,
     size_t count,
     int rank,
@@ -63,9 +63,9 @@ $offsets
             remainder /= shape[axis];
 $accumulate
         }
-$reads
+$reads$checks
         out[index] = $expression;
-    }
+    }$finish
 }""")
 
 # numpy's `minimum`/`maximum`, which ONNX's Min, Max, Clip, HardSigmoid and Celu are all
@@ -98,6 +98,7 @@ def elementwise(
     context: NodeContext,
     *,
     expression: str,
+    checks: Sequence[str] = (),
     operands: Sequence[TensorRef],
     result: TensorRef,
     scalars: Sequence[Scalar] = (),
@@ -137,16 +138,22 @@ def elementwise(
     arguments = [result.expr, *(operand.expr for operand in operands)]
     arguments += [scalar_literal(scalar.value, scalar.elem_type) for scalar in scalars]
 
+    common = {
+        "name": name,
+        "parameters": ",\n".join(parameters),
+        "returns": "int" if checks else "void",
+        "checks": "".join(f"\n        {line}" for line in checks),
+        "expression": expression,
+        "finish": "\n    return 0;" if checks else "",
+    }
     if aligned:
         definition = _POINTWISE_TEMPLATE.substitute(
-            name=name,
-            parameters=",\n".join(parameters),
+            **common,
             reads=_reads(
                 operands,
                 lambda index: "0" if operands[index].uniform else "index",
                 conversions,
             ),
-            expression=expression,
         )
         call = _call(name, [*arguments, f"{result.elem_count}u"])
     else:
@@ -155,8 +162,7 @@ def elementwise(
             for operand in operands
         ]
         definition = _BROADCAST_TEMPLATE.substitute(
-            name=name,
-            parameters=",\n".join(parameters),
+            **common,
             stride_parameters=",\n".join(
                 f"    const size_t* strides{index}" for index in range(len(operands))
             ),
@@ -168,7 +174,6 @@ def elementwise(
                 for index in range(len(operands))
             ),
             reads=_reads(operands, lambda index: f"offset{index}", conversions),
-            expression=expression,
         )
         call = _call(
             name,
@@ -180,6 +185,9 @@ def elementwise(
                 *(extents(stride) for stride in strides),
             ],
         )
+    if checks:
+        status = f"{context.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        call = f"if ({call.removesuffix(';')} != 0) return {status};"
     if conversions is not None:
         helpers = (*conversions.helpers, *helpers)
     # Both loops load all scalars before storing out[index]. A broadcast

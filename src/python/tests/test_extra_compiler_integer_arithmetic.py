@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,14 +15,14 @@ pytest.importorskip("onnx")
 
 from onnx import NodeProto, TensorProto as T, helper
 
-from fnnx.extras.compilers.c import CompiledModel, compile_onnx, harness
+from fnnx.extras.compilers.c import CompiledModel, HarnessError, compile_onnx, harness
 
 
 def _compile(
     tmp_path: Path,
     nodes: list[NodeProto],
     inputs: dict[str, np.ndarray],
-    outputs: dict[str, int],
+    outputs: Mapping[str, int],
     shape: tuple[int, ...],
 ) -> CompiledModel:
     tensor = helper.make_tensor_value_info
@@ -81,6 +82,63 @@ def test_integer_products_wrap_before_requantization(tmp_path: Path, op: str) ->
     )
 
 
+def _wrapped(value: int, dtype: np.dtype) -> int:
+    info = np.iinfo(dtype)
+    return int((value - info.min) % (1 << info.bits) + info.min)
+
+
+@pytest.mark.parametrize(
+    "name", ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"]
+)
+def test_integer_pointwise_endpoints(tmp_path: Path, name: str) -> None:
+    dtype = np.dtype(name)
+    info = np.iinfo(dtype)
+    x = np.array([info.min, info.max, info.max - 1, 0, 7], dtype)
+    y = np.array([-1 if info.min else 1, info.max, 2, 1, 3], dtype)
+    inputs = {"x": x, "y": y}
+    ops = ["Add", "Sub", "Mul", "Div"]
+    nodes = [helper.make_node(op, ["x", "y"], [op]) for op in ops]
+    if info.min:
+        ops.extend(["Neg", "Abs"])
+        nodes.extend(helper.make_node(op, ["x"], [op]) for op in ["Neg", "Abs"])
+    outputs = dict.fromkeys(ops, helper.np_dtype_to_tensor_dtype(dtype))
+    native = _compile(tmp_path, nodes, inputs, outputs, x.shape)
+    actual = native.run(inputs)
+    for i, (a, b) in enumerate(zip(x.tolist(), y.tolist(), strict=True)):
+        division = abs(a) // abs(b) * (-1 if (a < 0) != (b < 0) else 1)
+        for key, value in zip(ops, [a + b, a - b, a * b, division, -a, abs(a)]):
+            assert actual[key][i].item() == _wrapped(value, dtype)
+    y[-1] = 0
+    with pytest.raises(HarnessError, match="status 1"):
+        native.run(inputs)
+
+
+def test_checked_integer_broadcast_and_mixed_power(tmp_path: Path) -> None:
+    inputs = {
+        "x": np.array([4, -4], np.int32),
+        "y": np.array(2, np.int32),
+        "e": np.array([0.5, 3.0]),
+    }
+    nodes = [
+        helper.make_node("Div", ["x", "y"], ["q"]),
+        helper.make_node("Pow", ["x", "e"], ["p"]),
+        helper.make_node("Pow", ["x", "y"], ["square"]),
+    ]
+    outputs = dict.fromkeys(("q", "p", "square"), T.INT32)
+    native = _compile(tmp_path, nodes, inputs, outputs, (2,))
+    actual = native.run(inputs)
+    np.testing.assert_array_equal(actual["q"], [2, -2])
+    np.testing.assert_array_equal(actual["p"], [2, -64])
+    np.testing.assert_array_equal(actual["square"], [16, 16])
+    for bad in (
+        {"y": np.array(0, np.int32)},
+        *({"e": np.array([0.5, v])} for v in (0.5, 32.0, np.nan, np.inf)),
+    ):
+        with pytest.raises(HarnessError, match="status 1"):
+            native.run({**inputs, **bad})
+    np.testing.assert_array_equal(native.run(inputs)["q"], [2, -2])
+
+
 _SANITIZE = "-fsanitize=undefined,float-cast-overflow"
 
 
@@ -116,3 +174,6 @@ if __name__ == "__main__":
     with patch.object(harness, "STRICT_FLAGS", flags):
         for kind in ("MatMul", "Conv"):
             test_integer_products_wrap_before_requantization(directory, kind)
+        for dtype_name in ("int32", "int64", "uint16"):
+            test_integer_pointwise_endpoints(directory, dtype_name)
+        test_checked_integer_broadcast_and_mixed_power(directory)
