@@ -32,7 +32,7 @@ from onnx import TensorProto
 from onnx.defs import get_schema
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_type_name
+from fnnx.extras.compilers.c.onnx.dtypes import HALF_TYPES, c_type, element_type_name
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
@@ -48,6 +48,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 from fnnx.extras.compilers.c.onnx.ops.window import (
     auto_pad_mode,
     declared_pads,
@@ -96,7 +97,7 @@ $parameters)
                 $element* result =
                     out + (batch * groups * group_filters + channel_index) * output_size;
                 for (position = 0; position < output_size; ++position) {
-                    $element sum = (bias != NULL) ? bias[channel_index] : $zero;
+                    $accumulator sum = (bias != NULL) ? $bias : $zero;
                     for (tap = 0; tap < window_size; ++tap) {
                         size_t remaining_position = position;
                         size_t remaining_tap = tap;
@@ -123,12 +124,11 @@ $parameters)
                         }
                         if (inside) {
                             for (channel = 0; channel < group_channels; ++channel) {
-                                sum += plane[channel * input_size + offset]
-                                     * window[channel * window_size + tap];
+                                sum += $sample * $weight;
                             }
                         }
                     }
-                    result[position] = sum;
+                    result[position] = $store;
                 }
             }
         }
@@ -488,12 +488,20 @@ def _legacy_conv(context: NodeContext) -> NodeEmission:
     if not 2 <= len(context.inputs) <= 3 or len(context.outputs) != 1:
         raise CompileError(f"{label} expects two or three inputs and one output.")
     elem_type = context.require_input(0).elem_type
-    if elem_type not in (TensorProto.FLOAT, TensorProto.DOUBLE) or any(
+    supported = (
+        (TensorProto.FLOAT, TensorProto.DOUBLE, TensorProto.FLOAT16)
+        if op == "Conv"
+        else (TensorProto.FLOAT, TensorProto.DOUBLE)
+    )
+    if elem_type not in supported or any(
         operand.elem_type != elem_type
         for operand in (*context.inputs, *context.outputs)
         if operand is not None
     ):
-        raise CompileError(f"{label} requires matching float32 or float64 tensors.")
+        expected = (
+            "float16, float32 or float64" if op == "Conv" else "float32 or float64"
+        )
+        raise CompileError(f"{label} requires matching {expected} tensors.")
 
     seen: set[str] = set()
     for attr in context.node.attribute:
@@ -535,18 +543,34 @@ def _conv(context: NodeContext) -> NodeEmission:
     weights = context.require_input(1)
     bias = context.optional_input(2)
     result = context.require_output(0)
+    if any(
+        tensor is not None and tensor.elem_type != result.elem_type
+        for tensor in (source, weights, bias)
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: `Conv` requires matching tensor types."
+        )
     geometry = convolution_geometry(context, source, weights)
     verify_bias(context, bias, geometry.groups * geometry.group_filters)
     verify_shape(context, result, geometry.result_shape)
     if result.elem_count == 0:
         return NodeEmission(functions=(), statements=())
 
-    element = c_type(result.elem_type)
-    name = kernel_name(context, element)
+    dtype = result.elem_type
+    element = c_type(dtype)
+    half = dtype in HALF_TYPES
+    accumulator = TensorProto.FLOAT if half else dtype
+    conversions = Conversions(context.prefix)
+    name = kernel_name(context, element_type_name(dtype).lower() if half else element)
     definition = _TEMPLATE.substitute(
         name=name,
         element=element,
-        zero=scalar_literal(0, result.elem_type),
+        accumulator=c_type(accumulator),
+        zero=scalar_literal(0, accumulator),
+        bias=conversions.operand(dtype, "bias[channel_index]"),
+        sample=conversions.operand(dtype, "plane[channel * input_size + offset]"),
+        weight=conversions.operand(dtype, "window[channel * window_size + tap]"),
+        store=conversions.write(dtype, "sum") if half else "sum",
         parameters=WINDOW_PARAMETERS,
     )
     call = call_kernel(
@@ -559,7 +583,10 @@ def _conv(context: NodeContext) -> NodeEmission:
             *geometry.arguments,
         ],
     )
-    return NodeEmission(functions=(CFunction(name, definition),), statements=(call,))
+    return NodeEmission(
+        functions=(*conversions.helpers, CFunction(name, definition)),
+        statements=(call,),
+    )
 
 
 def convolution_geometry(

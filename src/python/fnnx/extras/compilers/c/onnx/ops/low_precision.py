@@ -34,6 +34,12 @@ class Conversions:
                 return f"(({value} ^ {sign}) - {sign})"
         return value
 
+    def operand(self, elem_type: int, value: str) -> str:
+        """Promote compact floating operands to float for arithmetic."""
+        if elem_type in BINARY_FORMATS:
+            return f"(float){self.read(elem_type, value)}"
+        return self.read(elem_type, value)
+
     def write(self, elem_type: int, value: str, *, saturate: bool = False) -> str:
         if elem_type in BINARY_FORMATS:
             encode = _encoder(self.prefix, elem_type, saturate)

@@ -135,11 +135,18 @@ POINTWISE_FORMATS.update(
 )
 
 
+_REDUCED_FORMATS = {
+    **POINTWISE_FORMATS,
+    "CausalConvWithState": HALF_TYPES,
+    "Conv": HALF_TYPES,
+}
+
+
 def supports_storage(node: NodeProto, types: Mapping[str, TypeProto]) -> bool:
     standard = node.domain in ("", "ai.onnx")
     if standard and node.op_type in _STORAGE_OPS:
         return True
-    allowed = POINTWISE_FORMATS.get(node.op_type, ()) if standard else ()
+    allowed = _REDUCED_FORMATS.get(node.op_type, ()) if standard else ()
     for name in (*node.input, *node.output):
         if name in types:
             elem_type = types[name].tensor_type.elem_type
