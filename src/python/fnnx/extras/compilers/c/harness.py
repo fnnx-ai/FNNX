@@ -40,7 +40,12 @@ from fnnx.extras.compilers.c.sequence_view import (
     pack_sequence,
     unpack_sequence,
 )  # noqa: E402
-from fnnx.extras.compilers.c.string_view import StringView, pack_strings, unpack_strings  # noqa: E402
+from fnnx.extras.compilers.c.string_view import (  # noqa: E402
+    StringBuffer,
+    StringView,
+    pack_strings,
+    unpack_strings,
+)
 
 # The artifact's build contract: what the generated header must compile cleanly under.
 STRICT_FLAGS = ("-std=c99", "-Wall", "-Wextra", "-Werror", "-Werror=vla")
@@ -106,6 +111,7 @@ class TensorSpec:
     length_axis: int | None = None
     sequence_parts: int | None = None
     string_parts: int = 1
+    string_buffer: bool = False
     nullable: bool = False
     sequence_axis: int | None = None
     sequence_keepdims: bool = True
@@ -220,7 +226,10 @@ class CompiledModel:
         outputs = _tensor_specs(description["outputs"])
         function.restype = ctypes.c_int
         function.argtypes = [ctypes.c_int32] * len(self._dims) + [ctypes.c_void_p] * (
-            len(inputs) + len(outputs) + sum(spec.length_count > 0 for spec in outputs)
+            len(inputs)
+            + len(outputs)
+            + sum(spec.length_count > 0 for spec in outputs)
+            + sum(spec.string_buffer for spec in outputs)
         )
         return _Entrypoint(label, symbol, inputs, outputs, function, self._dims)
 
@@ -251,11 +260,25 @@ class _Entrypoint:
             if spec.length_count
         }
         buffers = (*arguments, *results.values())
-        status = self.call(
+        storage = [StringBuffer() for spec in self.outputs if spec.string_buffer]
+        parameters = (
             *[sizes[dim.name] for dim in self.dims],
             *[None if buffer is None else buffer.ctypes.data for buffer in buffers],
             *[ctypes.byref(length) for length in lengths.values()],
+            *[ctypes.byref(item) for item in storage],
         )
+        status = self.call(*parameters)
+        if storage:
+            if status != 0:
+                raise HarnessError(
+                    f"{self.label}: invalid ASCII input or output shape for StringNormalizer."
+                )
+            for item in storage:
+                payload = ctypes.create_string_buffer(max(1, item.required))
+                owners.append(payload)
+                item.data = ctypes.addressof(payload)
+                item.capacity = item.required
+            status = self.call(*parameters)
         if status != 0:
             raise HarnessError(
                 f"{self.label}: `{self.symbol}` returned status {status}."
@@ -456,6 +479,7 @@ def _tensor_specs(
             sequence_keepdims=description.get("sequence_keepdims", True),
             sequence_parts=description.get("sequence_parts"),
             string_parts=description.get("string_parts", 1),
+            string_buffer="string_buffer_parameter" in description,
         )
         for description in descriptions
     )

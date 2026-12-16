@@ -47,6 +47,7 @@ def render_header(program: Program) -> str:
         "#endif",
         "",
         *_string_declarations(program),
+        *_string_buffer_declarations(program),
         *_sequence_declarations(program),
         *_status_enum(program),
         *_footprint_macros(program),
@@ -123,12 +124,46 @@ def _string_declarations(program: Program) -> list[str]:
     ):
         return []
     return [
+        *(
+            ["/* StringNormalizer accepts ASCII inputs only. */"]
+            if any(f.name.endswith("_stringnormalizer") for f in program.functions)
+            else []
+        ),
         "#ifndef FNNX_STRING_VIEW_ABI_V1",
         "#define FNNX_STRING_VIEW_ABI_V1",
         "/* Borrowed UTF-8 bytes, including embedded NUL. Empty views may use NULL.",
         "   Output views can reference input bytes. Keep those alive while consuming results. */",
         "typedef struct { const unsigned char* data; size_t length; } fnnx_string_view;",
         "#endif",
+        "",
+    ]
+
+
+def _string_buffer_declarations(program: Program) -> list[str]:
+    if not any(t.string_buffer for t in program.outputs):
+        return []
+    return [
+        "#ifndef FNNX_STRING_BUFFER_ABI_V1",
+        "#define FNNX_STRING_BUFFER_ABI_V1",
+        "typedef struct { unsigned char* data; size_t capacity; size_t required; } fnnx_string_buffer;",
+        "static inline int fnnx_string_bytes_bound(const fnnx_string_view* x, size_t count, size_t* bytes)",
+        "{",
+        "    size_t i, total = 0;",
+        "    if (!bytes || (!x && count)) return 1;",
+        "    for (i = 0; i < count; ++i) {",
+        "        if (x[i].length > SIZE_MAX - total) return 1;",
+        "        total += x[i].length;",
+        "    }",
+        "    *bytes = total;",
+        "    return 0;",
+        "}",
+        "#endif",
+        "/* Pass one buffer per case-changing output.",
+        "   Query all exact byte counts together using {NULL, 0, 0} in each buffer.",
+        "   This sets required without writing outputs. Output and length pointers may be NULL.",
+        "   To run directly, fnnx_string_bytes_bound sums a source's input lengths.",
+        "   Supply disjoint writable data (non-NULL even at zero bytes) and capacity.",
+        "   Output views borrow this storage. Keep it alive while consuming results. */",
         "",
     ]
 
@@ -302,6 +337,7 @@ def _tensor_macros(
     inputs: Iterable[IOTensor], outputs: Iterable[IOTensor], *, owner: str
 ) -> list[str]:
     lines: list[str] = []
+    inputs = tuple(inputs)
     for role, tensors in (("Input", inputs), ("Output", outputs)):
         for tensor in tensors:
             lines.append(
@@ -316,6 +352,13 @@ def _tensor_macros(
             lines.append(
                 f"#define {tensor.macro}_COUNT {tensor.elem_count * tensor.string_parts}"
             )
+            if tensor.string_buffer:
+                source = next(
+                    t for t in inputs if t.name == tensor.string_buffer_source
+                )
+                lines.append(
+                    f"/* {tensor.string_buffer} capacity bound: sum of byte lengths in {source.c_name}. */"
+                )
             if tensor.string_parts > 1:
                 lines.append(
                     "/* COUNT gives the view count. Each logical string uses consecutive views. */"
@@ -463,10 +506,32 @@ def _entry_definition(
     body: Iterable[str],
 ) -> list[str]:
     lines = [f"int {symbol}({_signature(program, inputs, outputs)})", "{"]
+    storage = [t.string_buffer for t in outputs if t.string_buffer]
+    status = f"{program.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+    if storage:
+        first = storage[0]
+        for i, name in enumerate(storage):
+            lines.append(
+                f"    if (!{name} || (!{name}->data && {name}->capacity)) return {status};"
+            )
+            if i:
+                lines.append(
+                    f"    if ((!{name}->data) != (!{first}->data)) return {status};"
+                )
+            for previous in storage[:i]:
+                lines.append(
+                    f"    if ({name} == {previous} || ({name}->data && {name}->data == {previous}->data)) return {status};"
+                )
+        for tensor in outputs:
+            if tensor.elem_count:
+                lines.append(
+                    f"    if ({first}->data && !{tensor.c_name}) return {status};"
+                )
     for tensor in outputs:
         if tensor.length_name:
+            condition = f"{storage[0]}->data && " if storage else ""
             lines.append(
-                f"    if ({tensor.length_name} == NULL) return {program.prefix.upper()}_{INVALID_ARGUMENT_STATUS};"
+                f"    if ({condition}{tensor.length_name} == NULL) return {status};"
             )
     for statement in (*_dim_guard(program), *_string_guards(program, inputs), *body):
         lines.extend(f"    {line}" if line else "" for line in statement.splitlines())
@@ -534,6 +599,11 @@ def _signature(
     ]
     parameters += [
         f"size_t* {tensor.length_name}" for tensor in outputs if tensor.length_name
+    ]
+    parameters += [
+        f"fnnx_string_buffer* {tensor.string_buffer}"
+        for tensor in outputs
+        if tensor.string_buffer
     ]
     return ", ".join(parameters) if parameters else "void"
 

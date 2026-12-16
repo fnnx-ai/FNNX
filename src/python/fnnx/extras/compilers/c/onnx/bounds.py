@@ -23,7 +23,14 @@ from fnnx.extras.compilers.c.onnx.shapes import (
 
 Shape = tuple[int, ...]
 _BOUNDED_OUTPUT_OPS = frozenset(
-    {"NonZero", "Compress", "Unique", "NonMaxSuppression", "StringSplit"}
+    {
+        "NonZero",
+        "Compress",
+        "Unique",
+        "NonMaxSuppression",
+        "StringSplit",
+        "StringNormalizer",
+    }
 )
 
 
@@ -42,6 +49,12 @@ def _capacities(
     node: NodeProto, inputs: list[Shape], constants: Mapping[str, TensorProto]
 ) -> tuple[tuple[Shape, int | None], ...]:
     source = inputs[0]
+    if node.op_type == "StringNormalizer":
+        if len(source) != 1 and not (len(source) == 2 and source[0] == 1):
+            raise CompileError(
+                f"Node `{node.name}`: StringNormalizer requires [C] or [1, C]."
+            )
+        return (((*source[:-1], max(1, source[-1])), len(source) - 1),)
     if node.op_type == "StringSplit":
         count = math.prod(source)
         if not count:
@@ -128,7 +141,9 @@ def bound_outputs(graph: GraphProto) -> dict[str, int]:
             capacity, axis = capacities[index]
             expected = (
                 types[node.input[0]].tensor_type.elem_type
-                if index == 0 and node.op_type in {"Compress", "Unique", "StringSplit"}
+                if index == 0
+                and node.op_type
+                in {"Compress", "Unique", "StringSplit", "StringNormalizer"}
                 else TensorProto.INT64
             )
             shape, axis = _checked_shape(

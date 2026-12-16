@@ -72,6 +72,8 @@ class IOTensor:
     sequence_axis: int | None = None
     sequence_keepdims: bool = True
     string_parts: int = 1
+    string_buffer: str | None = None
+    string_buffer_source: str | None = None
     view: SequenceViewSpec | None = None
 
     @property
@@ -252,6 +254,9 @@ class _ProgramBuilder:
     types: dict[str, TypeProto] = field(init=False)
     constants: dict[str, TensorProto] = field(init=False)
     string_parts: dict[str, int] = field(init=False)
+    buffer_sources: dict[str, str] = field(default_factory=dict, init=False)
+    string_buffers: dict[str, tuple[str, str]] = field(default_factory=dict, init=False)
+    prechecks: list[str] = field(default_factory=list, init=False)
     lengths: dict[str, str] = field(default_factory=dict, init=False)
     slots: dict[str, _Slot] = field(default_factory=dict, init=False)
     depth: int = field(default=0, init=False)
@@ -315,6 +320,7 @@ class _ProgramBuilder:
                 f"Node `{producer.name}` (`{producer.op_type}`): pipeline connections "
                 "require fixed output lengths."
             )
+        self._plan_string_buffers()
         inputs = self._plan_inputs()
         self._check_extents()
         self._plan_weights()
@@ -328,6 +334,16 @@ class _ProgramBuilder:
             for tensor in (*inputs, *outputs)
             if tensor.c_name not in self.referenced
         ]
+        prologue = unused
+        if self.string_buffers:
+            storage = self.string_buffers.values()
+            prologue.extend(f"size_t {required};" for _, required in storage)
+            prologue.extend(self.prechecks)
+            prologue.extend(
+                f"{param}->required = {required};" for param, required in storage
+            )
+            first, _ = next(iter(storage))
+            prologue.append(f"if (!{first}->data) return {self.prefix.upper()}_OK;")
         return Program(
             prefix=self.prefix,
             graph_name=self.graph.name,
@@ -346,12 +362,43 @@ class _ProgramBuilder:
                 buffer for buffer in self.scratch if buffer.symbol in self.referenced
             ),
             functions=tuple(self.functions.values()),
-            body=tuple(unused + self.statements),
+            body=tuple(prologue + self.statements),
             labels=labels,
             runtime_dims=self.runtime_dims,
-            body_owners=tuple([""] * len(unused) + self.statement_owners),
+            body_owners=tuple([""] * len(prologue) + self.statement_owners),
             buffer_uses=tuple(self.buffer_uses),
         )
+
+    def _plan_string_buffers(self) -> None:
+        # The size query must be executable before any model output is touched.
+        for node in self.graph.node:
+            if normalize_domain(node.domain) or node.op_type != "StringNormalizer":
+                continue
+            action = next(
+                (a.s for a in node.attribute if a.name == "case_change_action"), b"NONE"
+            )
+            if action == b"NONE":
+                continue
+            if action not in (b"UPPER", b"LOWER"):
+                raise CompileError(
+                    f"Node `{node.name}`: invalid StringNormalizer case_change_action."
+                )
+            if (
+                self.requested_scope is not None
+                or len(node.input) != 1
+                or len(node.output) != 1
+                or node.input[0] not in {v.name for v in self.graph.input}
+                or node.output[0] not in {v.name for v in self.graph.output}
+                or any(
+                    node.output[0] in (*n.input, *outer_scope_names(n))
+                    for n in self.graph.node
+                )
+            ):
+                raise CompileError(
+                    f"Node `{node.name}`: StringNormalizer case changes require a direct "
+                    "graph input and a terminal graph output."
+                )
+            self.buffer_sources[node.output[0]] = node.input[0]
 
     def _plan_labels(self, outputs: tuple[IOTensor, ...]) -> tuple[LabelTable, ...]:
         """Give every class-label table a symbol and a macro, keyed to its output tensor."""
@@ -756,6 +803,7 @@ class _ProgramBuilder:
             constants=self.constants,
         )
         emission = spec.generator(context)
+        self.prechecks.extend(emission.prechecks)
         for function in emission.functions:
             self._add_function(function)
         for constant in emission.constants:
@@ -964,6 +1012,7 @@ class _ProgramBuilder:
             self.lengths.get(slot.expr),
             sequence_width=sequence.width if sequence else None,
             string_parts=parts,
+            string_buffer=self.string_buffers.get(name) if self.depth == 0 else None,
         )
 
     def _add_function(self, function: CFunction) -> None:
@@ -1082,6 +1131,11 @@ class _ProgramBuilder:
             self.lengths[c_name] = self.names.assign(
                 f"{c_name}_length", fallback="length"
             )
+        string_buffer = None
+        if role == "OUTPUT" and name in self.buffer_sources:
+            string_buffer = self.names.assign(f"{c_name}_bytes", fallback="bytes_out")
+            required = self.names.assign(f"{c_name}_required", fallback="required")
+            self.string_buffers[name] = (string_buffer, required)
         return IOTensor(
             name,
             c_name,
@@ -1095,6 +1149,8 @@ class _ProgramBuilder:
             sequence_axis=sequence_axis,
             sequence_keepdims=sequence.keepdims if sequence else True,
             string_parts=self.string_parts.get(name, 1),
+            string_buffer=string_buffer,
+            string_buffer_source=self.buffer_sources.get(name),
             view=self.prepared.views.get(name),
         )
 

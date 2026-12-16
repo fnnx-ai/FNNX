@@ -169,7 +169,9 @@ class Variant:
     label: str
     shapes: tuple[tuple[int, ...] | None, ...]
     attributes: Mapping[str, Any] = field(default_factory=dict)
-    values: Mapping[int, float | Sequence[float]] = field(default_factory=dict)
+    values: Mapping[int, float | Sequence[float] | Sequence[str]] = field(
+        default_factory=dict
+    )
     domains: Mapping[int, Domain] = field(default_factory=dict)
     operand_types: Mapping[int, int] = field(default_factory=dict)
     versions: tuple[int, ...] | None = None
@@ -2295,8 +2297,8 @@ _TRANSPOSE_VARIANTS = _typed_at(
 )
 
 
-def _string_concat_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
-    # np.char.add returns a NumPy Unicode scalar for two rank-zero operands.
+def _string_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    # Both np.char.add on scalars and StringNormalizer can return Unicode.
     # Preserve its value and shape in the object storage declared by ONNX.
     (output,) = ReferenceEvaluator(model).run(None, dict(feeds))
     return [np.asarray(output, dtype=object)]
@@ -6192,11 +6194,37 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         ),
         storage_types=frozenset({TensorProto.STRING}),
     ),
+    ("", "StringNormalizer"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant(
+                "sensitive",
+                ((4,),),
+                {
+                    "case_change_action": "LOWER",
+                    "stopwords": ["A"],
+                    "is_case_sensitive": 1,
+                },
+                values={0: ["A", "a", "YES", "A"]},
+            ),
+            Variant(
+                "insensitive",
+                ((1, 4),),
+                {"case_change_action": "UPPER", "stopwords": ["a"]},
+                values={0: ["A", "a", "No", "YEs"]},
+            ),
+            Variant(
+                "all_filtered", ((2,),), {"stopwords": ["a"]}, values={0: ["a", "a"]}
+            ),
+        ),
+        storage_types=frozenset({TensorProto.STRING}),
+        oracle=_string_outputs,
+    ),
     ("", "StringConcat"): Sweep(
         Kind.POINTWISE,
         _BROADCAST_VARIANTS,
         storage_types=frozenset({TensorProto.STRING}),
-        oracle=_string_concat_outputs,
+        oracle=_string_outputs,
     ),
     ("", "Flatten"): Sweep(Kind.POINTWISE, _FLATTEN_VARIANTS),
     # The operand describing the result's shape is carried in the model as an initializer:

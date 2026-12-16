@@ -32,6 +32,7 @@ class TensorRef:
     nullable: bool = False
     sequence_width: int | None = None
     string_parts: int = 1
+    string_buffer: tuple[str, str] | None = None
 
     @property
     def elem_count(self) -> int:
@@ -173,6 +174,7 @@ class NodeEmission:
     statements: tuple[str, ...]
     scratch: tuple[ScratchBuffer, ...] = ()
     constants: tuple[ConstantData, ...] = ()
+    prechecks: tuple[str, ...] = ()
 
 
 KernelGenerator = Callable[[NodeContext], NodeEmission]

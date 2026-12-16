@@ -78,6 +78,8 @@ def sanitize_identifier(name: str, *, fallback: str) -> str:
         cleaned = f"v_{cleaned}"
     if cleaned in C_KEYWORDS or cleaned in {
         "fnnx_string_view",
+        "fnnx_string_buffer",
+        "fnnx_string_bytes_bound",
         "fnnx_tensor_view",
         "fnnx_sequence_view",
         "fnnx_sequence_part",

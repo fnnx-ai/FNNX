@@ -40,6 +40,22 @@ def _model(
     )
 
 
+def _run_c(compiler: str, source: Path) -> None:
+    binary = source.with_suffix("")
+    subprocess.run(
+        [
+            compiler,
+            *harness.STRICT_FLAGS,
+            "-pedantic-errors",
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)
+
+
 def _alias(extent: int | str) -> ModelProto:
     return _model([], {"x": (T.STRING, [extent])}, {"x": (T.STRING, [extent])})
 
@@ -131,19 +147,7 @@ int main(void) {
 """,
         encoding="ascii",
     )
-    binary = tmp_path / "both"
-    subprocess.run(
-        [
-            compiler,
-            *harness.STRICT_FLAGS,
-            "-pedantic-errors",
-            str(source),
-            "-o",
-            str(binary),
-        ],
-        check=True,
-    )
-    subprocess.run([str(binary)], check=True)
+    _run_c(compiler, source)
 
 
 def _encoder(node: NodeProto, output: int, shape: list[int | str]) -> ModelProto:
@@ -332,19 +336,7 @@ int main(void) {
 """.replace("OUTPUT", macro),
         encoding="ascii",
     )
-    binary = tmp_path / "join"
-    subprocess.run(
-        [
-            compiler,
-            *harness.STRICT_FLAGS,
-            "-pedantic-errors",
-            str(source),
-            "-o",
-            str(binary),
-        ],
-        check=True,
-    )
-    subprocess.run([str(binary)], check=True)
+    _run_c(compiler, source)
 
 
 def _split_model(
@@ -547,16 +539,206 @@ int main(void) {
 """,
         encoding="ascii",
     )
-    binary = tmp_path / "unicode"
-    subprocess.run(
+    _run_c(compiler, source)
+
+
+def _normalizers() -> ModelProto:
+    return _model(
         [
-            compiler,
-            *harness.STRICT_FLAGS,
-            "-pedantic-errors",
-            str(source),
-            "-o",
-            str(binary),
+            helper.make_node("Equal", ["x", "x"], ["same"]),
+            helper.make_node(
+                "StringNormalizer",
+                ["x"],
+                ["upper"],
+                case_change_action="UPPER",
+                stopwords=["drop"],
+                locale="C",
+            ),
+            helper.make_node(
+                "StringNormalizer",
+                ["x"],
+                ["lower"],
+                case_change_action="LOWER",
+                stopwords=["DROP"],
+                is_case_sensitive=1,
+            ),
         ],
-        check=True,
+        {"x": (T.STRING, [3])},
+        {
+            "same": (T.BOOL, [3]),
+            "upper": (T.STRING, ["n"]),
+            "lower": (T.STRING, ["m"]),
+        },
     )
-    subprocess.run([str(binary)], check=True)
+
+
+def test_ascii_normalizers_borrow_distinct_output_storage(tmp_path: Path) -> None:
+    artifact = compile_onnx(_normalizers(), tmp_path)
+    for spec in artifact.report["entrypoint"]["outputs"][1:]:
+        assert spec["string_encoding"] == "ascii"
+        assert spec["string_bytes_bound_input"] == "x"
+    native = artifact.load()
+    result = native.run(x=["Drop", "a\x00B", ""])
+    np.testing.assert_array_equal(result["upper"], np.array(["A\x00B", ""], object))
+    np.testing.assert_array_equal(
+        result["lower"], np.array(["drop", "a\x00b", ""], object)
+    )
+    np.testing.assert_array_equal(result["same"], [True] * 3)
+    for x in (["DROP"] * 3, ["", "", ""], ["x Y", "a B" * 5000, "\x00"]):
+        result = native.run(x=x)
+        np.testing.assert_array_equal(
+            result["upper"],
+            np.array([s.upper() for s in x if s.lower() != "drop"] or [""], object),
+        )
+        np.testing.assert_array_equal(
+            result["lower"],
+            np.array([s.lower() for s in x if s != "DROP"] or [""], object),
+        )
+    with pytest.raises(HarnessError, match="ASCII"):
+        native.run(x=["DROP", "π", "drop"])
+
+
+def test_normalization_without_case_change_returns_views(tmp_path: Path) -> None:
+    model = _model(
+        [
+            helper.make_node(
+                "StringNormalizer", ["x"], ["y"], stopwords=["No\x00", "A B"]
+            )
+        ],
+        {"x": (T.STRING, [1, 4])},
+        {"y": (T.STRING, [1, "kept"])},
+    )
+    artifact = compile_onnx(model, tmp_path)
+    assert "string_buffer_parameter" not in artifact.report["entrypoint"]["outputs"][0]
+    native = artifact.load()
+    result = native.run(x=[["nO\x00", "NO", "a b", "a b c"]])
+    np.testing.assert_array_equal(result["y"], np.array([["NO", "a b c"]], object))
+    with pytest.raises(HarnessError):
+        native.run(x=[["🍏", "NO", "a b", "a b c"]])
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("locale", "tr_TR"),
+        ("stopwords", ["café"]),
+        ("case_change_action", "TITLE"),
+        ("is_case_sensitive", 2),
+    ],
+)
+def test_normalization_rejects_unsupported_attributes(
+    tmp_path: Path, name: str, value: str | list[str] | int
+) -> None:
+    model = _model(
+        [helper.make_node("StringNormalizer", ["x"], ["y"])],
+        {"x": (T.STRING, [2])},
+        {"y": (T.STRING, [2])},
+    )
+    model.graph.node[0].attribute.append(helper.make_attribute(name, value))
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
+
+
+def test_case_change_cannot_escape_an_intermediate(tmp_path: Path) -> None:
+    model = _model(
+        [
+            helper.make_node(
+                "StringNormalizer", ["x"], ["y"], case_change_action="LOWER"
+            ),
+            helper.make_node("Equal", ["y", "x"], ["same"]),
+        ],
+        {"x": (T.STRING, [2])},
+        {"same": (T.BOOL, [2]), "y": (T.STRING, [2])},
+    )
+    with pytest.raises(CompileError, match="terminal"):
+        compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("compiler", [c for c in ("clang", "gcc") if shutil.which(c)])
+def test_normalizer_query_and_insufficient_storage_are_atomic(
+    tmp_path: Path, compiler: str
+) -> None:
+    compile_onnx(_normalizers(), tmp_path)
+    source = tmp_path / "buffers.c"
+    source.write_text(
+        """
+#define WORDS_IMPLEMENTATION
+#include "words.h"
+int main(void) {
+    const unsigned char a[] = {'a',0,'B'}, drop[] = "drop", bad[] = {0x80};
+    fnnx_string_view x[] = {{drop,4}, {a,3}, {NULL,0}}, u[3], l[3];
+    fnnx_string_buffer upper = {NULL,0,0}, lower = {NULL,0,0};
+    unsigned char ub[7] = {135}, lb[7] = {136};
+    uint8_t same[3] = {55};
+    size_t nu = 9, nl = 9, bound;
+    if (fnnx_string_bytes_bound(x, 3, &bound) || bound != 7) return 1;
+    if (words_run(x, NULL, NULL, NULL, NULL, NULL, &upper, &lower)) return 2;
+    if (upper.required != 3 || lower.required != 7) return 3;
+    if (!words_run(x, same, u, l, &nu, &nl, NULL, &lower)) return 4;
+    upper.data = ub;
+    upper.capacity = bound;
+    if (!words_run(x, same, u, l, &nu, &nl, &upper, &lower)) return 5;
+    lower.data = lb;
+    lower.capacity = 6;
+    upper.required = 123;
+    if (!words_run(x, same, u, l, &nu, &nl, &upper, &lower)) return 6;
+    if (same[0] != 55 || *ub != 135 || *lb != 136 || nu != 9 || nl != 9 || upper.required != 123) return 7;
+    lower.capacity = 7;
+    if (!words_run(x, NULL, u, l, &nu, &nl, &upper, &lower)) return 8;
+    if (!words_run(x, same, u, l, NULL, &nl, &upper, &lower)) return 9;
+    if (!words_run(x, same, u, l, &nu, &nl, &upper, &upper)) return 10;
+    if (words_run(x, same, u, l, &nu, &nl, &upper, &lower)) return 11;
+    if (nu != 2 || nl != 3 || !same[0]) return 12;
+    if (u[0].data != ub || u[0].length != 3 || u[1].length != 0) return 13;
+    if (l[1].data != lb+4 || l[1].length != 3 || l[2].length != 0) return 14;
+    if (ub[0] != 'A' || ub[1] || ub[2] != 'B' || lb[6] != 'b') return 15;
+    x[0].data = bad;
+    x[0].length = 1;
+    if (!words_run(x, same, u, l, &nu, &nl, &upper, &lower)) return 16;
+    x[0].length = SIZE_MAX;
+    if (!fnnx_string_bytes_bound(x, 3, &bound)) return 17;
+    return 0;
+}
+""",
+        encoding="ascii",
+    )
+    _run_c(compiler, source)
+
+
+def test_normalization_uses_actual_runtime_extents(tmp_path: Path) -> None:
+    model = _model(
+        [
+            helper.make_node(
+                "StringNormalizer",
+                ["x"],
+                ["y"],
+                case_change_action="UPPER",
+                stopwords=["drop"],
+            )
+        ],
+        {"x": (T.STRING, ["batch"])},
+        {"y": (T.STRING, ["kept"])},
+    )
+    native = compile_onnx(model, tmp_path, runtime_dims={"batch": 8}).load()
+    for x in (["drop"], ["a", "Drop", "be"], ["q"] * 8):
+        expected = [s.upper() for s in x if s.lower() != "drop"] or [""]
+        np.testing.assert_array_equal(native.run(x=x)["y"], np.array(expected, object))
+
+
+def test_normalization_empty_input_and_invalid_static_extent(tmp_path: Path) -> None:
+    for count, width in ((0, 1), (3, 2)):
+        model = _model(
+            [
+                helper.make_node(
+                    "StringNormalizer", ["x"], ["y"], case_change_action="LOWER"
+                )
+            ],
+            {"x": (T.STRING, [count])},
+            {"y": (T.STRING, [width])},
+        )
+        native = compile_onnx(model, tmp_path / str(count)).load()
+        if count:
+            with pytest.raises(HarnessError, match="output shape"):
+                native.run(x=["A"] * count)
+        else:
+            np.testing.assert_array_equal(native.run(x=[])["y"], np.array([""], object))

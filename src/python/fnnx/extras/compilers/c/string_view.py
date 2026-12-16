@@ -14,6 +14,14 @@ class StringView(ctypes.Structure):
     _fields_ = [("data", ctypes.c_void_p), ("length", ctypes.c_size_t)]
 
 
+class StringBuffer(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("capacity", ctypes.c_size_t),
+        ("required", ctypes.c_size_t),
+    ]
+
+
 def pack_strings(array: np.ndarray, owners: list[Any]) -> np.ndarray:
     packed = np.zeros(array.shape, dtype=StringView)
     for index, value in enumerate(array.flat):

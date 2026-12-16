@@ -166,6 +166,7 @@ _STRING_OPS = frozenset(
         "RegexFullMatch",
         "StringConcat",
         "StringSplit",
+        "StringNormalizer",
         "Squeeze",
         "Tile",
         "Transpose",

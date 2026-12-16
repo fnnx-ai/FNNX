@@ -209,6 +209,10 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
     if tensor.elem_type == TensorProto.STRING:
         report["string_parts"] = tensor.string_parts
         report["view_count"] = tensor.elem_count * tensor.string_parts
+    if tensor.string_buffer:
+        report["string_buffer_parameter"] = tensor.string_buffer
+        report["string_bytes_bound_input"] = tensor.string_buffer_source
+        report["string_encoding"] = "ascii"
     if tensor.length_axis is not None:
         report["length_axis"] = tensor.length_axis
         report["length_parameter"] = tensor.length_name
