@@ -333,11 +333,25 @@ def _status_enum(program: Program) -> list[str]:
 
 def _footprint_macros(program: Program) -> list[str]:
     upper = program.prefix.upper()
+    # Offsets and row-major strides are in elements. The whole target array,
+    # including byte counts for copies, must be addressable by size_t.
+    largest: dict[int, int] = {}
+    for buffer in program.scratch:
+        count = buffer.declared_count
+        if count >= 2**64:
+            raise CompileError("Scratch array exceeds the C99 64-bit index range.")
+        largest[buffer.elem_type] = max(largest.get(buffer.elem_type, 0), count)
+    checks = [
+        f"typedef char {upper}_arena_{dtype}_fits_size_t["
+        f"{count}u <= SIZE_MAX / sizeof({c_type(dtype)}) ? 1 : -1];"
+        for dtype, count in largest.items()
+    ]
     return [
         "/* Static memory footprint, in bytes: constant data, scratch space, and the sum. */",
         f"#define {upper}_WEIGHTS_BYTES {_footprint_value(program.weights, program)}",
         f"#define {upper}_ARENA_BYTES {_footprint_value(program.scratch)}",
         f"#define {upper}_STATIC_BYTES {_footprint_value(program.weights + program.scratch, program)}",
+        *checks,
         "",
     ]
 

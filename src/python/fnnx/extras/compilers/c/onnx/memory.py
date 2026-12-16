@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left, insort
 from dataclasses import dataclass, replace
+from heapq import heappop, heappush
 from itertools import count
 
 from fnnx.extras.compilers.c.onnx.codegen import IndexTable, Program, StaticBuffer
@@ -12,11 +14,102 @@ from fnnx.extras.compilers.c.onnx.codegen import IndexTable, Program, StaticBuff
 @dataclass
 class _Slot:
     buffer: StaticBuffer
-    last_use: int
     symbols: list[str]
 
 
-def _aliases(program: Program) -> dict[str, str]:
+def _slots(
+    buffers: list[StaticBuffer], first: dict[str, int], last: dict[str, int]
+) -> list[_Slot]:
+    slots: list[_Slot] = []
+    busy: list[tuple[int, int]] = []
+    free: list[tuple[int, int]] = []
+    for buffer in buffers:
+        while busy and busy[0][0] < first[buffer.symbol]:
+            _, index = heappop(busy)
+            insort(free, (slots[index].buffer.declared_count, index))
+        if not free:
+            index = len(slots)
+            slots.append(_Slot(buffer, []))
+        else:
+            # Prefer the smallest fit, otherwise grow the largest free array.
+            # Equal sizes keep the earliest slot, as in the original linear scan.
+            pos = bisect_left(free, (buffer.declared_count, 0))
+            if pos == len(free):
+                pos = bisect_left(free, (free[-1][0], 0))
+                slots[free[pos][1]].buffer = buffer
+            _, index = free.pop(pos)
+        slots[index].symbols.append(buffer.symbol)
+        heappush(busy, (last[buffer.symbol], index))
+    return slots
+
+
+# Bound planning work and conflict storage on unusually wide graphs. Whole-buffer
+# reuse is still safe if the interval overlap graph would be too dense.
+_MAX_EDGES_PER_BUFFER = 32
+
+
+def _conflicts(
+    buffers: list[StaticBuffer], first: dict[str, int], last: dict[str, int]
+) -> dict[str, list[str]] | None:
+    active: dict[str, int] = {}
+    overlaps: dict[str, list[str]] = {}
+    budget = len(buffers) * _MAX_EDGES_PER_BUFFER
+    for buffer in buffers:
+        symbol = buffer.symbol
+        # The endpoints are inclusive: all operands of one call coexist.
+        active = {s: end for s, end in active.items() if end >= first[symbol]}
+        budget -= len(active)
+        if budget < 0:
+            return None
+        overlaps[symbol] = list(active)
+        for other in active:
+            overlaps[other].append(symbol)
+        active[symbol] = last[symbol]
+    return overlaps
+
+
+def _pack(
+    buffers: list[StaticBuffer],
+    first: dict[str, int],
+    last: dict[str, int],
+    slots: list[_Slot],
+) -> tuple[StaticBuffer, dict[str, str]] | None:
+    """Place larger arrays first, in gaps between their already placed neighbors."""
+    if len(slots) == 1 or len({b.declared_count for b in buffers}) == 1:
+        return None
+    overlaps = _conflicts(buffers, first, last)
+    if overlaps is None:
+        return None
+    limit = sum(slot.buffer.declared_count for slot in slots)
+    placed: dict[str, tuple[int, int]] = {}
+    capacity = 0
+    by_size = sorted(buffers, key=lambda b: b.declared_count, reverse=True)
+    root = by_size[0]
+    aliases = {}
+    for buffer in by_size:
+        offset = 0
+        size = buffer.declared_count
+        occupied = (placed[s] for s in overlaps[buffer.symbol] if s in placed)
+        for start, end in sorted(occupied):
+            if offset + size <= start:
+                break
+            offset = max(offset, end)
+        capacity = max(capacity, offset + size)
+        if capacity >= limit:
+            return None
+        placed[buffer.symbol] = (offset, offset + size)
+        if buffer is not root:
+            aliases[buffer.symbol] = (
+                f"({root.symbol} + {offset}u)" if offset else root.symbol
+            )
+    return replace(root, name="packed arena", shape=(capacity,)), aliases
+
+
+_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\b[A-Za-z_]\w*\b')
+
+
+def plan_memory(program: Program) -> Program:
+    """Reuse whole arrays or contiguous ranges in a typed arena, whichever is smaller."""
     first: dict[str, int] = {}
     last: dict[str, int] = {}
     for step, uses in enumerate(program.buffer_uses):
@@ -25,47 +118,25 @@ def _aliases(program: Program) -> dict[str, str]:
             last[symbol] = step
 
     # Private kernel workspaces have no tensor lifetime and stay separate.
-    buffers = [b for b in program.scratch if b.symbol in first]
-    slots: list[_Slot] = []
-    for buffer in sorted(buffers, key=lambda b: first[b.symbol]):
-        available = (
-            slot
-            for slot in slots
-            if slot.last_use < first[buffer.symbol]
-            and slot.buffer.elem_type == buffer.elem_type
-        )
-        count = buffer.declared_count
-        # Prefer the smallest fit, otherwise grow the largest free array.
-        best = min(
-            available,
-            key=lambda s: (
-                s.buffer.declared_count < count,
-                abs(s.buffer.declared_count - count),
-            ),
-            default=None,
-        )
-        if best is None:
-            slots.append(_Slot(buffer, last[buffer.symbol], [buffer.symbol]))
-        else:
-            best.last_use = last[buffer.symbol]
-            best.symbols.append(buffer.symbol)
-            if count > best.buffer.declared_count:
-                best.buffer = buffer
-
-    return {
-        symbol: slot.buffer.symbol
-        for slot in slots
-        for symbol in slot.symbols
-        if symbol != slot.buffer.symbol
-    }
-
-
-_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|\b[A-Za-z_]\w*\b')
-
-
-def plan_memory(program: Program) -> Program:
-    """Bind disjoint tensor lifetimes to one typed C array of maximum capacity."""
-    aliases = _aliases(program)
+    groups: dict[int, list[StaticBuffer]] = {}
+    for buffer in program.scratch:
+        if buffer.symbol in first:
+            groups.setdefault(buffer.elem_type, []).append(buffer)
+    aliases: dict[str, str] = {}
+    arenas: dict[str, StaticBuffer] = {}
+    for buffers in groups.values():
+        buffers.sort(key=lambda b: first[b.symbol])
+        slots = _slots(buffers, first, last)
+        packed = _pack(buffers, first, last, slots)
+        if packed is not None:
+            arena, ranges = packed
+            arenas[arena.symbol] = arena
+            aliases.update(ranges)
+            continue
+        for slot in slots:
+            for symbol in slot.symbols:
+                if symbol != slot.buffer.symbol:
+                    aliases[symbol] = slot.buffer.symbol
     if not aliases:
         return program
 
@@ -77,7 +148,9 @@ def plan_memory(program: Program) -> Program:
 
     return replace(
         program,
-        scratch=tuple(b for b in program.scratch if b.symbol not in aliases),
+        scratch=tuple(
+            arenas.get(b.symbol, b) for b in program.scratch if b.symbol not in aliases
+        ),
         body=remap(program.body),
         nodes=tuple(replace(node, body=remap(node.body)) for node in program.nodes),
         buffer_uses=(),
