@@ -7,8 +7,15 @@ from dataclasses import dataclass, field, replace
 from onnx import GraphProto, NodeProto, TensorProto, TypeProto
 
 from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES
 from fnnx.extras.compilers.c.onnx.folding import free_names, outer_scope_names
 from fnnx.extras.compilers.c.onnx.loader import normalize_domain
+from fnnx.extras.compilers.c.onnx.loop_slices import (
+    Index,
+    constant_index,
+    derive_index,
+    slice_window,
+)
 from fnnx.extras.compilers.c.onnx.sequence_views import (
     MapAction,
     SequenceViewSpec,
@@ -24,6 +31,7 @@ from fnnx.extras.compilers.c.onnx.shapes import static_shape, tensor_types
 class SequenceLoop:
     sources: tuple[str, ...]
     prefixes: tuple[str | None, ...]
+    literals: dict[str, TensorProto]
 
 
 @dataclass(frozen=True)
@@ -73,7 +81,9 @@ class _Analysis:
     sources: list[str] = field(default_factory=list)
     items: dict[str, MapAction] = field(default_factory=dict)
     states: dict[str, _State] = field(default_factory=dict)
-    indices: set[str] = field(default_factory=set)
+    indices: dict[str, Index] = field(default_factory=dict)
+    constants: dict[str, TensorProto] = field(default_factory=dict)
+    literals: dict[str, TensorProto] = field(default_factory=dict)
     conditions: set[str] = field(default_factory=set)
     sequences: dict[str, str] = field(default_factory=dict)
     inner: dict[str, TypeProto] = field(default_factory=dict)
@@ -94,16 +104,61 @@ class _Analysis:
         else:
             raise CompileError(f"Unsupported Loop capture `{name}`.")
 
+    def constant(self, name: str, tensor: TensorProto) -> None:
+        if tensor.data_type not in C_TYPES or any(size < 0 for size in tensor.dims):
+            raise CompileError("Loop constant requires a native tensor.")
+        self.constants[name] = tensor
+        index = constant_index(tensor)
+        if index:
+            self.indices[name] = index
+
+    def item(self, name: str) -> MapAction | None:
+        if name in self.items:
+            return self.items[name]
+        if name not in self.constants:
+            return None
+        tensor = self.constants[name]
+        key = f"@literal/{name}"
+        while key in self.types or key in self.views:
+            key += "_"
+        self.views[key] = SequenceViewSpec(
+            tensor.data_type, tuple(tensor.dims), False, singleton=True
+        )
+        self.literals[key] = tensor
+        action = self.source(key)
+        self.items[name] = action
+        return action
+
     def step(self, node: NodeProto) -> None:
         op = node.op_type
-        if normalize_domain(node.domain) or len(node.output) != 1 or node.attribute:
+        if (
+            normalize_domain(node.domain)
+            or len(node.output) != 1
+            or (node.attribute and op != "Constant")
+        ):
             raise CompileError(f"Unsupported append loop operation `{op}`.")
         args = node.input
         name = node.output[0]
+        if op == "Constant":
+            if (
+                args
+                or len(node.attribute) != 1
+                or node.attribute[0].name != "value"
+                or not node.attribute[0].HasField("t")
+            ):
+                raise CompileError("Loop constants require a tensor value.")
+            self.constant(name, node.attribute[0].t)
+            return
+        index = derive_index(node, self.indices)
+        if index:
+            self.indices[name] = index
+            return
         if op == "Identity" and len(args) == 1:
             source = args[0]
-            if source in self.indices:
-                self.indices.add(name)
+            if source in self.constants:
+                self.constant(name, self.constants[source])
+            elif source in self.indices:
+                self.indices[name] = self.indices[source]
             elif source in self.conditions:
                 self.conditions.add(name)
             elif source in self.items:
@@ -118,7 +173,7 @@ class _Analysis:
             op == "SequenceAt"
             and len(args) == 2
             and args[0] in self.sequences
-            and args[1] in self.indices
+            and self.indices.get(args[1]) == Index()
         ):
             original = self.sequences[args[0]]
             self.items[name] = self.source(original)
@@ -130,11 +185,17 @@ class _Analysis:
                 self.views[original] = replace(
                     source_view, shape=_merge_shapes(source_view.shape, item.shape)
                 )
+        elif op == "Slice":
+            window = slice_window(node, self.indices)
+            value = self.item(args[0])
+            if value is None or value.op != "Identity":
+                raise CompileError("Loop Slice requires a stable input.")
+            self.items[name] = MapAction("Slice", value.operands, window)
         elif (op == "Shape" and len(args) == 1) or (
             op in {"Add", "Sub", "Mul", "Div"} and len(args) == 2
         ):
             if any(
-                key not in self.items or self.items[key].op != "Identity"
+                self.item(key) is None or self.items[key].op != "Identity"
                 for key in args
             ):
                 raise CompileError(
@@ -147,7 +208,7 @@ class _Analysis:
             len(args) == 2 or (len(args) == 3 and not args[2])
         ):
             state = self.states.get(args[0])
-            appended = self.items.get(args[1])
+            appended = self.item(args[1])
             if not state or state.appended or not appended:
                 raise CompileError(
                     "Loop must append one independent item per iteration."
@@ -171,7 +232,6 @@ class _Analysis:
         if (
             len(body.input) != len(node.input)
             or len(body.output) != len(node.output) + 1
-            or body.initializer
             or body.sparse_initializer
             or not _scalar(self.types.get(node.input[0]), TensorProto.INT64)
             or (
@@ -186,7 +246,9 @@ class _Analysis:
                 "Sequence Loop requires a finite scalar count and a boolean condition."
             )
         self.inner = tensor_types(body)
-        self.indices.add(body.input[0].name)
+        self.indices[body.input[0].name] = Index()
+        for tensor in body.initializer:
+            self.constant(tensor.name, tensor)
         self.conditions.add(body.input[1].name)
         for i, entry in enumerate(body.input[2:]):
             self.states[entry.name] = _State(i)
@@ -247,15 +309,23 @@ class _Analysis:
                 target, state.appended, operands, self.views
             )
             prefixes.append(prefix)
-        return SequenceLoop(tuple(self.sources), tuple(prefixes))
+        return SequenceLoop(tuple(self.sources), tuple(prefixes), self.literals)
 
 
 def plan_sequence_loops(
-    graph: GraphProto, opset: int, views: dict[str, SequenceViewSpec]
+    graph: GraphProto,
+    opset: int,
+    views: dict[str, SequenceViewSpec],
+    declared: GraphProto,
 ) -> dict[str, SequenceLoop]:
     if not any(node.op_type in {"Loop", "SequenceEmpty"} for node in graph.node):
         return {}
     types = tensor_types(graph)
+    # Inference can copy the initial sequence's item shape to a Loop result,
+    # even when later iterations append items of a different rank.
+    for entry in declared.output:
+        if entry.type.HasField("sequence_type"):
+            types[entry.name] = entry.type
     inputs = {entry.name for entry in graph.input}
     outputs = {entry.name for entry in graph.output}
     consumed = {

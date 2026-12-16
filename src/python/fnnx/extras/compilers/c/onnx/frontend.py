@@ -93,7 +93,9 @@ def prepare_model(
     output_axes = bound_outputs(model.graph)
     sequences = pack_sequences(model.graph)
     views = borrowed_views(model.graph, loaded.opsets.get("", 0))
-    sequence_loops = plan_sequence_loops(model.graph, loaded.opsets.get("", 0), views)
+    sequence_loops = plan_sequence_loops(
+        model.graph, loaded.opsets.get("", 0), views, loaded.model.graph
+    )
     verify_static(model, views)
     return PreparedModel(
         model=model,

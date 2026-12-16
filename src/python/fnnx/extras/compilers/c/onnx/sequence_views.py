@@ -12,6 +12,7 @@ from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES, c_type
 from fnnx.extras.compilers.c.onnx.emit import UniqueNames
 from fnnx.extras.compilers.c.onnx.folding import outer_scope_names
 from fnnx.extras.compilers.c.onnx.loader import normalize_domain
+from fnnx.extras.compilers.c.onnx.loop_slices import Slice
 from fnnx.extras.compilers.c.onnx.shapes import static_shape, tensor_types
 
 
@@ -19,6 +20,7 @@ from fnnx.extras.compilers.c.onnx.shapes import static_shape, tensor_types
 class MapAction:
     op: str
     operands: tuple[int, ...]
+    window: Slice | None = None
 
 
 @dataclass(frozen=True)
@@ -303,6 +305,15 @@ def bind_map_result(
     if action.op == "Identity":
         first = views[operands[0]]
         views[operands[0]] = replace(first, shape=_merge_shapes(first.shape, shape))
+    elif action.window is not None:
+        source = views[operands[0]]
+        if source.shape is not None:
+            axis = action.window.axis
+            if not -len(source.shape) <= axis < len(source.shape):
+                raise CompileError("Invalid Loop slice axis.")
+            extents = list(source.shape)
+            extents[axis] = None
+            shape = _merge_shapes(tuple(extents), shape)
     elif action.op == "Shape":
         dtype = TensorProto.INT64
         shape = _merge_shapes(shape, (None,))

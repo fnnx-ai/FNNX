@@ -5,6 +5,7 @@ from __future__ import annotations
 from string import Template
 
 from fnnx.extras.compilers.c.onnx.dtypes import c_type
+from fnnx.extras.compilers.c.onnx.loop_slices import slice_code
 from fnnx.extras.compilers.c.onnx.sequence_views import SequenceViewSpec
 
 
@@ -26,6 +27,7 @@ static int $symbol(fnnx_sequence_buffer* out, size_t count, const fnnx_sequence_
             $right
             size_t k, rank = $rank, n = 1;
             $rank_guard
+            $window
             if (rank > SIZE_MAX / sizeof(int64_t) - dims) return 1;
             if (execute && (dims + rank > out->shape_capacity || (rank && !out->shapes))) return 1;
             for (k = 0; k < rank; ++k) {
@@ -99,7 +101,12 @@ def map_kernel(
             if size is not None
         )
     rhs = right = ""
-    if action.op == "Shape":
+    window = ""
+    if action.window is not None:
+        rank = "a->rank"
+        window, compute = slice_code(action.window, dtype)
+        extent = "size_t width = k == axis ? length : (size_t)a->shape[k];"
+    elif action.op == "Shape":
         rank = "1u"
         extent = "size_t width = a->rank;"
         compute = "if (n) memcpy(dst, a->shape, n * sizeof(*dst));"
@@ -118,6 +125,7 @@ def map_kernel(
         right=right,
         rank=rank,
         rank_guard=rank_guard,
+        window=window,
         extent=extent,
         shape_guard=shape_guard,
         dtype=dtype,

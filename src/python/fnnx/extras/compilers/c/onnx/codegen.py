@@ -710,9 +710,25 @@ class _ProgramBuilder:
                 label,
             )
 
+    def _literal_view(self, name: str, value: TensorProto, label: str) -> TensorRef:
+        symbol = self._storage_symbol("sequence", "data")
+        shape = tuple(value.dims)
+        self.weights.append(StaticBuffer(name, symbol, value.data_type, shape, value))
+        self.referenced.add(symbol)
+        dims = self._shape_table(shape)
+        item = self.names.assign("item", fallback="item")
+        view = self.names.assign("view", fallback="view")
+        self._emit(
+            (
+                f"const fnnx_tensor_view {item} = {{{symbol}, {dims}, {len(shape)}u}};",
+                f"const fnnx_sequence_view {view} = {{&{item}, 1}};",
+            ),
+            label,
+        )
+        return TensorRef(name, value.data_type, (1,), f"(&{view})")
+
     def _emit_sequence_loop(self, node: NodeProto, label: str) -> None:
         loop = self.prepared.sequence_loops[node.output[0]]
-        sources = tuple(_bound(self._read_ref(name, label)) for name in loop.sources)
         limit = _bound(self._read_ref(node.input[0], label))
         condition = self._read_ref(node.input[1], label)
         guard = f"{condition.expr}[0] && " if condition else ""
@@ -728,6 +744,12 @@ class _ProgramBuilder:
                 "}",
             ),
             label,
+        )
+        sources = tuple(
+            self._literal_view(name, loop.literals[name], label)
+            if name in loop.literals
+            else _bound(self._read_ref(name, label))
+            for name in loop.sources
         )
         for ref in sources:
             if not self.prepared.views[ref.name].singleton:
