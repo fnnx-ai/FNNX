@@ -43,6 +43,7 @@ class _Plan:
     input_directions: tuple[int, ...]
     output_axes: tuple[int, ...]
     output_directions: tuple[int, ...]
+    batch: int | None
 
 
 def _plan(
@@ -52,16 +53,17 @@ def _plan(
     if "num_scan_inputs" not in attrs or "body" not in attrs:
         return None
     scans = attrs["num_scan_inputs"].i
-    states = len(node.input) - scans
+    inputs = node.input[1:] if opset == 8 else node.input[:]
+    states = len(inputs) - scans
     outputs = len(node.output) - states
     body = attrs["body"].g
     if (
         scans < 1
         or states < 0
         or outputs < 0
-        or len(body.input) != len(node.input)
+        or len(body.input) != len(inputs)
         or len(body.output) != len(node.output)
-        or not all(node.input)
+        or not all(inputs)
         or not all(node.output)
         or body.sparse_initializer
         or {a.name for a in body.input} & {v.name for v in body.initializer}
@@ -77,8 +79,22 @@ def _plan(
     def options(key: str, size: int) -> tuple[int, ...]:
         return tuple(attrs[key].ints) if key in attrs else (0,) * size
 
+    batch = None
+    if opset == 8:
+        # Scan-8 reserves input zero for variable sequence lengths, then
+        # slices both the states and sequences along their leading batch axis.
+        if node.input[0] or set(attrs) - {"directions", "body", "num_scan_inputs"}:
+            return None
+        for name in inputs:
+            shape = static_shape(types.get(name))
+            if not shape or not shape[0] or batch not in (None, shape[0]):
+                return None
+            batch = shape[0]
+
     input_axes = options("scan_input_axes", scans)
-    input_directions = options("scan_input_directions", scans)
+    input_directions = options(
+        "directions" if opset == 8 else "scan_input_directions", scans
+    )
     output_axes = options("scan_output_axes", outputs)
     output_directions = options("scan_output_directions", outputs)
     if (
@@ -91,8 +107,10 @@ def _plan(
     ):
         return None
     lengths = set()
-    for name, axis in zip(node.input[states:], input_axes, strict=True):
+    for name, axis in zip(inputs[states:], input_axes, strict=True):
         shape = static_shape(types.get(name))
+        if batch is not None and shape:
+            shape = shape[1:]
         if shape is None or not -len(shape) <= axis < len(shape):
             return None
         lengths.add(shape[axis])
@@ -101,6 +119,9 @@ def _plan(
     length = lengths.pop()
     nodes = length * (scans + len(body.node) + outputs) + states + outputs
     body_bytes = length * sum(n.ByteSize() for n in body.node)
+    if batch is not None:
+        nodes = batch * (nodes + len(inputs) + len(node.output)) + len(node.output)
+        body_bytes = batch * (body_bytes + sum(t.ByteSize() for t in body.initializer))
     if (
         budget.nodes + nodes > MAX_SCAN_NODES
         or budget.body_bytes + body_bytes > MAX_SCAN_BODY_BYTES
@@ -116,6 +137,7 @@ def _plan(
         input_directions,
         output_axes,
         output_directions,
+        batch,
     )
 
 
@@ -224,6 +246,36 @@ def _unroll(
     return nodes, checks
 
 
+def _unroll_batched(
+    node: NodeProto, plan: _Plan, graph: GraphProto, names: Iterator[str]
+) -> tuple[list[NodeProto], list[tuple[str, str]]]:
+    assert plan.batch is not None
+    nodes: list[NodeProto] = []
+    checks: list[tuple[str, str]] = []
+    columns: list[list[str]] = [[] for _ in node.output]
+    for batch in range(plan.batch):
+        index = next(names)
+        graph.initializer.append(
+            helper.make_tensor(index, TensorProto.INT64, [], [batch])
+        )
+        row = NodeProto()
+        for source in node.input[1:]:
+            name = next(names)
+            nodes.append(helper.make_node("Gather", [source, index], [name], axis=0))
+            row.input.append(name)
+        row.output.extend(next(names) for _ in node.output)
+        lowered, comparisons = _unroll(row, plan, graph, names, 8)
+        nodes.extend(lowered)
+        checks.extend(comparisons)
+        for column, current in zip(columns, row.output, strict=True):
+            expanded = next(names)
+            nodes.append(helper.make_node("Unsqueeze", [current], [expanded], axes=[0]))
+            column.append(expanded)
+    for column, output in zip(columns, node.output, strict=True):
+        nodes.append(helper.make_node("Concat", column, [output], axis=0))
+    return nodes, checks
+
+
 def _check_shapes(model: ModelProto, checks: list[tuple[str, str]]) -> None:
     # Plain unrolled arithmetic could accept a state that grows on every step,
     # even though Scan requires invariant shapes and element types.
@@ -243,10 +295,10 @@ def _check_shapes(model: ModelProto, checks: list[tuple[str, str]]) -> None:
 def unroll_scans(
     model: ModelProto, opsets: Mapping[str, int], budget: ScanBudget | None = None
 ) -> bool:
-    """Replace each eligible Scan-9+ in the outer graph, leaving others for verification."""
+    """Replace each eligible Scan-8+ in the outer graph, leaving others for verification."""
     opset = opsets.get(STANDARD_DOMAIN, 0)
     graph = model.graph
-    if opset < 9 or not any(n.op_type == "Scan" for n in graph.node):
+    if opset < 8 or not any(n.op_type == "Scan" for n in graph.node):
         return False
 
     if budget is None:
@@ -273,7 +325,10 @@ def unroll_scans(
         if plan is None:
             rebuilt.append(node)
         else:
-            lowered, comparisons = _unroll(node, plan, graph, names, opset)
+            if plan.batch is not None:
+                lowered, comparisons = _unroll_batched(node, plan, graph, names)
+            else:
+                lowered, comparisons = _unroll(node, plan, graph, names, opset)
             rebuilt.extend(lowered)
             checks.extend(comparisons)
         in_scope.update(node.output)
@@ -281,5 +336,7 @@ def unroll_scans(
         return False
     del graph.node[:]
     graph.node.extend(rebuilt)
+    # The generated Gather indices are initializers without matching inputs.
+    model.ir_version = max(4, model.ir_version)
     _check_shapes(model, checks)
     return True
