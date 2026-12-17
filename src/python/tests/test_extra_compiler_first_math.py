@@ -86,24 +86,42 @@ def test_one_way_broadcast_in_early_schemas(
 
 @pytest.mark.parametrize("op", ["Add", "Mul", "Pow", "Equal", "Less", "Xor"])
 @pytest.mark.parametrize("version", [1, 6])
-def test_singleton_rhs_and_illegal_partial_expansion(
+def test_singleton_rhs_and_incompatible_broadcasts(
     tmp_path: Path, op: str, version: int
 ) -> None:
     dtype = {"Equal": np.int32, "Xor": np.bool_}.get(op, np.float64)
     x: np.ndarray = np.array([[1, 0, 1], [0, 2, 3]], dtype=dtype)
-    for i, shape in enumerate([(), (1, 1)]):
+    for i, shape in enumerate([(), (1, 1), (1, 3), (2, 1)]):
         y: np.ndarray = np.full(shape, 1, dtype=dtype)
         model = _model(op, version, x, y, broadcast=1)
         actual = compile_onnx(model, tmp_path / str(i)).load().run(x0=x, x1=y)["out"]
         np.testing.assert_array_equal(actual, _BINARY[op](x, y))
     for bad in [
-        _model(op, version, x, np.ones((1, 3), dtype=dtype), broadcast=1),
+        _model(op, version, x, np.ones((1, 2), dtype=dtype), broadcast=1),
+        _model(op, version, x[:1], x, broadcast=1),
+        _model(op, version, x, x[:1]),
         _model(op, version, x, x[0]),
         _model(op, version, x, x[0], broadcast=1, axis=2),
         _model(op, version, x, x, broadcast=2),
     ]:
         with pytest.raises(CompileError):
             compile_onnx(bad, tmp_path / "bad")
+
+
+@pytest.mark.parametrize("op", ["Add", "Sub", "Mul", "Div"])
+@pytest.mark.parametrize("rhs", [(1, 4, 2), (3, 1, 2), (3, 4, 1)])
+def test_legacy_axis_aligns_singleton_dimensions(
+    tmp_path: Path, op: str, rhs: tuple[int, ...]
+) -> None:
+    x = np.arange(96, dtype=np.float64).reshape(2, 3, 4, 2, 2)
+    y = np.arange(1, np.prod(rhs) + 1, dtype=np.float64).reshape(rhs)
+    model = _model(op, 6, x, y, broadcast=1, axis=1)
+    model.graph.output[0].CopyFrom(
+        helper.make_tensor_value_info("out", T.DOUBLE, x.shape)
+    )
+    checker.check_model(model, full_check=True)
+    actual = compile_onnx(model, tmp_path).load().run(x0=x, x1=y)["out"]
+    np.testing.assert_array_equal(actual, _BINARY[op](x, y[None, ..., None]))
 
 
 @pytest.mark.parametrize("op", _UNARY)

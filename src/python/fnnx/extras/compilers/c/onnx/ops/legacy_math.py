@@ -79,13 +79,6 @@ def right_operand(context: NodeContext) -> TensorRef:
     axis = int(context.attribute("axis", spare))
     if not 0 <= axis <= spare:
         raise CompileError(f"Node `{context.label}`: invalid broadcast axis {axis}.")
-    # Before NumPy-style broadcasting, a nonscalar RHS had to match a
-    # contiguous span exactly. Singleton dimensions could not expand.
-    if (
-        right.elem_count != 1
-        and right.shape != left.shape[axis : axis + len(right.shape)]
-    ):
-        raise CompileError(
-            f"Node `{context.label}`: invalid legacy broadcast shape {right.shape}."
-        )
+    # Historical exporters also used singleton dimensions within this span.
+    # broadcast_strides checks each aligned RHS dimension against the fixed LHS.
     return replace(right, shape=right.shape + (1,) * (spare - axis))
