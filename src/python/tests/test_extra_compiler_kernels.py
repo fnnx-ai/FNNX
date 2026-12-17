@@ -3178,6 +3178,21 @@ def test_legacy_resize_nearest_defaults(tmp_path: Path, opset: int) -> None:
 
 
 @requires_c_compiler
+@pytest.mark.parametrize("opset", [11, 12, 13, 18])
+def test_legacy_crop_uses_actual_output_extent(tmp_path: Path, opset: int) -> None:
+    x = np.arange(4, dtype=np.float32).reshape(1, 1, 4, 1)
+    model = _resize_model(
+        x.shape,
+        scales=[1.0, 1.0, 0.6, 1.0],
+        roi=[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        opset=opset,
+        coordinate_transformation_mode="tf_crop_and_resize",
+    )
+    result = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(result, x[:, :, [0, -1], :])
+
+
+@requires_c_compiler
 def test_resize_11_tf_half_pixel_for_nn(tmp_path: Path) -> None:
     x = np.arange(6, dtype=np.float32)
     model = _resize_model(

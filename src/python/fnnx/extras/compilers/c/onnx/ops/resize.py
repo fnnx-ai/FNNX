@@ -387,7 +387,7 @@ static int $name(
         }
 
         taps = $taps(mode, antialias, scale);
-        positions = scale * (double)width;
+        positions = $positions;
         for (position = 0; position < extent; ++position) {
             const double placed = $coordinate(
                 transform, (double)position, scale, (double)width, positions,
@@ -662,11 +662,20 @@ def _emit(
     element = c_type(result.elem_type)
     region = c_type(roi.elem_type if roi is not None else TensorProto.FLOAT)
     name = f"{context.prefix}_resize_{element}_{region}"
+    legacy_crop = (
+        context.since_version < 19
+        and options.transform == _TRANSFORMS["tf_crop_and_resize"]
+    )
+    if legacy_crop:
+        name += "_crop"
     helpers = _helpers(context, result.elem_type)
     definition = _TEMPLATE.substitute(
         name=name,
         element=element,
         roi_element=region,
+        # Earlier crop schemas interpolate between the two endpoints of the
+        # actual output grid, even when width * scale is fractional.
+        positions="(double)extent" if legacy_crop else "scale * (double)width",
         store=helpers.store_expression,
         geometry=helpers.geometry.name,
         close=helpers.close.name,
