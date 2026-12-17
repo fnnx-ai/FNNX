@@ -56,14 +56,14 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
 
 # Before revision 14 only spatial inference with supplied statistics is supported.
-_BATCH_VERSIONS = (6, 7, 9, 14, 15)
+_BATCH_VERSIONS = (1, 6, 7, 9, 14, 15)
 _LAYER_VERSIONS = (17,)
 _RMS_VERSIONS = (23,)
 # GroupNormalization-18 took `scale` and `bias` per group rather than per channel and had no
 # `stash_type`; it is a different op, so only the current revision is served.
 _GROUP_VERSIONS = (21,)
 # The remaining families changed only their type constraints across the revisions listed.
-_INSTANCE_VERSIONS = (6, 22)
+_INSTANCE_VERSIONS = (1, 6, 22)
 _LP_VERSIONS = (1, 22)
 _MVN_VERSIONS = (9, 13)
 _LRN_VERSIONS = (1, 13)
@@ -618,7 +618,7 @@ def _batch_normalization(context: NodeContext) -> NodeEmission:
     """Normalize per channel: by the statistics handed to it, or by the batch's own."""
     if context.since_version < 14:
         if (
-            (context.since_version == 6 and not context.int_attribute("is_test"))
+            (context.since_version <= 6 and not context.int_attribute("is_test"))
             or (context.since_version <= 7 and not context.int_attribute("spatial"))
             or any(output is not None for output in context.outputs[1:])
         ):

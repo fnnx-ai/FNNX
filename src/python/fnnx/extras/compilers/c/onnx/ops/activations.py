@@ -30,15 +30,15 @@ from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # Revision 1 of the older activations carried the legacy `consumed_inputs` attribute; the
 # revisions listed after the first are the ones that only widened type constraints.
-_RELU_VERSIONS = (6, 13, 14)
-_SIGMOID_VERSIONS = (6, 13)
-_LEAKY_RELU_VERSIONS = (6, 16)
-# PRelu-6 uses one slope per channel, later revisions use trailing dimensions.
-_PRELU_VERSIONS = (6, 7, 9, 16)
-_ELU_VERSIONS = (6, 22)
-_SELU_VERSIONS = (6, 22)
+_RELU_VERSIONS = (1, 6, 13, 14)
+_SIGMOID_VERSIONS = (1, 6, 13)
+_LEAKY_RELU_VERSIONS = (1, 6, 16)
+# PRelu up to revision 6 uses one slope per channel, later revisions use trailing dimensions.
+_PRELU_VERSIONS = (1, 6, 7, 9, 16)
+_ELU_VERSIONS = (1, 6, 22)
+_SELU_VERSIONS = (1, 6, 22)
 _CELU_VERSIONS = (12, 28)
-_HARD_SIGMOID_VERSIONS = (6, 22)
+_HARD_SIGMOID_VERSIONS = (1, 6, 22)
 _SOFTPLUS_VERSIONS = (1, 22)
 _SOFTSIGN_VERSIONS = (1, 22)
 _SHRINK_VERSIONS = (9,)
@@ -158,7 +158,7 @@ def _elu(context: NodeContext) -> NodeEmission:
 def _prelu(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
     source, slope = context.require_input(0), context.require_input(1)
-    if context.since_version == 6 and slope.elem_count != 1:
+    if context.since_version <= 6 and slope.elem_count != 1:
         if len(source.shape) < 2 or slope.shape != (source.shape[1],):
             raise CompileError(
                 f"Node `{context.label}`: expected a scalar or one slope per channel."
