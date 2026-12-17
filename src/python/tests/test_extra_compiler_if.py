@@ -5,10 +5,11 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, defs, helper, numpy_helper
+from onnx import ModelProto, TensorProto, checker, defs, helper, numpy_helper
 
 from fnnx.extras.compilers.c import compile_onnx
 from fnnx.extras.compilers.c.errors import CompileError, HarnessError
+from fnnx.extras.compilers.c.onnx.loader import load_model
 
 
 def _conditional() -> ModelProto:
@@ -47,10 +48,11 @@ def _conditional() -> ModelProto:
     )
 
 
-@pytest.mark.parametrize("opset", [18, *range(20, defs.onnx_opset_version() + 1)])
+@pytest.mark.parametrize("opset", range(1, defs.onnx_opset_version() + 1))
 def test_if_executes_only_the_selected_branch(tmp_path: Path, opset: int) -> None:
     model = _conditional()
     model.opset_import[0].version = opset
+    checker.check_model(model, full_check=True)
     native = compile_onnx(model, tmp_path).load()
     inputs = {
         "choose": np.array(False),
@@ -84,8 +86,10 @@ def test_if_rejects_an_invalid_condition(
         compile_onnx(model, tmp_path)
 
 
-def test_if_rejects_an_unavailable_outer_capture(tmp_path: Path) -> None:
+@pytest.mark.parametrize("opset", [1, 18])
+def test_if_rejects_an_unavailable_outer_capture(tmp_path: Path, opset: int) -> None:
     model = _conditional()
+    model.opset_import[0].version = opset
     del model.graph.initializer[:]
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
@@ -96,3 +100,62 @@ def test_if_rejects_mismatched_branch_results(tmp_path: Path) -> None:
     del model.graph.node[1].attribute[0].g.output[1:]
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
+
+
+def test_legacy_if_resolves_only_imported_branch_domains(tmp_path: Path) -> None:
+    model = _conditional()
+    model.opset_import[0].version = 1
+    body = next(a.g for a in model.graph.node[1].attribute if a.name == "else_branch")
+    body.node[0].CopyFrom(
+        helper.make_node(
+            "LabelEncoder",
+            ["base"],
+            ["local"],
+            domain="ai.onnx.ml",
+            keys_floats=[-5.0, -6.0],
+            values_floats=[10.0, 20.0],
+        )
+    )
+    with pytest.raises(CompileError, match="ai.onnx.ml"):
+        load_model(model)
+    model.opset_import.add(domain="ai.onnx.ml", version=4)
+    checker.check_model(model, full_check=True)
+    native = compile_onnx(model, tmp_path).load()
+    actual = native.run(
+        choose=np.array(False),
+        x=np.array([5, 6], np.float32),
+        indices=np.array([1, 0], np.int64),
+    )
+    np.testing.assert_array_equal(actual["result"], [5, 14])
+    np.testing.assert_array_equal(actual["next"], [11, 22])
+
+
+def test_legacy_if_checks_nested_attributes_before_stripping_hints() -> None:
+    model = _conditional()
+    model.opset_import[0].version = 1
+    body = model.graph.node[1].attribute[0].g
+    add = body.node[1]
+    add.attribute.append(helper.make_attribute("consumed_inputs", [0, 1]))
+    loaded = load_model(model)
+    assert not loaded.model.graph.node[1].attribute[0].g.node[1].attribute
+    add.attribute[0].ints[0] = 2
+    with pytest.raises(CompileError, match="consumed_inputs"):
+        load_model(model)
+    add.attribute[0].CopyFrom(helper.make_attribute("unsupported", 1))
+    with pytest.raises(CompileError, match="unsupported"):
+        load_model(model)
+
+
+def test_initial_if_can_infer_outer_output_types(tmp_path: Path) -> None:
+    model = _conditional()
+    model.opset_import[0].version = 1
+    for output in model.graph.output:
+        output.ClearField("type")
+    native = compile_onnx(model, tmp_path).load()
+    actual = native.run(
+        choose=np.array(True),
+        x=np.array([5, 6], np.float32),
+        indices=np.array([1, 0], np.int64),
+    )
+    np.testing.assert_array_equal(actual["result"], [-11, -11])
+    np.testing.assert_array_equal(actual["next"], [-5, -3])

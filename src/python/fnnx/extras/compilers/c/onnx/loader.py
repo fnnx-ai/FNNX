@@ -126,17 +126,35 @@ def load_model(
     _remove_unused_foreign_imports(model)
     opsets = resolve_opsets(model)
     if 0 < opsets.get(STANDARD_DOMAIN, 0) < 6:
-        _validate_initial_schemas(model, opsets[STANDARD_DOMAIN])
+        _validate_initial_schemas(model, opsets)
     return LoadedModel(model=model, opsets=opsets)
 
 
-def _validate_initial_schemas(model: ModelProto, opset: int) -> None:
+def _validate_initial_schemas(model: ModelProto, opsets: dict[str, int]) -> None:
     # Many initial revisions lack ONNX shape functions, so normal inference
     # will not catch e.g. attributes introduced by later revisions.
+    opset = opsets[STANDARD_DOMAIN]
     ctx = onnx.checker.C.CheckerContext()
     ctx.ir_version = model.ir_version
-    ctx.opset_imports = {STANDARD_DOMAIN: opset, "ai.onnx": opset}
-    for node in model.graph.node:
+    ctx.opset_imports = {**opsets, "ai.onnx": opset}
+    nested = any(
+        attr.HasField("g") or attr.graphs
+        for node in model.graph.node
+        for attr in node.attribute
+    )
+    if nested:
+        # Checking each If/Loop alone loses its lexical scope. Checking the
+        # enclosing graph as a body preserves captures and still allows this
+        # compiler to infer missing graph-output types.
+        body = onnx.helper.make_attribute("body", model.graph)
+        try:
+            onnx.checker.check_attribute(body, ctx)
+        except onnx.checker.ValidationError as exc:
+            raise CompileError(f"Invalid graph at opset {opset}: {exc}") from exc
+    pending = list(reversed(model.graph.node))
+    while pending:
+        node = pending.pop()
+        pending.extend(_attribute_nodes(node.attribute))
         if normalize_domain(node.domain) != STANDARD_DOMAIN:
             continue
         try:
@@ -144,7 +162,8 @@ def _validate_initial_schemas(model: ModelProto, opset: int) -> None:
         except onnx.defs.SchemaError:
             continue  # Retain dispatch's nearest-revision diagnostic.
         try:
-            onnx.checker.check_node(node, ctx)
+            if not nested:
+                onnx.checker.check_node(node, ctx)
         except onnx.checker.ValidationError as exc:
             raise CompileError(
                 f"Invalid `{node.op_type}` at opset {opset}: {exc}"
@@ -152,8 +171,10 @@ def _validate_initial_schemas(model: ModelProto, opset: int) -> None:
         # These flags permit input reuse. Only the workspace planner decides aliasing.
         for attr in node.attribute:
             if attr.name == "consumed_inputs":
-                if len(attr.ints) != len(node.input) or any(
-                    bit not in (0, 1) for bit in attr.ints
+                if (
+                    attr.name not in schema.attributes
+                    or len(attr.ints) != len(node.input)
+                    or any(bit not in (0, 1) for bit in attr.ints)
                 ):
                     raise CompileError(
                         f"Invalid `consumed_inputs` for `{node.op_type}`."

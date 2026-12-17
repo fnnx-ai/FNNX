@@ -5,43 +5,54 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, defs, helper
+from onnx import ModelProto, TensorProto, checker, defs, helper
 
 from fnnx.extras.compilers.c import compile_onnx
 from fnnx.extras.compilers.c.errors import CompileError, HarnessError
 
 
 def _fibonacci(
-    length: int | None, *, count: bool = True, condition: bool = True
+    length: int | None, *, count: bool = True, condition: bool = True, opset: int = 18
 ) -> ModelProto:
     tensor = helper.make_tensor_value_info
     integer = TensorProto.INT64
+    # Add and Neg accepted only floating-point state before opset 6.
+    state = TensorProto.FLOAT if opset < 6 else integer
     step_inputs = [
         tensor("step", integer, []),
         tensor("active", TensorProto.BOOL, []),
-        tensor("a", integer, []),
-        tensor("b", integer, []),
+        tensor("a", state, []),
+        tensor("b", state, []),
     ]
     step_outputs = [
         tensor("more", TensorProto.BOOL, []),
-        tensor("left", integer, []),
-        tensor("right", integer, []),
+        tensor("left", state, []),
+        tensor("right", state, []),
     ]
+    # Less accepted int64 from opset 9. For nonnegative stops, testing
+    # inequality at each step gives the same first false condition.
+    if opset < 9:
+        comparison = [
+            helper.make_node("Equal", ["step", "stop"], ["done"]),
+            helper.make_node("Not", ["done"], ["more"]),
+        ]
+    else:
+        comparison = [helper.make_node("Less", ["step", "stop"], ["more"])]
     nodes = [
-        helper.make_node("Less", ["step", "stop"], ["more"]),
+        *comparison,
         helper.make_node("Identity", ["b"], ["left"]),
         helper.make_node("Add", ["a", "b"], ["right"]),
     ]
-    inputs = [tensor("seed", integer, []), tensor("stop", integer, [])]
-    outputs = [tensor("out_a", integer, []), tensor("out_b", integer, [])]
+    inputs = [tensor("seed", state, []), tensor("stop", integer, [])]
+    outputs = [tensor("out_a", state, []), tensor("out_b", state, [])]
     if count:
         inputs.append(tensor("count", integer, []))
     if condition:
         inputs.append(tensor("initial", TensorProto.BOOL, []))
     if length is not None:
-        step_outputs.append(tensor("copy", integer, []))
+        step_outputs.append(tensor("copy", state, []))
         nodes.append(helper.make_node("Identity", ["a"], ["copy"]))
-        outputs.append(tensor("series", integer, [length]))
+        outputs.append(tensor("series", state, [length]))
     body = helper.make_graph(nodes, "recur", step_inputs, step_outputs)
     loop = helper.make_node(
         "Loop",
@@ -56,17 +67,17 @@ def _fibonacci(
             inputs,
             outputs,
         ),
-        opset_imports=[helper.make_opsetid("", 18)],
+        opset_imports=[helper.make_opsetid("", opset)],
     )
 
 
-@pytest.mark.parametrize("opset", [18, *range(20, defs.onnx_opset_version() + 1)])
+@pytest.mark.parametrize("opset", range(1, defs.onnx_opset_version() + 1))
 def test_loop_checks_both_termination_conditions(tmp_path: Path, opset: int) -> None:
-    model = _fibonacci(6)
-    model.opset_import[0].version = opset
+    model = _fibonacci(6, opset=opset)
+    checker.check_model(model, full_check=True)
     native = compile_onnx(model, tmp_path).load()
     inputs = {
-        "seed": np.array(2, dtype=np.int64),
+        "seed": np.array(2, dtype=np.float32 if opset < 6 else np.int64),
         "stop": np.array(9, dtype=np.int64),
         "count": np.array(6, dtype=np.int64),
         "initial": np.array(True),
@@ -75,6 +86,7 @@ def test_loop_checks_both_termination_conditions(tmp_path: Path, opset: int) -> 
         result = native.run(
             {**inputs, "count": np.array(count), "stop": np.array(stop)}
         )
+        assert result["series"].dtype == inputs["seed"].dtype
         np.testing.assert_array_equal(result["series"], [-2, 2, 0, 2, 2, 4])
         assert result["out_a"] == 6 and result["out_b"] == 10
     for name, value in (("count", 7), ("count", -1), ("stop", 0), ("initial", False)):

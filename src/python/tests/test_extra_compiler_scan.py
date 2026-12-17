@@ -5,7 +5,15 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, ValueInfoProto, defs, helper, numpy_helper
+from onnx import (
+    ModelProto,
+    TensorProto,
+    ValueInfoProto,
+    checker,
+    defs,
+    helper,
+    numpy_helper,
+)
 
 from fnnx.extras.compilers.c import CompileError, compile_onnx
 
@@ -29,15 +37,16 @@ def _paired_scan(length: int, opset: int) -> ModelProto:
             numpy_helper.from_array(np.array(-0.25, dtype=np.float32), "scale")
         ],
     )
+    last = -1 if opset >= 11 else 1
     scan = helper.make_node(
         "Scan",
         ["scan_0", "seed", "x", "z"],
         ["left", "right", "ys", "yt"],
         body=body,
         num_scan_inputs=2,
-        scan_input_axes=[-1, 0],
+        scan_input_axes=[last, 0],
         scan_input_directions=[1, 0],
-        scan_output_axes=[-1, 0],
+        scan_output_axes=[last, 0],
         scan_output_directions=[0, 1],
     )
     return helper.make_model(
@@ -62,12 +71,13 @@ def _paired_scan(length: int, opset: int) -> ModelProto:
     )
 
 
-@pytest.mark.parametrize("opset", [11, 13, *range(20, defs.onnx_opset_version() + 1)])
+@pytest.mark.parametrize("opset", range(9, defs.onnx_opset_version() + 1))
 @pytest.mark.parametrize("length", [1, 3, 7])
 def test_scan_axes_directions_and_captures(
     tmp_path: Path, length: int, opset: int
 ) -> None:
     model = _paired_scan(length, opset)
+    checker.check_model(model, full_check=True)
     native = compile_onnx(model, tmp_path).load()
     rng = np.random.default_rng(591)
     for _ in range(2):
@@ -103,6 +113,15 @@ def _scalar_scan(length: int) -> ModelProto:
         ),
         opset_imports=[helper.make_opsetid("", 9)],
     )
+
+
+def test_scan_is_unavailable_before_opset_eight(tmp_path: Path) -> None:
+    model = _scalar_scan(3)
+    model.opset_import[0].version = 7
+    with pytest.raises(checker.ValidationError, match="Scan"):
+        checker.check_model(model)
+    with pytest.raises(CompileError, match="Scan"):
+        compile_onnx(model, tmp_path)
 
 
 def test_state_only_scalar_scan(tmp_path: Path) -> None:
