@@ -47,15 +47,13 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.shape_checks import reject_if
+from fnnx.extras.compilers.c.onnx.ops.window import verify_spatial_schema
+from fnnx.extras.compilers.c.onnx.shapes import check_region_shape
 
-# GridSample arrived at 16, 20 generalized it past two spatial axes and renamed its modes,
-# and 22 widened the element types; RoiAlign arrived at 10, 16 added the coordinate
-# transformation and 22 widened the types; MaxRoiPool has 1 and 22. Only the newest revision
-# of each is claimed: it is the one the reference evaluator is version-faithful for and the
-# one every corpus test of these ops imports, so it is the only one anything can vouch for.
-# A model importing an older one gets the unsupported-version error. AffineGrid has had a
-# single revision since it arrived.
-_VERSIONS = (22,)
+_GRID_SAMPLE_VERSIONS = (16, 20, 22)
+_ROI_ALIGN_VERSIONS = (10, 16, 22)
+_MAX_ROI_POOL_VERSIONS = (1, 22)
 _AFFINE_GRID_VERSIONS = (20,)
 
 # The C values the kernels switch on, in the order their branches are written.
@@ -600,6 +598,8 @@ static ptrdiff_t $name(ptrdiff_t value, ptrdiff_t extent)
 
 def _grid_sample(context: NodeContext) -> NodeEmission:
     """GridSample: every output position read at the coordinate the grid names for it."""
+    if context.since_version < 22:
+        verify_spatial_schema(context)
     source = context.require_input(0)
     grid = context.require_input(1)
     result = context.require_output(0)
@@ -672,7 +672,13 @@ def _mode(context: NodeContext) -> int:
     integer tensor cannot carry — ONNX's own reference truncates the weights to integers
     there rather than defining anything usable.
     """
-    mode = _choice(context, "mode", "linear", _MODES)
+    mode = (
+        _choice(
+            context, "mode", "bilinear", {"nearest": 0, "bilinear": 1, "bicubic": 2}
+        )
+        if context.since_version == 16
+        else _choice(context, "mode", "linear", _MODES)
+    )
     elem_type = context.require_output(0).elem_type
     if mode == _MODES["nearest"] or elem_type in FLOAT_TYPES:
         return mode
@@ -689,6 +695,10 @@ def _grid_geometry(
 ) -> int:
     """The number of axes the grid samples along, once every operand agrees on it."""
     rank = len(source.shape) - 2
+    if context.since_version == 16 and rank != 2:
+        raise CompileError(
+            f"Node `{context.label}`: GridSample-16 requires a 4D image."
+        )
     if rank < 1:
         raise CompileError(
             f"Node `{context.label}`: `GridSample` samples a batch of multi-channel "
@@ -723,23 +733,37 @@ def _affine_grid(context: NodeContext) -> NodeEmission:
     theta = context.require_input(0)
     result = context.require_output(0)
     size = context.constant_input(1)
-    if size is None:
-        raise CompileError(
-            f"Node `{context.label}`: `AffineGrid` takes the grid's shape from "
-            f"`{context.require_input(1).name}`, which is not known at compile time; the "
-            "shape of the result then depends on input data, which the C compiler cannot "
-            "compile."
-        )
     _require_float(context, theta)
-    spatial = tuple(int(extent) for extent in size.reshape(-1))[2:]
-    rank = len(spatial)
-    if rank < 1 or any(extent < 0 for extent in spatial):
-        raise CompileError(
-            f"Node `{context.label}`: `AffineGrid` was given a size of "
-            f"{[int(extent) for extent in size.reshape(-1)]}; ONNX defines it as a batch, "
-            "a channel count and one nonnegative extent per spatial axis."
+    checks: tuple[str, ...] = ()
+    if size is None:
+        operand = context.require_input(1)
+        if len(result.shape) < 3 or operand.shape != (len(result.shape),):
+            raise CompileError(
+                f"Node `{context.label}`: incompatible AffineGrid ranks."
+            )
+        batch, spatial = result.shape[0], result.shape[1:-1]
+        # The channel count does not affect the grid.
+        checks = reject_if(
+            context,
+            [
+                f"{operand.expr}[0] != {batch}",
+                f"{operand.expr}[1] < 0",
+                *(
+                    f"{operand.expr}[{i + 2}] != {extent}"
+                    for i, extent in enumerate(spatial)
+                ),
+            ],
         )
-    batch = int(size.reshape(-1)[0])
+    else:
+        sizes = tuple(int(extent) for extent in size.reshape(-1))
+        if len(sizes) < 3 or any(extent < 0 for extent in sizes[2:]):
+            raise CompileError(
+                f"Node `{context.label}`: `AffineGrid` was given a size of "
+                f"{list(sizes)}; ONNX defines it as a batch, "
+                "a channel count and one nonnegative extent per spatial axis."
+            )
+        batch, spatial = sizes[0], sizes[2:]
+    rank = len(spatial)
     if theta.shape != (batch, rank, rank + 1):
         raise CompileError(
             f"Node `{context.label}`: `AffineGrid` maps {rank} spatial axis/axes of a "
@@ -749,7 +773,7 @@ def _affine_grid(context: NodeContext) -> NodeEmission:
         )
     verify_shape(context, result, (batch, *spatial, rank))
     if result.elem_count == 0:
-        return NodeEmission(functions=(), statements=())
+        return NodeEmission(functions=(), statements=checks)
 
     element = c_type(result.elem_type)
     coordinate = CFunction(
@@ -775,7 +799,7 @@ def _affine_grid(context: NodeContext) -> NodeEmission:
         ],
     )
     return NodeEmission(
-        functions=(coordinate, CFunction(name, definition)), statements=(call,)
+        functions=(coordinate, CFunction(name, definition)), statements=(*checks, call)
     )
 
 
@@ -786,6 +810,8 @@ def _affine_grid(context: NodeContext) -> NodeEmission:
 
 def _roi_align(context: NodeContext) -> NodeEmission:
     """RoiAlign: each region divided into bins, each bin folding a grid of samples."""
+    if context.since_version < 22:
+        verify_spatial_schema(context)
     source = context.require_input(0)
     rois = context.require_input(1)
     indices = context.require_input(2)
@@ -796,12 +822,13 @@ def _roi_align(context: NodeContext) -> NodeEmission:
         context.int_attribute("output_width"),
     )
     _require_float(context, rois)
-    _verify_regions(context, rois, indices, columns=4)
+    _verify_regions(context, rois, indices)
     verify_shape(context, result, (rois.shape[0], source.shape[1], *pooled))
     sampling_ratio = context.int_attribute("sampling_ratio")
     mode = _choice(context, "mode", "avg", _ROI_MODES)
+    default = "output_half_pixel" if context.since_version == 10 else "half_pixel"
     transform = _choice(
-        context, "coordinate_transformation_mode", "half_pixel", _ROI_TRANSFORMS
+        context, "coordinate_transformation_mode", default, _ROI_TRANSFORMS
     )
     if result.elem_count == 0:
         return NodeEmission(functions=(), statements=())
@@ -842,6 +869,8 @@ def _roi_align(context: NodeContext) -> NodeEmission:
 
 def _max_roi_pool(context: NodeContext) -> NodeEmission:
     """MaxRoiPool: each region rounded to whole elements, then max-pooled into its bins."""
+    if context.since_version < 22:
+        verify_spatial_schema(context)
     source = context.require_input(0)
     rois = context.require_input(1)
     result = context.require_output(0)
@@ -859,7 +888,7 @@ def _max_roi_pool(context: NodeContext) -> NodeEmission:
             f"{list(pooled)}; ONNX defines it as a positive height and width."
         )
     _require_float(context, rois)
-    _verify_regions(context, rois, None, columns=5)
+    _verify_regions(context, rois, None)
     verify_shape(context, result, (rois.shape[0], source.shape[1], *pooled))
     if result.elem_count == 0:
         return NodeEmission(functions=(), statements=())
@@ -915,14 +944,9 @@ def _feature_map(context: NodeContext, source: TensorRef) -> tuple[int, int]:
 
 
 def _verify_regions(
-    context: NodeContext, rois: TensorRef, indices: TensorRef | None, *, columns: int
+    context: NodeContext, rois: TensorRef, indices: TensorRef | None
 ) -> None:
-    if len(rois.shape) != 2 or rois.shape[1] != columns:
-        raise CompileError(
-            f"Node `{context.label}`: `{context.node.op_type}` reads `{rois.name}` of "
-            f"shape {list(rois.shape)} as its regions; ONNX defines them as one row of "
-            f"{columns} value(s) per region."
-        )
+    check_region_shape(context.node, rois.shape)
     if indices is not None and indices.shape != (rois.shape[0],):
         raise CompileError(
             f"Node `{context.label}`: `{context.node.op_type}` takes one batch index per "
@@ -1048,7 +1072,7 @@ def _choice(
     return choices[name]
 
 
-register_kernel("", "GridSample", _VERSIONS, _grid_sample)
+register_kernel("", "GridSample", _GRID_SAMPLE_VERSIONS, _grid_sample)
 register_kernel("", "AffineGrid", _AFFINE_GRID_VERSIONS, _affine_grid)
-register_kernel("", "RoiAlign", _VERSIONS, _roi_align)
-register_kernel("", "MaxRoiPool", _VERSIONS, _max_roi_pool)
+register_kernel("", "RoiAlign", _ROI_ALIGN_VERSIONS, _roi_align)
+register_kernel("", "MaxRoiPool", _MAX_ROI_POOL_VERSIONS, _max_roi_pool)

@@ -32,6 +32,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_same_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import expand
+from fnnx.extras.compilers.c.onnx.ops.reduce import arithmetic_fold
 
 # CumSum-14 only added bfloat16 to CumSum-11's type constraints; CumProd arrived at 26.
 _CUM_SUM_VERSIONS = (11, 14)
@@ -68,7 +69,7 @@ $parameters,
 }""")
 
 
-def _cumulative(context: NodeContext, *, identity: str, combine: str) -> NodeEmission:
+def _cumulative(context: NodeContext, *, product: bool) -> NodeEmission:
     source = context.require_input(0)
     result = context.require_output(0)
     axis_operand = context.require_input(1)
@@ -86,6 +87,7 @@ def _cumulative(context: NodeContext, *, identity: str, combine: str) -> NodeEmi
             "defines it as a single one."
         )
 
+    fold = arithmetic_fold(context, product=product)
     offset = offset_helper(context.prefix)
     name = kernel_name(context, numpy_dtype_name(result.elem_type))
     definition = _TEMPLATE.substitute(
@@ -93,8 +95,8 @@ def _cumulative(context: NodeContext, *, identity: str, combine: str) -> NodeEmi
         element=c_type(result.elem_type),
         parameters=GROUP_PARAMETERS,
         offset=offset.name,
-        identity=expand(identity, result.elem_type),
-        combine=expand(combine, result.elem_type),
+        identity=expand(fold.identity, result.elem_type),
+        combine=expand(fold.combine, result.elem_type),
     )
 
     def call(axis: int) -> str:
@@ -113,14 +115,14 @@ def _cumulative(context: NodeContext, *, identity: str, combine: str) -> NodeEmi
     fixed = context.constant_input(1)
     if fixed is not None:
         return NodeEmission(
-            functions=(offset, CFunction(name, definition)),
+            functions=(*fold.helpers, offset, CFunction(name, definition)),
             statements=(
                 call(normalize_axis(context, int(fixed.reshape(-1)[0]), rank)),
             ),
         )
     normalize = _normalize_helper(context.prefix)
     return NodeEmission(
-        functions=(offset, normalize, CFunction(name, definition)),
+        functions=(*fold.helpers, offset, normalize, CFunction(name, definition)),
         statements=(_dispatch(context, axis_operand.expr, rank, call, normalize),),
     )
 
@@ -178,11 +180,11 @@ register_kernel(
     "",
     "CumSum",
     _CUM_SUM_VERSIONS,
-    partial(_cumulative, identity="$zero", combine="total + x"),
+    partial(_cumulative, product=False),
 )
 register_kernel(
     "",
     "CumProd",
     _CUM_PROD_VERSIONS,
-    partial(_cumulative, identity="$one", combine="total * x"),
+    partial(_cumulative, product=True),
 )

@@ -23,6 +23,7 @@ import onnx.defs
 from onnx import (
     AttributeProto,
     FunctionProto,
+    GraphProto,
     ModelProto,
     NodeProto,
     TensorProto,
@@ -31,7 +32,9 @@ from onnx import (
 )
 
 from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.onnx.folding import outer_scope_names
 from fnnx.extras.compilers.c.onnx.frontend import PreparedModel, prepare_model
+from fnnx.extras.compilers.c.onnx.kernels import TensorRef
 from fnnx.extras.compilers.c.onnx.loader import (
     LoadedModel,
     display_domain,
@@ -68,6 +71,64 @@ class Expansion(Binding):
     """The same body once the frontend has made it static."""
 
     prepared: PreparedModel
+
+
+def expand_subgraph(
+    graph: GraphProto,
+    captures: Sequence[TensorRef],
+    opsets: dict[str, int],
+    constants: Mapping[str, TensorProto],
+    arguments: Sequence[TensorRef] = (),
+) -> Expansion:
+    """Prepare a scoped graph with explicit bindings for its lexical captures."""
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid(d, v) for d, v in opsets.items()],
+    )
+    bindings = []
+    initializers = {t.name for t in graph.initializer}
+    for i, (entry, ref) in enumerate(zip(model.graph.input, arguments, strict=True)):
+        tensor = entry.type.tensor_type
+        if entry.type.WhichOneof("value") not in (
+            None,
+            "tensor_type",
+        ) or tensor.elem_type not in (0, ref.elem_type):
+            raise CompileError(
+                f"Subgraph input `{entry.name}` has a conflicting dtype."
+            )
+        if tensor.HasField("shape") and (
+            len(tensor.shape.dim) != len(ref.shape)
+            or any(
+                dim.HasField("dim_value") and dim.dim_value != extent
+                for dim, extent in zip(tensor.shape.dim, ref.shape, strict=True)
+            )
+        ):
+            raise CompileError(
+                f"Subgraph input `{entry.name}` has a conflicting shape."
+            )
+        if entry.name in initializers:
+            raise CompileError(f"Subgraph input `{entry.name}` shadows an initializer.")
+        entry.type.CopyFrom(
+            helper.make_tensor_type_proto(ref.elem_type, list(ref.shape))
+        )
+        bindings.append((entry.name, i))
+    for ref in captures:
+        bindings.append((ref.name, len(bindings)))
+        if ref.name in constants:
+            model.graph.initializer.append(constants[ref.name])
+        else:
+            captured = helper.make_tensor_type_proto(ref.elem_type, list(ref.shape))
+            if ref.nullable:
+                captured = helper.make_optional_type_proto(captured)
+            model.graph.input.append(helper.make_value_info(ref.name, captured))
+    prepared = prepare_model(LoadedModel(model, opsets))
+    if prepared.class_labels:
+        raise CompileError("Subgraphs cannot produce label maps.")
+    return Expansion(
+        inputs=tuple(bindings),
+        outputs=tuple((out.name, i) for i, out in enumerate(graph.output)),
+        prepared=prepared,
+    )
 
 
 def function_body(
@@ -111,6 +172,15 @@ def function_model(
         return None
 
     provided = _provided_types(node, input_types)
+    if domain == "" and node.op_type == "SwiGLU":
+        # Mul in the function body allows broadcasting, but SwiGLU forbids it.
+        if (
+            provided.keys() != {0, 1}
+            or provided[0].tensor_type != provided[1].tensor_type
+        ):
+            raise CompileError(
+                "SwiGLU requires two inputs with identical shapes and dtypes."
+            )
     inputs = tuple(
         (formal, index) for index, formal in enumerate(body.input) if index in provided
     )
@@ -215,6 +285,13 @@ def _body_model(
         [_resolved(entry, attributes, omitted) for entry in body.node],
         {name for name, _ in outputs},
     )
+    # ONNX 1.22 expands CastLike without forwarding its E8M0 rounding mode.
+    if node.op_type == "CastLike" and "round_mode" in attributes:
+        for entry in nodes:
+            if entry.op_type == "Cast" and all(
+                a.name != "round_mode" for a in entry.attribute
+            ):
+                entry.attribute.append(attributes["round_mode"])
     initializers = []
     for formal, index in inputs:
         value = values.get(index)
@@ -293,5 +370,6 @@ def _reachable(nodes: Sequence[NodeProto], wanted: set[str]) -> list[NodeProto]:
             continue
         kept.append(node)
         live |= {name for name in node.input if name}
+        live |= outer_scope_names(node)
     kept.reverse()
     return kept

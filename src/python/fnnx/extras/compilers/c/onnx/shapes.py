@@ -33,6 +33,71 @@ UNBOUND_DIM_DEFAULT = 1
 # `_propagate_preserved_shapes`.
 SHAPE_PRESERVING_OPS = frozenset({"GroupNormalization"})
 
+# These preserve the first input's exact shape, even when they change its type.
+_SAME_SHAPE_AS_FIRST = frozenset(
+    {
+        "Abs",
+        "Acos",
+        "Acosh",
+        "Asin",
+        "Asinh",
+        "Atan",
+        "Atanh",
+        "Cast",
+        "CastLike",
+        "Ceil",
+        "Clip",
+        "Cos",
+        "Cosh",
+        "Erf",
+        "Exp",
+        "Floor",
+        "Identity",
+        "IsInf",
+        "IsNaN",
+        "Log",
+        "LogSoftmax",
+        "Neg",
+        "Not",
+        "Reciprocal",
+        "Relu",
+        "Round",
+        "Sigmoid",
+        "Sign",
+        "Sin",
+        "Sinh",
+        "Softmax",
+        "Sqrt",
+        "Tan",
+        "Tanh",
+    }
+)
+
+_POINTWISE_BROADCAST = frozenset(
+    {
+        "Add",
+        "And",
+        "Div",
+        "Equal",
+        "Greater",
+        "GreaterOrEqual",
+        "Less",
+        "LessOrEqual",
+        "Max",
+        "Mean",
+        "Min",
+        "Mod",
+        "Mul",
+        "Or",
+        "Pow",
+        "Sub",
+        "Sum",
+        "Where",
+        "Xor",
+    }
+)
+
+
 # `ai.onnx.ml` ops the installed `onnx` package ships no type-and-shape inference function
 # for at all, plus the ones it has a function for that stop short of a case; see
 # `_infer_ml_types`.
@@ -41,6 +106,7 @@ ML_UNINFERRED_OPS = frozenset(
         "ArrayFeatureExtractor",
         "FeatureVectorizer",
         "Imputer",
+        "LabelEncoder",
         "LinearRegressor",
         "Normalizer",
         "SVMClassifier",
@@ -109,6 +175,29 @@ SHAPE_DEFINING_INPUTS: Mapping[str, tuple[int, ...]] = {
 }
 
 
+_CHECKED_LAYOUTS = frozenset(
+    {
+        *REDUCTIONS,
+        "Slice",
+        "Pad",
+        "Reshape",
+        "Squeeze",
+        "Unsqueeze",
+        "Split",
+        "Expand",
+        "Tile",
+        "TopK",
+        "OneHot",
+        "Range",
+        "AffineGrid",
+        "Col2Im",
+        "MelWeightMatrix",
+        "DFT",
+        "STFT",
+    }
+)
+
+
 def runtime_shape_operand(
     node: NodeProto,
     constants: Container[str],
@@ -123,6 +212,11 @@ def runtime_shape_operand(
         return None
     indices = _shape_defining_inputs(node)
     if indices is None:
+        return None
+    # These kernels check every runtime layout against fixed output extents.
+    if node.op_type in _CHECKED_LAYOUTS and all(
+        static_shape(types.get(name)) is not None for name in node.output
+    ):
         return None
     for index in indices:
         name = node.input[index] if index < len(node.input) else ""
@@ -178,35 +272,43 @@ def drop_empty_shape_operands(model: ModelProto) -> None:
             node.input[1] = ""
 
 
-def state_stft_onesided(model: ModelProto) -> None:
-    """Write STFT's own default for `onesided` into the nodes that leave it out.
-
-    ONNX's schema declares the default as 1 — and the reference evaluator applies it, so a
-    one-sided spectrum is what the op computes — while ONNX's shape inference falls back to
-    0 and sizes the result at the whole frame length rather than at its non-redundant half.
-    Stating the default the schema itself declares changes nothing about what the node
-    computes and leaves inference deriving the shape the op actually produces.
-    """
+def state_inference_defaults(model: ModelProto) -> None:
+    # ONNX inference assumes a full STFT spectrum and can leave the Constant
+    # inside MeanVarianceNormalization empty unless these defaults are explicit.
+    defaults = {"STFT": "onesided", "MeanVarianceNormalization": "axes"}
     for node in model.graph.node:
-        if node.op_type != "STFT" or normalize_domain(node.domain) != STANDARD_DOMAIN:
+        name = defaults.get(node.op_type)
+        if name is None or normalize_domain(node.domain) != STANDARD_DOMAIN:
             continue
-        if any(attribute.name == "onesided" for attribute in node.attribute):
-            continue
-        declared = onnx.defs.get_schema("STFT").attributes["onesided"].default_value
-        node.attribute.append(helper.make_attribute("onesided", declared.i))
+        if not any(attribute.name == name for attribute in node.attribute):
+            node.attribute.append(
+                onnx.defs.get_schema(node.op_type).attributes[name].default_value
+            )
 
 
-def bind_dims(model: ModelProto, dim_bindings: Mapping[str, int]) -> dict[str, int]:
+def check_region_shape(node: NodeProto, shape: tuple[int, ...]) -> None:
+    columns = 4 if node.op_type == "RoiAlign" else 5
+    if len(shape) != 2 or shape[1] != columns:
+        label = node.name or f"<unnamed {node.op_type}>"
+        raise CompileError(
+            f"Node `{label}`: `{node.op_type}` reads `{node.input[1]}` of "
+            f"shape {list(shape)} as its regions; ONNX defines them as one row of "
+            f"{columns} value(s) per region."
+        )
+
+
+def bind_dims(
+    model: ModelProto,
+    dim_bindings: Mapping[str, int],
+    *,
+    mapped: set[str] | None = None,
+) -> dict[str, int]:
     """Give every graph input a concrete shape and return the bindings that were applied.
 
-    Symbolic (and unnamed unknown) input dimensions take their value from `dim_bindings`,
-    defaulting to `UNBOUND_DIM_DEFAULT`. Symbolic dimensions on graph outputs are dropped
-    rather than bound, and stale intermediate shapes are discarded, so that every shape
-    downstream follows from the computation instead of from a declaration the graph does
-    not actually guarantee. An output the graph does not compute is the exception: it just
-    aliases the input of that name, whose bound shape it therefore takes. Bindings naming a
-    dimension the model does not use are ignored; dimension names are global across a
-    bundle, and a node need not use all of them.
+    Unknown input dimensions use explicit bindings or `UNBOUND_DIM_DEFAULT`.
+    Inference recomputes symbolic output dimensions except for direct input
+    aliases and explicitly bound Loop scan lengths checked at runtime.
+    Unused bindings are ignored because dimension names span a whole bundle.
     """
     for name, size in dim_bindings.items():
         if not isinstance(size, int) or isinstance(size, bool) or size < 0:
@@ -217,20 +319,47 @@ def bind_dims(model: ModelProto, dim_bindings: Mapping[str, int]) -> dict[str, i
     graph = model.graph
     initializer_names = {initializer.name for initializer in graph.initializer}
     applied: dict[str, int] = {}
+    mapped = mapped or set()
     for value_info in graph.input:
         if value_info.name in initializer_names:
             continue
-        for dim in _dims(value_info):
+        value = value_info.type
+        if value.HasField("optional_type"):
+            value = value.optional_type.elem_type
+        if value.HasField("sequence_type"):
+            for dim in _shape_dims(value.sequence_type.elem_type):
+                if dim.dim_param in dim_bindings:
+                    _bind_dim(dim, dim_bindings, applied)
+        for dim in _shape_dims(value):
+            # A map takes a view of each tensor and validates its rank and extents
+            # on every call. It does not allocate a default-sized input.
+            if value_info.name in mapped and dim.dim_param not in dim_bindings:
+                continue
             _bind_dim(dim, dim_bindings, applied)
 
     bound_inputs = {value_info.name: value_info.type for value_info in graph.input}
+    checked_lengths = {
+        name
+        for node in graph.node
+        if node.op_type == "Loop" and normalize_domain(node.domain) == STANDARD_DOMAIN
+        for name in node.output[len(node.input) - 2 :]
+    }
     for value_info in graph.output:
         aliased = bound_inputs.get(value_info.name)
         if aliased is not None:
             value_info.type.CopyFrom(aliased)
             continue
-        for dim in _dims(value_info):
-            if dim.WhichOneof("value") == "dim_param":
+        for axis, dim in enumerate(_dims(value_info)):
+            if dim.WhichOneof("value") != "dim_param":
+                continue
+            # A Loop checks the bound before every write and equality at exit.
+            if (
+                axis == 0
+                and value_info.name in checked_lengths
+                and dim.dim_param in dim_bindings
+            ):
+                _bind_dim(dim, dim_bindings, applied)
+            else:
                 dim.ClearField("dim_param")
     del graph.value_info[:]
     return applied
@@ -339,18 +468,338 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
     strict inference stops at the first node whose operand it cannot type.
     """
     _drop_shapeless_value_info(model.graph)
+    _resolve_constant_outputs(model.graph)
     _infer_ml_types(model.graph)
+    from fnnx.extras.compilers.c.onnx.legacy_math_shapes import infer_legacy_math_shapes
+    from fnnx.extras.compilers.c.onnx.legacy_pool_shapes import infer_legacy_pool_shapes
+    from fnnx.extras.compilers.c.onnx.legacy_view_shapes import infer_legacy_view_shapes
+
+    infer_legacy_pool_shapes(model)
     inferred = _run_inference(model, strict=strict)
-    while _fill_underived_shapes(inferred.graph):
+    opset = next(
+        (o.version for o in model.opset_import if not normalize_domain(o.domain)), 0
+    )
+    while (
+        infer_legacy_math_shapes(inferred)
+        or infer_legacy_pool_shapes(inferred)
+        or (0 < opset < 10 and infer_legacy_view_shapes(inferred))
+        or (0 < opset < 6 and _infer_initial_unary_shapes(inferred.graph))
+        or (0 < opset < 10 and _infer_dropout_masks(inferred.graph))
+        or _fill_underived_shapes(inferred.graph)
+    ):
         _drop_shapeless_value_info(inferred.graph)
         inferred = _run_inference(inferred, strict=strict)
     return inferred
 
 
+def _resolve_constant_outputs(graph: GraphProto) -> None:
+    # ONNX can leave a symbolic extent on an output even after folding has
+    # replaced the operation with a concrete initializer.
+    values = {t.name: t for t in graph.initializer}
+    for entry in graph.output:
+        value = values.get(entry.name)
+        if value is None or entry.type.WhichOneof("value") not in (None, "tensor_type"):
+            continue
+        _resolve_alias(entry, value.data_type, tuple(value.dims), "initializer")
+
+
+def _resolve_alias(
+    entry: ValueInfoProto, dtype: int, shape: tuple[int, ...], source: str
+) -> bool:
+    tensor = entry.type.tensor_type
+    if (
+        entry.type.WhichOneof("value") not in (None, "tensor_type")
+        or tensor.elem_type not in (0, dtype)
+        or (
+            tensor.HasField("shape")
+            and (
+                len(tensor.shape.dim) != len(shape)
+                or any(
+                    dim.HasField("dim_value") and dim.dim_value != size
+                    for dim, size in zip(tensor.shape.dim, shape, strict=True)
+                )
+            )
+        )
+    ):
+        raise CompileError(f"Output `{entry.name}` conflicts with its {source} layout.")
+    if static_shape(entry.type) == shape and tensor.elem_type == dtype:
+        return False
+    entry.type.CopyFrom(helper.make_tensor_type_proto(dtype, list(shape)))
+    return True
+
+
+def _resolve_scan_layouts(graph: GraphProto) -> bool:
+    # ONNX can leave a body result symbolic even after it has resolved the
+    # identical input. The output must then use that exact input layout.
+    changed = False
+    for node in graph.node:
+        if node.op_type != "Scan" or normalize_domain(node.domain):
+            continue
+        for attr in node.attribute:
+            if attr.name != "body" or attr.type != AttributeProto.GRAPH:
+                continue
+            body = attr.g
+            changed |= _resolve_scan_layouts(body)
+            # Expose invariant inner Loop states before inferring the stacked result.
+            if any(inner.op_type == "Loop" for inner in body.node):
+                changed |= _constrain_checked_shapes(body)
+            inputs = {v.name: v.type for v in body.input}
+            for entry in body.output:
+                source = inputs.get(entry.name)
+                shape = static_shape(source)
+                if source is not None and shape is not None:
+                    changed |= _resolve_alias(
+                        entry, source.tensor_type.elem_type, shape, "Scan input"
+                    )
+    return changed
+
+
+def _infer_initial_unary_shapes(graph: GraphProto) -> bool:
+    # These first revisions have no shape function in the ONNX registry.
+    names = {
+        "Relu",
+        "Sigmoid",
+        "Elu",
+        "LeakyRelu",
+        "Selu",
+        "HardSigmoid",
+        "PRelu",
+        "BatchNormalization",
+        "InstanceNormalization",
+        "Dropout",
+        "Cast",
+    }
+    types = tensor_types(graph)
+    changed = False
+    for node in graph.node:
+        if (
+            node.op_type not in names
+            or normalize_domain(node.domain)
+            or not node.input
+            or not node.output
+        ):
+            continue
+        source = types.get(node.input[0])
+        shape = static_shape(source)
+        if source is None or shape is None or not node.output[0]:
+            continue
+        dtype = source.tensor_type.elem_type
+        if node.op_type == "Cast":
+            targets = [a for a in node.attribute if a.name == "to"]
+            if len(targets) != 1 or targets[0].type != AttributeProto.STRING:
+                raise CompileError("Cast-1 requires a type name in `to`.")
+            try:
+                dtype = TensorProto.DataType.Value(targets[0].s.decode("ascii"))
+            except ValueError as error:
+                raise CompileError("Invalid Cast-1 target type.") from error
+            if (
+                not TensorProto.FLOAT <= dtype <= TensorProto.UINT64
+                or dtype == TensorProto.STRING
+            ):
+                raise CompileError("Unsupported Cast-1 target type.")
+        produced = node.output[0]
+        entries = [e for e in (*graph.output, *graph.value_info) if e.name == produced]
+        if not entries:
+            entries.append(graph.value_info.add(name=produced))
+        for entry in entries:
+            changed |= _resolve_alias(entry, dtype, shape, node.op_type)
+        types[produced] = entries[0].type
+    return changed
+
+
+def _infer_dropout_masks(graph: GraphProto) -> bool:
+    # Dropout through revision 7 declares a mask with the input's type and shape, but its
+    # shape function only populates the first output. Dropout-10 changed it to bool.
+    types = tensor_types(graph)
+    changed = False
+    for node in graph.node:
+        if (
+            node.op_type != "Dropout"
+            or normalize_domain(node.domain) != STANDARD_DOMAIN
+            or not node.input
+            or len(node.output) != 2
+            or not node.output[1]
+        ):
+            continue
+        source = types.get(node.input[0])
+        mask = node.output[1]
+        if (
+            source is not None
+            and static_shape(source) is not None
+            and static_shape(types.get(mask)) is None
+        ):
+            _set_tensor_type(graph, mask, source)
+            changed = True
+    return changed
+
+
 def _fill_underived_shapes(graph: GraphProto) -> bool:
-    """Both passes over what ONNX's inference left untyped, neither short-circuiting."""
     preserved = _propagate_preserved_shapes(graph)
-    return _infer_ml_types(graph) or preserved
+    propagated = _constrain_pointwise_shapes(graph)
+    checked = _constrain_checked_shapes(graph)
+    return (
+        _resolve_scan_layouts(graph)
+        or _infer_ml_types(graph)
+        or preserved
+        or checked
+        or propagated
+    )
+
+
+def _constrain_pointwise_shapes(graph: GraphProto) -> bool:
+    """Propagate fixed output extents to kernels that validate their runtime layout.
+
+    Two branches of a pointwise calculation have the same shape if both originate
+    at the same tensor and neither broadcasts against anything but scalars or other
+    branches of that tensor. A vector of length one is not a scalar.
+    """
+    if not any(node.op_type in _CHECKED_LAYOUTS for node in graph.node):
+        return False
+    types = tensor_types(graph)
+    origins: dict[str, str] = {}
+    for node in graph.node:
+        if normalize_domain(node.domain) or len(node.output) != 1 or not node.input:
+            continue
+        result = node.output[0]
+        if node.op_type in _CHECKED_LAYOUTS and static_shape(types.get(result)) is None:
+            origins[result] = result
+        elif node.op_type in _SAME_SHAPE_AS_FIRST and node.input[0] in origins:
+            origins[result] = origins[node.input[0]]
+        elif node.op_type in _POINTWISE_BROADCAST:
+            roots = {
+                origins.get(name)
+                for name in node.input
+                if name and (name in origins or static_shape(types.get(name)) != ())
+            }
+            if len(roots) == 1 and (origin := roots.pop()) is not None:
+                origins[result] = origin
+
+    expected: dict[str, tuple[int, ...]] = {}
+    for entry in graph.output:
+        origin = origins.get(entry.name)
+        shape = static_shape(entry.type)
+        if origin is None or shape is None:
+            continue
+        if expected.setdefault(origin, shape) != shape:
+            raise CompileError(
+                f"Graph `{graph_label(graph)}`: conflicting output shapes for `{origin}`."
+            )
+
+    filled = False
+    for name, extents in expected.items():
+        actual = types.get(name)
+        if actual is None or not actual.tensor_type.elem_type:
+            continue
+        _set_tensor_type(
+            graph,
+            name,
+            helper.make_tensor_type_proto(actual.tensor_type.elem_type, list(extents)),
+        )
+        filled = True
+    return filled
+
+
+def _constrain_checked_shapes(graph: GraphProto) -> bool:
+    """Trace fixed extents back to operations whose kernels check the layout."""
+    if not any(node.op_type in (*REDUCTIONS, "Loop", "Slice") for node in graph.node):
+        return False
+
+    types = tensor_types(graph)
+    expected = {
+        entry.name: shape
+        for entry in graph.output
+        if (shape := static_shape(entry.type)) is not None
+    }
+    filled = False
+    for node in reversed(graph.node):
+        if (
+            not node.input
+            or not node.output
+            or normalize_domain(node.domain) != STANDARD_DOMAIN
+        ):
+            continue
+        if node.op_type == "Loop":
+            # The loop emitter requires equal initial, body and final state
+            # layouts. Scan lengths are checked on each write and at exit.
+            states = len(node.input) - 2
+            for index, name in enumerate(node.output):
+                current = types.get(name)
+                if static_shape(current) is not None or current is None:
+                    continue
+                target = (
+                    static_shape(types.get(node.input[index + 2]))
+                    if index < states
+                    else expected.get(name)
+                )
+                if target is not None and current.HasField("tensor_type"):
+                    _set_tensor_type(
+                        graph,
+                        name,
+                        helper.make_tensor_type_proto(
+                            current.tensor_type.elem_type, list(target)
+                        ),
+                    )
+                    filled = True
+            continue
+        result, source = node.output[0], node.input[0]
+        shape = expected.get(result)
+        if shape is None:
+            continue
+        if node.op_type in _SAME_SHAPE_AS_FIRST:
+            if expected.setdefault(source, shape) != shape:
+                raise CompileError(
+                    f"Graph `{graph_label(graph)}`: conflicting output shapes for `{source}`."
+                )
+        elif (
+            node.op_type in {"Add", "Sub", "Mul", "Div", "Pow"} and len(node.input) == 2
+        ):
+            for index, name in enumerate(node.input):
+                known = static_shape(types.get(node.input[1 - index]))
+                target = _broadcast_operand_shape(types.get(name), known, shape)
+                if target is not None and expected.setdefault(name, target) != target:
+                    raise CompileError(
+                        f"Graph `{graph_label(graph)}`: conflicting extents for `{name}`."
+                    )
+        elif (
+            node.op_type in (*REDUCTIONS, "Slice")
+            and static_shape(types.get(result)) is None
+        ):
+            source_type = types.get(source)
+            if source_type is None or static_shape(source_type) is None:
+                continue
+            elem_type = source_type.tensor_type.elem_type
+            _set_tensor_type(
+                graph, result, helper.make_tensor_type_proto(elem_type, list(shape))
+            )
+            filled = True
+    return filled
+
+
+def _broadcast_operand_shape(
+    operand: TypeProto | None,
+    known: tuple[int, ...] | None,
+    result: tuple[int, ...],
+) -> tuple[int, ...] | None:
+    if (
+        operand is None
+        or known is None
+        or not operand.tensor_type.HasField("shape")
+        or static_shape(operand) is not None
+    ):
+        return None
+    dims = operand.tensor_type.shape.dim
+    if max(len(dims), len(known)) != len(result):
+        return None
+    shape = []
+    for axis, dim in enumerate(dims, start=-len(dims)):
+        if dim.HasField("dim_value"):
+            shape.append(dim.dim_value)
+        elif -axis > len(known) or known[axis] == 1:
+            shape.append(result[axis])
+        else:
+            # A non-singleton peer leaves two possible operand extents.
+            return None
+    return tuple(shape)
 
 
 def _drop_shapeless_value_info(graph: GraphProto) -> None:
@@ -372,6 +821,17 @@ def _run_inference(model: ModelProto, *, strict: bool) -> ModelProto:
             model, check_type=True, strict_mode=strict, data_prop=True
         )
     except Exception as exc:
+        # Newer ONNX versions reject malformed regions before kernel validation.
+        types = tensor_types(model.graph)
+        for node in model.graph.node:
+            if (
+                node.op_type in {"RoiAlign", "MaxRoiPool"}
+                and len(node.input) > 1
+                and normalize_domain(node.domain) == STANDARD_DOMAIN
+            ):
+                shape = static_shape(types.get(node.input[1]))
+                if shape is not None:
+                    check_region_shape(node, shape)
         raise CompileError(
             f"ONNX shape inference failed for graph `{graph_label(model.graph)}`: {exc}"
         ) from exc
@@ -453,6 +913,15 @@ def _ml_result_types(
         return ()
     source, shape = operands[0], shapes[0]
     assert source is not None and shape is not None
+    if node.op_type == "LabelEncoder":
+        if _attribute(node, "classes_strings") is None:
+            return ()
+        dtype = (
+            TensorProto.INT64
+            if source.tensor_type.elem_type == TensorProto.STRING
+            else TensorProto.STRING
+        )
+        return (helper.make_tensor_type_proto(dtype, list(shape)),)
     if node.op_type == "Imputer":
         return (
             helper.make_tensor_type_proto(source.tensor_type.elem_type, list(shape)),

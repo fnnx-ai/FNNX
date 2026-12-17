@@ -37,8 +37,8 @@ import numpy as np
 import xgboost
 from onnx import ModelProto, NodeProto, TensorProto, helper
 from onnx.reference import ReferenceEvaluator
-from onnxmltools.convert import convert_xgboost
-from onnxmltools.convert.common.data_types import FloatTensorType
+from onnxmltools.convert import convert_xgboost  # type: ignore[import-untyped]
+from onnxmltools.convert.common.data_types import FloatTensorType  # type: ignore[import-untyped]
 
 from fnnx.extras.compilers.c import compile_onnx
 
@@ -307,12 +307,14 @@ def print_report(result: Any) -> None:
     print(
         f"  header:       {result.header_path} ({result.header_path.stat().st_size} B)"
     )
-    print(f"  entrypoint:   {report['entrypoint']['symbol']}({signature})")
+    print(
+        f"  entrypoint:   {report['entrypoint']['symbol']}({signature}, {report['prefix']}_workspace_t* workspace)"
+    )
     print(f"  opsets:       {report['opsets']}")
     print(f"  runtime dims: {runtime_dims}")
     print(f"  kernels:      {', '.join(report['kernels'])}")
     print(
-        f"  static mem:   {memory['static_bytes']} B "
+        f"  payload:      {memory['static_bytes']} B "
         f"(weights {memory['weights_bytes']}, arena {memory['arena_bytes']})"
     )
 
@@ -338,11 +340,12 @@ C_MAIN = """\
 
 int main(void)
 {{
+    static xgb_clf_workspace_t workspace;
     float x[XGB_CLF_INPUT_X_COUNT] = {{{values}}};
     int64_t label[XGB_CLF_OUTPUT_LABEL_COUNT];
     float probabilities[XGB_CLF_OUTPUT_PROBABILITIES_COUNT];
 
-    if (xgb_clf_run({rows}, x, label, probabilities) != XGB_CLF_OK) {{
+    if (xgb_clf_run({rows}, x, label, probabilities, &workspace) != XGB_CLF_OK) {{
         return 1;
     }}
     for (int row = 0; row < {rows}; ++row) {{

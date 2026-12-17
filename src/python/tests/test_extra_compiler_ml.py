@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -413,7 +414,7 @@ def test_the_emitted_string_table_holds_the_labels_byte_for_byte(tmp_path):
     library = ctypes.CDLL(str(compiled.library_path))
     table = (ctypes.c_char_p * len(_LABELS)).in_dll(library, labels["symbol"])
 
-    assert [entry.decode("utf-8") for entry in table] == _LABELS
+    assert list(table) == [label.encode("utf-8") for label in _LABELS]
 
 
 @requires_c_compiler
@@ -454,13 +455,8 @@ def test_a_zipmap_without_exactly_one_label_list_is_rejected(tmp_path, attribute
         compile_onnx(model, tmp_path)
 
 
-# --------------------------------------------------------------------------------------
-# What the compiler refuses
-# --------------------------------------------------------------------------------------
-
-
-def test_a_string_tensor_between_ml_ops_is_rejected(tmp_path):
-    """`CategoryMapper` maps to or from strings whichever way it is pointed."""
+@requires_c_compiler
+def test_category_mapper_string_output_and_default(tmp_path: Path) -> None:
     model = _model(
         [
             _ml_node(
@@ -468,6 +464,7 @@ def test_a_string_tensor_between_ml_ops_is_rejected(tmp_path):
                 ["x"],
                 ["y"],
                 cats_int64s=[1, 2],
+                default_string="_Unused",
                 cats_strings=["a", "b"],
             )
         ],
@@ -475,8 +472,17 @@ def test_a_string_tensor_between_ml_ops_is_rejected(tmp_path):
         [_untyped("y")],
     )
 
-    with pytest.raises(CompileError, match="STRING"):
-        compile_onnx(model, tmp_path)
+    actual = (
+        compile_onnx(model, tmp_path).load().run(x=np.array([2, 3, 1], np.int64))["y"]
+    )
+    np.testing.assert_array_equal(
+        actual, np.array(["b", "_Unused", "a"], object), strict=True
+    )
+
+
+# --------------------------------------------------------------------------------------
+# What the compiler refuses
+# --------------------------------------------------------------------------------------
 
 
 def test_string_categories_against_a_numeric_input_are_rejected(tmp_path):

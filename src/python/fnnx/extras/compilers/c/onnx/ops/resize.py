@@ -45,16 +45,16 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     TensorRef,
     register_kernel,
 )
-from fnnx.extras.compilers.c.onnx.ops.axes import checked_call, normalize_axis
+from fnnx.extras.compilers.c.onnx.ops.axes import (
+    checked_call,
+    normalize_axis,
+    verify_shape,
+)
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents
+from fnnx.extras.compilers.c.onnx.ops.window import verify_spatial_schema
 
-# Only Resize-19 and Upsample-10 are claimed. They are the revisions the reference evaluator
-# is version-faithful for, and 19 is the one every Resize test in the backend corpus imports;
-# Upsample-9, which the corpus's own test imports, is claimed alongside 10 because ONNX
-# revised nothing between them that this kernel reads. A model importing an older revision
-# gets the unsupported-version error.
-_RESIZE_VERSIONS = (19,)
-_UPSAMPLE_VERSIONS = (9, 10)
+_RESIZE_VERSIONS = (11, 13, 18, 19)
+_UPSAMPLE_VERSIONS = (1, 7, 9, 10)
 
 # The C values the kernel switches on, in the order its `switch` cases are written.
 _MODES = {"nearest": 0, "linear": 1, "cubic": 2}
@@ -72,6 +72,8 @@ _TRANSFORMS = {
     "asymmetric": 4,
     "tf_crop_and_resize": 5,
 }
+_TF_HALF_PIXEL_FOR_NN = 6
+_RESIZE_10_NEAREST = 7
 _POLICIES = {"stretch": 0, "not_larger": 1, "not_smaller": 2}
 
 # The two modes Upsample carries over into its successor; the rest arrived after it.
@@ -189,6 +191,12 @@ static double $name(
         return (positions == 1.0)
             ? 0.0
             : position * (width - 1.0) / (positions - 1.0);
+    case $resize_10_nearest:
+        /* Resize-10 samples up toward the next pixel when shrinking an axis. */
+        return scale < 1.0 ? ceilf((float)position / (float)scale)
+                           : floorf((float)position / (float)scale);
+    case $tf_half_pixel_for_nn:
+        return (position + 0.5) / scale;
     case $asymmetric:
         return position / scale;
     case $tf_crop_and_resize:
@@ -354,7 +362,7 @@ static int $name(
         /* An axis at its own scale over its own region is the identity, and the reference
            passes it through rather than mapping coordinates that would agree with it
            everywhere but at the ends. */
-        if ($close(scale, 1.0) && extent == width
+        if (transform != $tf_half_pixel_for_nn && $close(scale, 1.0) && extent == width
             && (roi == NULL
                 || (roi[step] == 0.0
                     && $close((double)roi[axis_count + step], 1.0)))) {
@@ -379,7 +387,7 @@ static int $name(
         }
 
         taps = $taps(mode, antialias, scale);
-        positions = scale * (double)width;
+        positions = $positions;
         for (position = 0; position < extent; ++position) {
             const double placed = $coordinate(
                 transform, (double)position, scale, (double)width, positions,
@@ -526,15 +534,21 @@ class _Options:
 
 
 def _resize(context: NodeContext) -> NodeEmission:
+    transforms = _TRANSFORMS.copy()
+    if context.since_version < 19:
+        verify_spatial_schema(context)
+        del transforms["half_pixel_symmetric"]
+    if context.since_version == 11:
+        transforms["tf_half_pixel_for_nn"] = _TF_HALF_PIXEL_FOR_NN
     options = _Options(
         mode=_choice(context, "mode", "nearest", _MODES),
         nearest_mode=_choice(
             context, "nearest_mode", "round_prefer_floor", _NEAREST_MODES
         ),
         transform=_choice(
-            context, "coordinate_transformation_mode", "half_pixel", _TRANSFORMS
+            context, "coordinate_transformation_mode", "half_pixel", transforms
         ),
-        antialias=int(context.int_attribute("antialias") != 0),
+        antialias=int(context.attribute("antialias", 0) != 0),
         exclude_outside=int(context.int_attribute("exclude_outside") != 0),
         policy=_choice(context, "keep_aspect_ratio_policy", "stretch", _POLICIES),
         cubic_a=context.float_attribute("cubic_coeff_a"),
@@ -550,25 +564,66 @@ def _resize(context: NodeContext) -> NodeEmission:
 
 
 def _upsample(context: NodeContext) -> NodeEmission:
-    """Upsample, which ONNX deprecated in favour of the Resize settings it spells out.
-
-    Its successor's own specification records the equivalence: `asymmetric` is described
-    there as the coordinate mapping Resize-10 — the revision Upsample became — applies, and
-    `floor` as the neighbour it takes.
-    """
+    """Upsample and Resize-10 map coordinates asymmetrically."""
+    verify_spatial_schema(context)
+    modes = (
+        {"nearest": _MODES["nearest"], "bilinear": _MODES["linear"]}
+        if context.since_version == 1
+        else {name: _MODES[name] for name in _UPSAMPLE_MODES}
+    )
+    mode = _choice(context, "mode", "nearest", modes)
+    transform = (
+        _RESIZE_10_NEAREST
+        if context.node.op_type == "Resize" and mode == _MODES["nearest"]
+        else _TRANSFORMS["asymmetric"]
+    )
     options = _Options(
-        mode=_choice(
-            context, "mode", "nearest", {name: _MODES[name] for name in _UPSAMPLE_MODES}
-        ),
+        mode=mode,
         nearest_mode=_NEAREST_MODES["floor"],
-        transform=_TRANSFORMS["asymmetric"],
+        transform=transform,
         antialias=0,
         exclude_outside=0,
         policy=_POLICIES["stretch"],
         cubic_a=0.0,
         extrapolation_value=0.0,
     )
-    return _emit(context, options, roi=None, scales=_operand(context, 1), sizes=None)
+    scales = (
+        _attribute_scales(context)
+        if context.since_version < 9
+        else _operand(context, 1)
+    )
+    return _emit(context, options, roi=None, scales=scales, sizes=None)
+
+
+def _attribute_scales(context: NodeContext) -> TensorRef:
+    values = (
+        (
+            1.0,
+            1.0,
+            context.float_attribute("height_scale"),
+            context.float_attribute("width_scale"),
+        )
+        if context.since_version == 1
+        else tuple(context.attribute("scales", ()))
+    )
+    shape = context.require_input(0).shape
+    if (
+        not values
+        or len(values) != len(shape)
+        or any(not math.isfinite(a) or a < 1 for a in values)
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: Upsample requires one finite scale of at least one per axis."
+        )
+    verify_shape(
+        context,
+        context.require_output(0),
+        [math.floor(n * k) for n, k in zip(shape, values)],
+    )
+    literals = ", ".join(scalar_literal(a, TensorProto.FLOAT) for a in values)
+    return TensorRef(
+        "scales", TensorProto.FLOAT, (len(values),), f"(const float[]){{{literals}}}"
+    )
 
 
 def _emit(
@@ -607,11 +662,20 @@ def _emit(
     element = c_type(result.elem_type)
     region = c_type(roi.elem_type if roi is not None else TensorProto.FLOAT)
     name = f"{context.prefix}_resize_{element}_{region}"
+    legacy_crop = (
+        context.since_version < 19
+        and options.transform == _TRANSFORMS["tf_crop_and_resize"]
+    )
+    if legacy_crop:
+        name += "_crop"
     helpers = _helpers(context, result.elem_type)
     definition = _TEMPLATE.substitute(
         name=name,
         element=element,
         roi_element=region,
+        # Earlier crop schemas interpolate between the two endpoints of the
+        # actual output grid, even when width * scale is fractional.
+        positions="(double)extent" if legacy_crop else "scale * (double)width",
         store=helpers.store_expression,
         geometry=helpers.geometry.name,
         close=helpers.close.name,
@@ -621,6 +685,7 @@ def _emit(
         stretch=_POLICIES["stretch"],
         not_larger=_POLICIES["not_larger"],
         tf_crop_and_resize=_TRANSFORMS["tf_crop_and_resize"],
+        tf_half_pixel_for_nn=_TF_HALF_PIXEL_FOR_NN,
     )
     work, spare = _scratch(context, source, result)
     call = checked_call(
@@ -675,7 +740,12 @@ def _helpers(context: NodeContext, elem_type: int) -> _Helpers:
         ),
         coordinate=CFunction(
             f"{prefix}_coordinate",
-            _COORDINATE_TEMPLATE.substitute(name=f"{prefix}_coordinate", **_TRANSFORMS),
+            _COORDINATE_TEMPLATE.substitute(
+                name=f"{prefix}_coordinate",
+                tf_half_pixel_for_nn=_TF_HALF_PIXEL_FOR_NN,
+                resize_10_nearest=_RESIZE_10_NEAREST,
+                **_TRANSFORMS,
+            ),
         ),
         geometry=CFunction(
             f"{prefix}_geometry",
@@ -820,5 +890,6 @@ def _choice(
     return choices[name]
 
 
+register_kernel("", "Resize", (10,), _upsample)
 register_kernel("", "Resize", _RESIZE_VERSIONS, _resize)
 register_kernel("", "Upsample", _UPSAMPLE_VERSIONS, _upsample)

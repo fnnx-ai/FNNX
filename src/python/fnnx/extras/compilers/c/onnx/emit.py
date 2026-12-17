@@ -76,7 +76,17 @@ def sanitize_identifier(name: str, *, fallback: str) -> str:
         # C identifiers cannot start with a digit, and a leading underscore is reserved
         # for the implementation at file scope.
         cleaned = f"v_{cleaned}"
-    if cleaned in C_KEYWORDS:
+    if cleaned in C_KEYWORDS or cleaned in {
+        "fnnx_rng",
+        "fnnx_map_view",
+        "fnnx_string_view",
+        "fnnx_string_buffer",
+        "fnnx_string_bytes_bound",
+        "fnnx_tensor_view",
+        "fnnx_sequence_view",
+        "fnnx_sequence_part",
+        "fnnx_sequence_buffer",
+    }:
         cleaned = f"{cleaned}_"
     return cleaned
 
@@ -103,6 +113,18 @@ class UniqueNames:
             suffix += 1
         self._taken.add(candidate.upper())
         return candidate
+
+
+def reserve_workspace(names: UniqueNames, prefix: str) -> None:
+    names.assign("workspace", fallback="workspace")
+    names.assign("rng", fallback="rng")
+    for suffix in (
+        "workspace_t",
+        "workspace_bytes",
+        "workspace_alignment",
+        "total_bytes",
+    ):
+        names.assign(f"{prefix}_{suffix}", fallback=suffix)
 
 
 def scalar_literal(value: Any, elem_type: int) -> str:

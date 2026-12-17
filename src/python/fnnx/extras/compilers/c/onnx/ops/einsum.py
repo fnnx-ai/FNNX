@@ -23,15 +23,17 @@ reference evaluator computes.
 from __future__ import annotations
 
 import math
-import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from string import Template
 
+from onnx import TensorProto
+
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import c_type
+from fnnx.extras.compilers.c.onnx.dtypes import HALF_TYPES, c_type, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
+from fnnx.extras.compilers.c.onnx.equation import split_equation, split_term
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
@@ -46,13 +48,10 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
-# Einsum has had a single revision since it arrived at opset 12.
-_VERSIONS = (12,)
-
-# A term is letters with at most one `...` among them; numpy reads nothing else, and neither
-# does this.
-_TERM = re.compile(r"([a-zA-Z]*)(\.\.\.)?([a-zA-Z]*)")
+# Einsum-28 adds bfloat16 to the supported tensor types.
+_VERSIONS = (12, 28)
 
 # What each axis an ellipsis covers is labelled with. The dots make it unspellable in an
 # equation, so it can never collide with a label the equation names itself.
@@ -74,7 +73,7 @@ $summed_strides)
     size_t index, term;
     for (index = 0; index < count; ++index) {
         size_t remainder = index;
-        $element total = $zero;
+        $accumulator total = $zero;
 $bases
         int axis;
         for (axis = rank - 1; axis >= 0; --axis) {
@@ -93,7 +92,7 @@ $walk_summed
             }
             total += $product;
         }
-        out[index] = total;
+        out[index] = $output;
     }
 }""")
 
@@ -132,7 +131,12 @@ def _einsum(context: NodeContext) -> NodeEmission:
         for term, operand in zip(equation.terms, operands)
     ]
     element = c_type(result.elem_type)
-    name = kernel_name(context, str(len(operands)), element)
+    token = (
+        numpy_dtype_name(result.elem_type)
+        if result.elem_type in HALF_TYPES
+        else element
+    )
+    name = kernel_name(context, str(len(operands)), token)
     arguments = [
         result.expr,
         *(operand.expr for operand in operands),
@@ -145,20 +149,30 @@ def _einsum(context: NodeContext) -> NodeEmission:
         extents([equation.extents[label] for label in summed]),
         *(_stride_literal(stride, summed) for stride in strides),
     ]
-    definition = _definition(name, element, len(operands), result.elem_type)
+    conversions = Conversions(context.prefix)
+    definition = _definition(
+        name, element, len(operands), result.elem_type, conversions
+    )
     return NodeEmission(
-        functions=(CFunction(name, definition),),
+        functions=(*conversions.helpers, CFunction(name, definition)),
         statements=(call_kernel(name, arguments),),
     )
 
 
-def _definition(name: str, element: str, arity: int, elem_type: int) -> str:
+def _definition(
+    name: str, element: str, arity: int, elem_type: int, conversions: Conversions
+) -> str:
     """The kernel for `arity` operands of `element`, which every equation shares."""
     operands = range(arity)
+    accumulator = TensorProto.FLOAT if elem_type in HALF_TYPES else elem_type
     return _TEMPLATE.substitute(
         name=name,
         element=element,
-        zero=scalar_literal(0, elem_type),
+        accumulator=c_type(accumulator),
+        zero=scalar_literal(0, accumulator),
+        output=conversions.write(elem_type, "total")
+        if elem_type in HALF_TYPES
+        else "total",
         operands=",\n".join(f"    const {element}* in{index}" for index in operands),
         result_strides=",\n".join(
             f"    const size_t* result_strides{index}" for index in operands
@@ -178,7 +192,10 @@ def _definition(name: str, element: str, arity: int, elem_type: int) -> str:
             f"                offset{index} += coordinate * summed_strides{index}[summed];"
             for index in operands
         ),
-        product=" * ".join(f"in{index}[offset{index}]" for index in operands),
+        product=" * ".join(
+            conversions.operand(elem_type, f"in{index}[offset{index}]")
+            for index in operands
+        ),
     )
 
 
@@ -194,14 +211,15 @@ def _parse(context: NodeContext, operands: Sequence[TensorRef]) -> _Equation:
     is what a model reaches first: it would otherwise be a stride addressing a buffer by
     another operand's shape, and this is where that stops rather than where it reads past one.
     """
-    text = _equation_text(context)
-    term_texts, result_text = _split(context, text)
+    text, term_texts, result_text = split_equation(
+        context.label, context.attribute("equation", b"")
+    )
     if len(term_texts) != len(operands):
         raise CompileError(
             f"Node `{context.label}`: the equation `{text}` states {len(term_texts)} "
             f"term(s) for {len(operands)} operand(s); Einsum takes one term per operand."
         )
-    terms = [_split_term(context, term) for term in term_texts]
+    terms = [split_term(context.label, term) for term in term_texts]
     covered = [
         _ellipsis_rank(context, text, term, operand)
         for text, term, operand in zip(term_texts, terms, operands)
@@ -218,49 +236,6 @@ def _parse(context: NodeContext, operands: Sequence[TensorRef]) -> _Equation:
         result=_result_labels(context, result_text, expanded, broadcast),
         extents=_measure(context, expanded, operands),
     )
-
-
-def _equation_text(context: NodeContext) -> str:
-    """The `equation` attribute, with the spaces numpy ignores taken out.
-
-    An equation of nothing at all is refused rather than read as the scalar term numpy takes
-    it for: ONNX's own reference implementation rejects it outright, so nothing states what
-    such a node computes.
-    """
-    value = context.attribute("equation", b"")
-    text = value.decode() if isinstance(value, bytes) else str(value)
-    stripped = text.strip().replace(" ", "")
-    if not stripped:
-        raise CompileError(
-            f"Node `{context.label}`: its `equation` is empty, which ONNX's Einsum does "
-            "not define."
-        )
-    return stripped
-
-
-def _split(context: NodeContext, text: str) -> tuple[list[str], str | None]:
-    """The equation's input terms, and its output term where it states one."""
-    parts = text.split("->")
-    if len(parts) > 2:
-        raise CompileError(
-            f"Node `{context.label}`: the equation `{text}` states its output more than "
-            "once; ONNX's Einsum writes `->` at most once."
-        )
-    return parts[0].split(","), parts[1] if len(parts) == 2 else None
-
-
-def _split_term(
-    context: NodeContext, text: str
-) -> tuple[tuple[str, ...], bool, tuple[str, ...]]:
-    """One term as the labels before its ellipsis, whether it has one, and the ones after."""
-    match = _TERM.fullmatch(text)
-    if match is None:
-        raise CompileError(
-            f"Node `{context.label}`: `{text}` is not a term ONNX's Einsum defines: a term "
-            "is written as letters, with at most one `...` among them."
-        )
-    head, ellipsis, tail = match.groups()
-    return tuple(head), ellipsis is not None, tuple(tail)
 
 
 def _ellipsis_rank(
@@ -302,20 +277,8 @@ def _result_labels(
                 if count == 1 and label not in broadcast
             ),
         )
-    head, ellipsis, tail = _split_term(context, text)
-    labels = (*head, *(broadcast if ellipsis else ()), *tail)
-    for position, label in enumerate(labels):
-        if label in labels[:position]:
-            raise CompileError(
-                f"Node `{context.label}`: the output term `{text}` names label `{label}` "
-                "more than once; each axis of the result is one label."
-            )
-        if label not in carried:
-            raise CompileError(
-                f"Node `{context.label}`: the output term `{text}` names label `{label}`, "
-                "which no operand's term carries."
-            )
-    return labels
+    head, ellipsis, tail = split_term(context.label, text)
+    return (*head, *(broadcast if ellipsis else ()), *tail)
 
 
 def _measure(

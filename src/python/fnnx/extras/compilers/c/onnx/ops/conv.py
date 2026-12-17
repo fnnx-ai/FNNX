@@ -2,7 +2,7 @@
 
 Every convolution is the same walk whatever its rank: for each output position, each tap of
 the filter reads the operand at `position * stride + tap * dilation - pad` along each spatial
-axis, skipping the taps that fall outside it. So there is one kernel per element type, taking
+axis, skipping the taps that fall outside it. Each shared kernel takes
 the geometry — the extents, strides, dilations and pads of each axis — as compile-time
 literals, and `group` splits the channels into independent stacks addressed by the same walk.
 
@@ -29,9 +29,15 @@ from dataclasses import dataclass
 from string import Template
 
 from onnx import TensorProto
+from onnx.defs import get_schema
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_type_name
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    FLOAT_TYPES,
+    HALF_TYPES,
+    c_type,
+    element_type_name,
+)
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
@@ -42,10 +48,12 @@ from fnnx.extras.compilers.c.onnx.kernels import (
 )
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     call_kernel,
+    checked_call,
     kernel_name,
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 from fnnx.extras.compilers.c.onnx.ops.window import (
     auto_pad_mode,
     declared_pads,
@@ -54,11 +62,12 @@ from fnnx.extras.compilers.c.onnx.ops.window import (
     resolve_pads,
     spatial_attribute,
     spatial_extents,
+    verify_spatial_schema,
 )
 
 # The geometry every walk of a sliding window takes, in the order `Geometry.arguments` fills
 # it; the quantized convolutions take the same block after their own operands.
-WINDOW_PARAMETERS = """\
+_WINDOW_COUNTS = """\
     size_t batch_count,
     size_t groups,
     size_t group_channels,
@@ -66,6 +75,11 @@ WINDOW_PARAMETERS = """\
     size_t input_size,
     size_t output_size,
     size_t window_size,
+"""
+
+WINDOW_PARAMETERS = (
+    _WINDOW_COUNTS
+    + """\
     int spatial_rank,
     const size_t* input_shape,
     const size_t* output_shape,
@@ -73,6 +87,23 @@ WINDOW_PARAMETERS = """\
     const size_t* strides,
     const size_t* dilations,
     const ptrdiff_t* pads"""
+)
+
+_IMAGE_PARAMETERS = (
+    _WINDOW_COUNTS
+    + """\
+    size_t height,
+    size_t width,
+    size_t rows,
+    size_t columns,
+    size_t window_width,
+    size_t row_step,
+    size_t step,
+    size_t row_spacing,
+    size_t spacing,
+    ptrdiff_t pad_y,
+    ptrdiff_t pad_x"""
+)
 
 _TEMPLATE = Template("""\
 static void $name(
@@ -80,6 +111,8 @@ static void $name(
     const $element* in,
     const $element* weights,
     const $element* bias,
+    size_t weight_stride,
+    size_t bias_stride,
 $parameters)
 {
     size_t batch, group, filter, position, tap, channel;
@@ -90,11 +123,51 @@ $parameters)
             for (filter = 0; filter < group_filters; ++filter) {
                 const size_t channel_index = group * group_filters + filter;
                 const $element* window =
-                    weights + channel_index * group_channels * window_size;
+                    weights + channel_index * group_channels * window_size * weight_stride;
                 $element* result =
                     out + (batch * groups * group_filters + channel_index) * output_size;
+$accumulate
+            }
+        }
+    }
+}""")
+
+# Keep tap then channel as the reduction order. A whole image row can be
+# updated together because each output position accumulates independently.
+# For each tap, first is the first nonnegative source coordinate’s output
+# index. Clipping the right end too keeps bounds checks out of the inner loop.
+_IMAGE = Template("""\
+                const $element initial = bias != NULL ? $bias : $zero;
                 for (position = 0; position < output_size; ++position) {
-                    $element sum = (bias != NULL) ? bias[channel_index] : $zero;
+                    result[position] = initial;
+                }
+                for (tap = 0; tap < window_size; ++tap) {
+                    const size_t shift = tap % window_width * spacing;
+                    const size_t pad = pad_x > 0 ? (size_t)pad_x : 0;
+                    const size_t first = pad > shift ? 1 + (pad - shift - 1) / step : 0;
+                    const size_t start = shift + first * step - (size_t)pad_x;
+                    size_t span;
+                    if (first >= columns || start >= width) continue;
+                    span = 1 + (width - start - 1) / step;
+                    if (span > columns - first) span = columns - first;
+                    for (size_t row = 0; row < rows; ++row) {
+                        const size_t y = row * row_step
+                            + tap / window_width * row_spacing - (size_t)pad_y;
+                        if (y >= height) continue;
+                        $element* dst = result + row * columns + first;
+                        for (channel = 0; channel < group_channels; ++channel) {
+                            const $element scale = $weight;
+                            const $element* src = plane + channel * input_size + y * width + start;
+                            for (size_t x = 0; x < span; ++x) {
+                                dst[x] += src[x * step] * scale;
+                            }
+                        }
+                    }
+                }""")
+
+_GENERIC = Template("""\
+                for (position = 0; position < output_size; ++position) {
+                    $accumulator sum = (bias != NULL) ? $bias : $zero;
                     for (tap = 0; tap < window_size; ++tap) {
                         size_t remaining_position = position;
                         size_t remaining_tap = tap;
@@ -121,17 +194,12 @@ $parameters)
                         }
                         if (inside) {
                             for (channel = 0; channel < group_channels; ++channel) {
-                                sum += plane[channel * input_size + offset]
-                                     * window[channel * window_size + tap];
+                                sum += $sample * $weight;
                             }
                         }
                     }
-                    result[position] = sum;
-                }
-            }
-        }
-    }
-}""")
+                    result[position] = $store;
+                }""")
 
 _TRANSPOSE_TEMPLATE = Template("""\
 static void $name(
@@ -139,6 +207,8 @@ static void $name(
     const $element* in,
     const $element* weights,
     const $element* bias,
+    size_t weight_stride,
+    size_t bias_stride,
 $parameters)
 {
     size_t batch, group, filter, position, tap, channel;
@@ -152,11 +222,11 @@ $parameters)
                    input channel at a time: (C, M / group, ...). */
                 const $element* stack =
                     weights
-                        + (group * group_channels * group_filters + filter) * window_size;
+                        + (group * group_channels * group_filters + filter) * window_size * weight_stride;
                 $element* result =
                     out + (batch * groups * group_filters + channel_index) * output_size;
                 for (position = 0; position < output_size; ++position) {
-                    $element sum = (bias != NULL) ? bias[channel_index] : $zero;
+                    $element sum = (bias != NULL) ? bias[channel_index * bias_stride] : $zero;
                     for (tap = 0; tap < window_size; ++tap) {
                         size_t remaining_position = position;
                         size_t remaining_tap = tap;
@@ -187,7 +257,7 @@ $parameters)
                         if (inside) {
                             for (channel = 0; channel < group_channels; ++channel) {
                                 sum += plane[channel * input_size + offset]
-                                     * stack[channel * group_filters * window_size + tap];
+                                     * stack[(channel * group_filters * window_size + tap) * weight_stride];
                             }
                         }
                     }
@@ -391,12 +461,40 @@ static void $name(
     }
 }""")
 
-# Conv arrived at opset 1, 11 revised `auto_pad` and 22 widened the element types. Only 22 is
-# claimed: it is the revision the reference evaluator is version-faithful for and the one
-# every Conv test in the backend corpus imports, so it is the only one anything can vouch
-# for. A model importing an older one gets the unsupported-version error. ConvTranspose (1,
-# 11, 22) and DeformConv (19, 22) are claimed at their newest revision for the same reason.
+# Revision 22 adds bfloat16 to the revision 11 interface. The original
+# revision needs extra checks for its different padding rules.
 _VERSIONS = (22,)
+_LEGACY_VERSIONS = (1, 11)
+
+_CHECKED_COL2IM = Template("""\
+static int $name(
+    $element* out, const $element* in,
+    const int64_t* image, const int64_t* block,
+    size_t planes, size_t columns, size_t pixels, size_t taps,
+    const size_t* shape, const size_t* padded, const size_t* strides,
+    const size_t* dilations, const ptrdiff_t* pads)
+{
+    size_t sizes[$rank], positions[$rank];
+    size_t remaining_taps = taps, remaining_columns = columns;
+    int i;
+    for (i = 0; i < $rank; ++i) {
+        if (image[i] < 0 || (uint64_t)image[i] != shape[i] ||
+                block[i] <= 0 || (uint64_t)block[i] > remaining_taps) return 1;
+        sizes[i] = (size_t)block[i];
+        if (remaining_taps % sizes[i] != 0 ||
+                sizes[i] - 1 > (padded[i] - 1) / dilations[i]) return 1;
+        remaining_taps /= sizes[i];
+        const size_t span = (sizes[i] - 1) * dilations[i] + 1;
+        positions[i] = (padded[i] - span) / strides[i] + 1;
+        if (remaining_columns % positions[i] != 0) return 1;
+        remaining_columns /= positions[i];
+    }
+    if (remaining_columns != 1 || remaining_taps != 1) return 1;
+    $kernel(out, in, planes, columns, pixels, taps, $rank, shape,
+        sizes, positions, strides, dilations, pads);
+    return 0;
+}""")
+
 
 # Col2Im has had one revision only, the one it arrived at.
 _COL2IM_VERSIONS = (18,)
@@ -430,9 +528,7 @@ class Geometry:
             *self.output_shape,
         )
 
-    @property
-    def arguments(self) -> list[str]:
-        """Call-site literals for the geometry parameters a window kernel takes."""
+    def _counts(self) -> list[str]:
         return [
             f"{self.batch_count}u",
             f"{self.groups}u",
@@ -441,6 +537,32 @@ class Geometry:
             f"{math.prod(self.input_shape)}u",
             f"{math.prod(self.output_shape)}u",
             f"{math.prod(self.window_shape)}u",
+        ]
+
+    @property
+    def image_arguments(self) -> list[str]:
+        # A signal is one image row. Scalars avoid call-site shape arrays
+        # and let C compilers propagate shared dimensions across layers.
+        leading = (1,) if len(self.input_shape) == 1 else ()
+        values = (
+            *leading,
+            *self.input_shape,
+            *leading,
+            *self.output_shape,
+            self.window_shape[-1],
+            *leading,
+            *self.strides,
+            *leading,
+            *self.dilations,
+        )
+        pads = (0, *self.pads) if leading else self.pads
+        return [*self._counts(), *(f"{v}u" for v in values), str(pads[0]), str(pads[1])]
+
+    @property
+    def arguments(self) -> list[str]:
+        """Call-site literals for the geometry parameters a window kernel takes."""
+        return [
+            *self._counts(),
             str(len(self.output_shape)),
             extents(self.input_shape),
             extents(self.output_shape),
@@ -451,24 +573,110 @@ class Geometry:
         ]
 
 
+def _legacy_conv(context: NodeContext) -> NodeEmission:
+    op = context.node.op_type
+    schema = get_schema(op, context.since_version, context.domain)
+    label = f"Node `{context.label}`: `{op}` revision {context.since_version}"
+    if not 2 <= len(context.inputs) <= 3 or len(context.outputs) != 1:
+        raise CompileError(f"{label} expects two or three inputs and one output.")
+    elem_type = context.require_input(0).elem_type
+    supported = (
+        (TensorProto.FLOAT, TensorProto.DOUBLE, TensorProto.FLOAT16)
+        if op == "Conv"
+        else (TensorProto.FLOAT, TensorProto.DOUBLE)
+    )
+    if elem_type not in supported or any(
+        operand.elem_type != elem_type
+        for operand in (*context.inputs, *context.outputs)
+        if operand is not None
+    ):
+        expected = (
+            "float16, float32 or float64" if op == "Conv" else "float32 or float64"
+        )
+        raise CompileError(f"{label} requires matching {expected} tensors.")
+
+    seen: set[str] = set()
+    for attr in context.node.attribute:
+        declared = schema.attributes.get(attr.name)
+        if attr.name in seen or declared is None or attr.type != declared.type:
+            raise CompileError(
+                f"{label} has an invalid or repeated attribute `{attr.name}`."
+            )
+        seen.add(attr.name)
+    if any(pad < 0 for pad in context.attribute("pads", ())):
+        raise CompileError(f"{label} requires nonnegative `pads`.")
+    if "output_shape" in seen and "pads" in seen:
+        raise CompileError(f"{label} cannot serve this use of `output_shape`.")
+
+    rank = len(context.require_input(0).shape) - 2
+    strides = spatial_attribute(context, "strides", rank, 1)
+    if (
+        context.since_version == 1
+        and auto_pad_mode(context).startswith("SAME")
+        and any(stride != 1 for stride in strides)
+    ):
+        raise CompileError(f"{label} uses `auto_pad` SAME with non-unit strides.")
+    if "output_padding" in seen:
+        extra = spatial_attribute(context, "output_padding", rank, 0, minimum=0)
+        dilations = spatial_attribute(context, "dilations", rank, 1)
+        if any(
+            p >= max(s, d) for p, s, d in zip(extra, strides, dilations, strict=True)
+        ):
+            raise CompileError(
+                f"{label} requires `output_padding` below stride or dilation."
+            )
+    return _conv(context) if op == "Conv" else _conv_transpose(context)
+
+
 def _conv(context: NodeContext) -> NodeEmission:
     source = context.require_input(0)
     weights = context.require_input(1)
     bias = context.optional_input(2)
     result = context.require_output(0)
+    if any(
+        tensor is not None and tensor.elem_type != result.elem_type
+        for tensor in (source, weights, bias)
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: `Conv` requires matching tensor types."
+        )
     geometry = convolution_geometry(context, source, weights)
     verify_bias(context, bias, geometry.groups * geometry.group_filters)
     verify_shape(context, result, geometry.result_shape)
     if result.elem_count == 0:
         return NodeEmission(functions=(), statements=())
 
-    element = c_type(result.elem_type)
-    name = kernel_name(context, element)
+    dtype = result.elem_type
+    element = c_type(dtype)
+    half = dtype in HALF_TYPES
+    accumulator = TensorProto.FLOAT if half else dtype
+    conversions = Conversions(context.prefix)
+    name = kernel_name(context, element_type_name(dtype).lower() if half else element)
+    # A single spatial position gains nothing from row updates. Keep the
+    # kernel choice stable across sizes when a dimension is runtime-bound.
+    image = (
+        dtype in FLOAT_TYPES
+        and len(geometry.input_shape) <= 2
+        and (context.runtime_shapes or math.prod(geometry.output_shape) > 1)
+    )
+    if image:
+        name += "_image"
+    accumulate = (_IMAGE if image else _GENERIC).substitute(
+        element=element,
+        accumulator=c_type(accumulator),
+        zero=scalar_literal(0, accumulator),
+        bias=conversions.operand(dtype, "bias[channel_index * bias_stride]"),
+        sample=conversions.operand(dtype, "plane[channel * input_size + offset]"),
+        weight=conversions.operand(
+            dtype, "window[(channel * window_size + tap) * weight_stride]"
+        ),
+        store=conversions.write(dtype, "sum") if half else "sum",
+    )
     definition = _TEMPLATE.substitute(
         name=name,
         element=element,
-        zero=scalar_literal(0, result.elem_type),
-        parameters=WINDOW_PARAMETERS,
+        accumulate=accumulate,
+        parameters=_IMAGE_PARAMETERS if image else WINDOW_PARAMETERS,
     )
     call = call_kernel(
         name,
@@ -477,10 +685,15 @@ def _conv(context: NodeContext) -> NodeEmission:
             source.expr,
             weights.expr,
             "NULL" if bias is None else bias.expr,
-            *geometry.arguments,
+            "0u" if weights.uniform else "1u",
+            "0u" if bias is not None and bias.uniform else "1u",
+            *(geometry.image_arguments if image else geometry.arguments),
         ],
     )
-    return NodeEmission(functions=(CFunction(name, definition),), statements=(call,))
+    return NodeEmission(
+        functions=(*conversions.helpers, CFunction(name, definition)),
+        statements=(call,),
+    )
 
 
 def convolution_geometry(
@@ -552,6 +765,8 @@ def _conv_transpose(context: NodeContext) -> NodeEmission:
             source.expr,
             weights.expr,
             "NULL" if bias is None else bias.expr,
+            "0u" if weights.uniform else "1u",
+            "0u" if bias is not None and bias.uniform else "1u",
             *geometry.arguments,
         ],
     )
@@ -641,6 +856,18 @@ def _transpose_pads(
         extent * stride for extent, stride in zip(input_shape, strides)
     )
     totals = [span - extent for span, extent in zip(reach, output_shape)]
+    if requested is not None and context.since_version == 1:
+        # Revision 1 reverses the side receiving odd padding in its equations.
+        # Only symmetric cropping or a valid trailing extension is unambiguous.
+        for total, extra, step, dilation in zip(
+            totals, output_padding, strides, dilations, strict=True
+        ):
+            if (total > 0 and total % 2) or (
+                total < 0 and extra - total >= max(step, dilation)
+            ):
+                raise CompileError(
+                    f"Node `{context.label}`: ConvTranspose-1 cannot resolve `output_shape` unambiguously."
+                )
     if requested is not None:
         totals = [max(total, 0) for total in totals]
     begins = tuple(
@@ -676,6 +903,8 @@ class _Deformation:
 
 
 def _deform_conv(context: NodeContext) -> NodeEmission:
+    if context.since_version == 19:
+        verify_spatial_schema(context)
     source = context.require_input(0)
     weights = context.require_input(1)
     offsets = context.require_input(2)
@@ -879,14 +1108,6 @@ def _col2im(context: NodeContext) -> NodeEmission:
     """
     source = context.require_input(0)
     result = context.require_output(0)
-    image_shape = _shape_operand(context, 1, "image_shape")
-    block_shape = _shape_operand(context, 2, "block_shape")
-    rank = len(image_shape)
-    if len(block_shape) != rank:
-        raise CompileError(
-            f"Node `{context.label}`: `Col2Im` was given {len(block_shape)} block extent(s) "
-            f"for a {rank}-dimensional image; ONNX defines one per spatial axis."
-        )
     if len(source.shape) != 3:
         raise CompileError(
             f"Node `{context.label}`: `Col2Im` takes a batch of column stacks — a tensor of "
@@ -900,6 +1121,16 @@ def _col2im(context: NodeContext) -> NodeEmission:
             "compiler; summing truth values has no defined result."
         )
 
+    if context.constant_input(1) is None or context.constant_input(2) is None:
+        return _runtime_col2im(context, source, result)
+    image_shape = _shape_operand(context, 1, "image_shape")
+    block_shape = _shape_operand(context, 2, "block_shape")
+    rank = len(image_shape)
+    if len(block_shape) != rank:
+        raise CompileError(
+            f"Node `{context.label}`: `Col2Im` was given {len(block_shape)} block extent(s) "
+            f"for a {rank}-dimensional image; ONNX defines one per spatial axis."
+        )
     window_size = math.prod(block_shape)
     if window_size < 1 or source.shape[1] % window_size != 0:
         raise CompileError(
@@ -954,6 +1185,75 @@ def _col2im(context: NodeContext) -> NodeEmission:
     return NodeEmission(functions=(CFunction(name, definition),), statements=(call,))
 
 
+def _runtime_col2im(
+    context: NodeContext, source: TensorRef, result: TensorRef
+) -> NodeEmission:
+    image, block = context.require_input(1), context.require_input(2)
+    spatial = result.shape[2:]
+    rank = len(spatial)
+    if (
+        not rank
+        or image.shape != (rank,)
+        or block.shape != (rank,)
+        or image.elem_type != TensorProto.INT64
+        or block.elem_type != TensorProto.INT64
+        or source.shape[0] != result.shape[0]
+    ):
+        raise CompileError(f"Node `{context.label}`: incompatible Col2Im geometry.")
+    channels = result.shape[1]
+    if (
+        not channels
+        or not source.shape[1]
+        or source.shape[1] % channels
+        or not source.shape[2]
+    ):
+        raise CompileError(f"Node `{context.label}`: invalid Col2Im column stack.")
+    taps = source.shape[1] // channels
+    dilations = spatial_attribute(context, "dilations", rank, 1)
+    strides = spatial_attribute(context, "strides", rank, 1)
+    begins, ends = declared_pads(context, rank, "NOTSET") or ((0,) * rank, (0,) * rank)
+    padded = [n + lo + hi for n, lo, hi in zip(spatial, begins, ends, strict=True)]
+    if min(*begins, *ends) < 0 or min(padded) < 1:
+        raise CompileError(f"Node `{context.label}`: invalid Col2Im padded shape.")
+    element = c_type(result.elem_type)
+    kernel = f"{context.prefix}_col2im_{element}"
+    name = f"{kernel}_checked_{rank}"
+    functions = (
+        CFunction(
+            kernel,
+            _COL2IM_TEMPLATE.substitute(
+                name=kernel, element=element, zero=scalar_literal(0, result.elem_type)
+            ),
+        ),
+        CFunction(
+            name,
+            _CHECKED_COL2IM.substitute(
+                name=name, element=element, kernel=kernel, rank=rank
+            ),
+        ),
+    )
+    call = checked_call(
+        context,
+        name,
+        [
+            result.expr,
+            source.expr,
+            image.expr,
+            block.expr,
+            f"{source.shape[0] * channels}u",
+            f"{source.shape[2]}u",
+            f"{math.prod(spatial)}u",
+            f"{taps}u",
+            extents(spatial),
+            extents(padded),
+            extents(strides),
+            extents(dilations),
+            offsets(begins),
+        ],
+    )
+    return NodeEmission(functions=functions, statements=(call,))
+
+
 def _shape_operand(context: NodeContext, index: int, role: str) -> tuple[int, ...]:
     values = context.constant_input(index)
     if values is None:
@@ -972,7 +1272,9 @@ def _shape_operand(context: NodeContext, index: int, role: str) -> tuple[int, ..
     return extents_
 
 
+register_kernel("", "Conv", _LEGACY_VERSIONS, _legacy_conv)
+register_kernel("", "ConvTranspose", _LEGACY_VERSIONS, _legacy_conv)
 register_kernel("", "Conv", _VERSIONS, _conv)
 register_kernel("", "ConvTranspose", _VERSIONS, _conv_transpose)
-register_kernel("", "DeformConv", _VERSIONS, _deform_conv)
+register_kernel("", "DeformConv", (19, 22), _deform_conv)
 register_kernel("", "Col2Im", _COL2IM_VERSIONS, _col2im)

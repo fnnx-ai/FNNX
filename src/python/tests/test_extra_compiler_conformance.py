@@ -1,8 +1,8 @@
 """ONNX backend conformance: the shipped node corpus is the oracle.
 
-Every expected value comes from the test data the `onnx` package ships, and every
+Every ratcheted expected value comes from the test data the `onnx` package ships, and every
 comparison goes through ONNX's own `Runner.assert_similar_outputs` under the tolerances
-ONNX records per test. Nothing in this module decides what an op should compute.
+ONNX records per test. Random stream cases are exercised separately with controlled draws.
 
 The suite is fail-closed. Each enumerated corpus test is either
 
@@ -29,6 +29,7 @@ from typing import Any
 import pytest
 
 onnx = pytest.importorskip("onnx")
+np = pytest.importorskip("numpy")
 # The harness refuses to import without numpy, so this covers both dependencies.
 harness = pytest.importorskip("fnnx.extras.compilers.c.harness")
 
@@ -42,12 +43,17 @@ from onnx import (  # noqa: E402
     helper,
     numpy_helper,
 )
+from onnx.backend.test.case.test_case import TestCase as BackendCase  # noqa: E402
 from onnx.backend.test.loader import load_model_tests  # noqa: E402
 from onnx.backend.test.runner import Runner  # noqa: E402
 
 from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
 from fnnx.extras.compilers.c.errors import CompileError  # noqa: E402
-from fnnx.extras.compilers.c.onnx.dtypes import C_TYPES  # noqa: E402
+from fnnx.extras.compilers.c.onnx.dtypes import (  # noqa: E402
+    C_TYPES,
+    STORAGE_TYPES,
+    supports_storage,
+)
 from fnnx.extras.compilers.c.onnx.folding import fold_constants  # noqa: E402
 from fnnx.extras.compilers.c.onnx.functions import (  # noqa: E402
     MAX_EXPANSION_DEPTH,
@@ -55,7 +61,7 @@ from fnnx.extras.compilers.c.onnx.functions import (  # noqa: E402
 )
 from fnnx.extras.compilers.c.onnx.kernels import KERNELS  # noqa: E402
 from fnnx.extras.compilers.c.onnx.loader import (  # noqa: E402
-    SUPPORTED_DOMAINS,
+    _model_domains,
     normalize_domain,
     resolve_opsets,
 )
@@ -94,7 +100,7 @@ LEDGER_CATEGORIES = (
     "unsupported-dtype",
     "control-flow",
     "data-dependent-shape",
-    "random-op",
+    "rng-stream",
     "external-codec",
     "op-not-implemented",
 )
@@ -182,7 +188,11 @@ def _classify(model: ModelProto) -> str | None:
     nodes = list(_nodes(graph))
     domains = {normalize_domain(imported.domain) for imported in model.opset_import}
     domains |= {normalize_domain(node.domain) for node in nodes}
-    if not domains <= set(SUPPORTED_DOMAINS):
+    try:
+        allowed = _model_domains(model)
+    except CompileError:
+        return "out-of-scope-domain"
+    if not domains <= set(allowed):
         return "out-of-scope-domain"
 
     infos = list(_value_infos(graph))
@@ -197,22 +207,35 @@ def _classify(model: ModelProto) -> str | None:
         if info.type.WhichOneof("value") == "tensor_type"
     }
     declared |= {initializer.data_type for initializer in graph.initializer}
-    if TensorProto.STRING in declared:
-        return "runtime-strings"
     # UNDEFINED is a tensor whose element type the model does not state, not one whose
     # element type is unsupported; the compiler's own verification rejects it by name.
-    if not declared <= set(C_TYPES) | {TensorProto.UNDEFINED}:
+    if not declared <= set(C_TYPES) | set(STORAGE_TYPES) | {
+        TensorProto.UNDEFINED,
+        TensorProto.STRING,
+    }:
         return "unsupported-dtype"
 
-    op_types = {node.op_type for node in nodes}
+    folded = _folded_graph(model)
+    types = tensor_types(folded)
+    for node in _nodes(folded):
+        if not supports_storage(node, types):
+            if any(
+                name in types
+                and types[name].tensor_type.elem_type == TensorProto.STRING
+                for name in (*node.input, *node.output)
+            ):
+                return "runtime-strings"
+            return "unsupported-dtype"
+    op_types = {node.op_type for node in _nodes(folded)}
     for category, family in (
         ("control-flow", CONTROL_FLOW_OPS),
         ("data-dependent-shape", DATA_DEPENDENT_SHAPE_OPS),
     ):
         if op_types & family:
             return category
+    # ONNX supplies example draws without prescribing a portable random stream.
     if any(_draws_at_random(node, graph) for node in nodes):
-        return "random-op"
+        return "rng-stream"
     if op_types & CODEC_OPS:
         return "external-codec"
 
@@ -220,8 +243,6 @@ def _classify(model: ModelProto) -> str | None:
         opsets = resolve_opsets(model)
     except CompileError:
         return "op-not-implemented"
-    folded = _folded_graph(model)
-    types = tensor_types(folded)
     constants = {initializer.name for initializer in folded.initializer}
     # An op that takes its output shape from an operand's values — a reduction's axes — has a
     # data-dependent output shape unless the graph fixes that operand, whatever kernel serves
@@ -418,6 +439,18 @@ def _tolerance_problems(overrides: Mapping[str, Mapping[str, Any]]) -> list[str]
 # --------------------------------------------------------------------------------------
 
 
+def _read_value(path: Path, value_type: TypeProto) -> Any:
+    if value_type.HasField("optional_type"):
+        optional = onnx.OptionalProto()
+        optional.ParseFromString(path.read_bytes())
+        return numpy_helper.to_optional(optional)
+    if value_type.HasField("sequence_type"):
+        sequence = onnx.SequenceProto()
+        sequence.ParseFromString(path.read_bytes())
+        return numpy_helper.to_list(sequence)
+    return _read_tensor(path)
+
+
 def _read_tensor(path: Path) -> Any:
     tensor = TensorProto()
     tensor.ParseFromString(path.read_bytes())
@@ -430,10 +463,10 @@ def _load_data_set(directory: Path, model: ModelProto) -> tuple[dict[str, Any], 
     for index, entry in enumerate(model.graph.input):
         path = directory / f"input_{index}.pb"
         if path.is_file():
-            feeds[entry.name] = _read_tensor(path)
+            feeds[entry.name] = _read_value(path, entry.type)
     expected = [
-        _read_tensor(directory / f"output_{index}.pb")
-        for index in range(len(model.graph.output))
+        _read_value(directory / f"output_{index}.pb", entry.type)
+        for index, entry in enumerate(model.graph.output)
     ]
     return feeds, expected
 
@@ -445,6 +478,34 @@ def _tolerances(model: ModelProto, rtol: float, atol: float) -> tuple[float, flo
             rtol = max(rtol, override["rtol"])
             atol = max(atol, override["atol"])
     return rtol, atol
+
+
+def _compare_outputs(
+    expected: Sequence[Any],
+    actual: Sequence[Any],
+    *,
+    rtol: float,
+    atol: float,
+    model_dir: str,
+) -> None:
+    # ONNX 1.22 recurses into sequence items as if each were a list of
+    # tensors. That skips the item-count check and calls len() on scalars.
+    assert len(actual) == len(expected), f"Incorrect output count in {model_dir}."
+    for wanted, got in zip(expected, actual, strict=True):
+        if isinstance(wanted, (list, tuple)):
+            assert isinstance(got, (list, tuple)), (
+                f"Expected a sequence in {model_dir}."
+            )
+            _compare_outputs(wanted, got, rtol=rtol, atol=atol, model_dir=model_dir)
+        elif wanted is None or got is None:
+            assert wanted is got, f"Incorrect optional presence in {model_dir}."
+        else:
+            assert not isinstance(got, (list, tuple)), (
+                f"Expected a tensor in {model_dir}."
+            )
+            Runner.assert_similar_outputs(
+                [wanted], [got], rtol=rtol, atol=atol, model_dir=model_dir
+            )
 
 
 def _execute(model_dir: Path, *, rtol: float, atol: float) -> None:
@@ -464,7 +525,7 @@ def _execute(model_dir: Path, *, rtol: float, atol: float) -> None:
             outputs = compiled.run(
                 {spec.name: feeds[spec.name] for spec in compiled.inputs}
             )
-            Runner.assert_similar_outputs(
+            _compare_outputs(
                 expected,
                 [outputs[entry.name] for entry in model.graph.output],
                 rtol=rtol,
@@ -485,6 +546,51 @@ def test_ratcheted_conformance_test_passes(name):
     assert case is not None, f"the corpus has no test `{name}`"
 
     _execute(Path(case.model_dir), rtol=case.rtol, atol=case.atol)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(case, id=case.name)
+        for kind in ("pytorch-operator", "pytorch-converted")
+        for case in sorted(load_model_tests(kind=kind), key=lambda item: item.name)
+    ],
+)
+def test_shipped_pytorch_model(case: BackendCase) -> None:
+    assert case.model_dir is not None
+    _execute(Path(case.model_dir), rtol=case.rtol, atol=case.atol)
+
+
+@pytest.mark.parametrize(
+    "name", [name for name, reason in _ledger().items() if reason == "rng-stream"]
+)
+def test_bernoulli_corpus_with_controlled_draws(name: str, tmp_path: Path) -> None:
+    """Check original direct and expanded graphs separately from stored sample parity."""
+    directory = Path(_corpus()[name].model_dir)
+    model = onnx.load(directory / "model.onnx")
+    sampling = [n.op_type for n in model.graph.node if n.op_type in RANDOM_OPS]
+    assert sampling in (["Bernoulli"], ["RandomUniformLike"])
+    expanded = sampling == ["RandomUniformLike"]
+    if expanded:
+        # ONNX 1.22 expands to Greater(random, X), reversing the Bernoulli comparison.
+        uniform, greater, cast = model.graph.node
+        assert greater.op_type == "Greater" and cast.op_type == "Cast"
+        assert list(greater.input) == [uniform.output[0], model.graph.input[0].name]
+    compiled = compile_onnx(model, tmp_path).load()
+    (result,) = model.graph.output
+    datasets = sorted(directory.glob("test_data_set*"))
+    assert datasets
+    for dataset in datasets:
+        p = _read_tensor(dataset / "input_0.pb")
+        dtype = helper.tensor_dtype_to_np_dtype(result.type.tensor_type.elem_type)
+        for draw in (0.25, 0.75):
+            actual = compiled.run(
+                {model.graph.input[0].name: p}, rng=lambda seed, index, draw=draw: draw
+            )
+            expected = draw > p if expanded else p > draw
+            np.testing.assert_array_equal(
+                actual[result.name], expected.astype(dtype), strict=True
+            )
 
 
 def test_every_corpus_test_is_ledgered_or_ratcheted():
@@ -619,10 +725,13 @@ def test_a_model_the_compiler_rejects_fails_the_case(tmp_path):
     """Fail-closed: a compile error is a failure, never a skip."""
     model = helper.make_model(
         helper.make_graph(
-            [helper.make_node("NonZero", ["x"], ["y"], name="nonzero")],
+            [
+                helper.make_node("NonZero", ["x"], ["indices"], name="nonzero"),
+                helper.make_node("Identity", ["indices"], ["y"]),
+            ],
             "rejected",
             [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
-            [helper.make_tensor_value_info("y", TensorProto.INT64, [2, 6])],
+            [helper.make_tensor_value_info("y", TensorProto.INT64, [2, None])],
         ),
         opset_imports=[helper.make_opsetid("", 21)],
     )
@@ -632,3 +741,32 @@ def test_a_model_the_compiler_rejects_fails_the_case(tmp_path):
 
     with pytest.raises(CompileError, match="NonZero"):
         _execute(case, rtol=ONNX_DEFAULT_RTOL, atol=ONNX_DEFAULT_ATOL)
+
+
+def test_nested_scalar_tensors_use_the_upstream_tolerance_and_dtype_checks() -> None:
+    import numpy as np
+
+    scalar = np.array(0, dtype=np.float32)
+    expected = [[scalar, scalar]]
+
+    def compare(value: Any) -> None:
+        _compare_outputs(expected, [value], rtol=1e-5, atol=1e-7, model_dir="test")
+
+    compare([scalar, scalar])
+    for incorrect in (
+        None,
+        scalar,
+        [],
+        [scalar],
+        [scalar, scalar, scalar],
+        [scalar, None],
+        [scalar, [scalar]],
+        [scalar, scalar.reshape(1)],
+        [scalar, scalar.astype(np.float64)],
+        [scalar, scalar + np.float32(1)],
+    ):
+        with pytest.raises(AssertionError):
+            compare(incorrect)
+    _compare_outputs([None], [None], rtol=1e-5, atol=1e-7, model_dir="test")
+    with pytest.raises(AssertionError):
+        _compare_outputs([None], [[]], rtol=1e-5, atol=1e-7, model_dir="test")

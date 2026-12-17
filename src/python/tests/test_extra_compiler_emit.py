@@ -163,6 +163,8 @@ def _driver(report: dict) -> str:
             f"    static {tensor['c_type']} {buffer}[{max(1, tensor['elem_count'])}];"
         )
         arguments.append(buffer)
+    lines.append(f"    static {report['prefix']}_workspace_t workspace;")
+    arguments.append("&workspace")
     lines += [f"    return {entrypoint['symbol']}({', '.join(arguments)});", "}", ""]
     return "\n".join(lines)
 
@@ -221,8 +223,8 @@ def test_declarations_and_implementation_are_separated(tmp_path):
     declarations, _, implementation = header.partition("#ifdef DEMO_IMPLEMENTATION")
 
     assert (
-        "int demo_run(const float* x, const float* unread, float* y, float* x_2);"
-        in declarations
+        "int demo_run(const float* x, const float* unread, float* y, float* x_2, "
+        "demo_workspace_t* workspace);" in declarations
     )
     assert "static const float demo_w_y[2]" not in declarations
     assert "static const float demo_w_y[2]" in implementation
@@ -355,10 +357,11 @@ def test_the_preamble_documents_usage_reentrancy_bindings_and_footprint(tmp_path
     assert f"{result.report['entrypoint']['symbol']}` runs the whole model" in preamble
     assert "DEMO_OK on success" in preamble
     assert " ".join(STRICT_FLAGS) in preamble
-    assert "Not reentrant" in preamble
+    assert "Concurrent calls need separate workspaces" in preamble
+    assert "No initialization is needed" in preamble
     assert (
-        f"Static memory: {memory['static_bytes']} bytes "
-        f"({memory['weights_bytes']} of weights, {memory['arena_bytes']} of scratch)"
+        f"Buffer payload: {memory['static_bytes']} bytes "
+        f"({memory['weights_bytes']} of weights, {memory['arena_bytes']} in workspace)"
         in preamble
     )
     assert f"Opset imports: ai.onnx={OPSET}" in preamble
@@ -618,14 +621,17 @@ def _chain_model():
     )
 
 
-def test_kernels_are_shared_and_intermediates_are_static(tmp_path, relu_registry):
+def test_kernels_are_shared_and_intermediates_belong_to_workspace(
+    tmp_path, relu_registry
+):
     result = compile_onnx(_chain_model(), tmp_path)
     header = result.header_path.read_text()
 
     assert result.report["kernels"] == ["chain_relu_float", "chain_relu_double"]
     assert header.count("static void chain_relu_float(") == 1
     assert header.count("chain_relu_float(") == 3
-    assert "static float chain_t_hidden[6];" in header
+    assert "    float chain_t_hidden[6];" in header
+    assert "static float chain_t_hidden[6];" not in header
     assert result.report["memory"] == {
         "weights_bytes": 0,
         "arena_bytes": 24,
@@ -633,8 +639,8 @@ def test_kernels_are_shared_and_intermediates_are_static(tmp_path, relu_registry
     }
     calls = re.findall(r"chain_relu_\w+\([^;]+\);", header)
     assert calls == [
-        "chain_relu_float(chain_t_hidden, x, 6u);",
-        "chain_relu_float(y, chain_t_hidden, 6u);",
+        "chain_relu_float(workspace->chain_t_hidden, x, 6u);",
+        "chain_relu_float(y, workspace->chain_t_hidden, 6u);",
         "chain_relu_double(yd, xd, 4u);",
     ]
 
@@ -744,7 +750,10 @@ def test_unsupported_op_writes_no_files(tmp_path, monkeypatch):
 
 def test_data_dependent_shape_op_writes_no_files(tmp_path):
     model = _model(
-        [helper.make_node("NonZero", ["x"], ["y"], name="nonzero")],
+        [
+            helper.make_node("NonZero", ["x"], ["indices"], name="nonzero"),
+            helper.make_node("Identity", ["indices"], ["y"]),
+        ],
         [_tensor("x", TensorProto.FLOAT, [2, 3])],
         [_tensor("y", TensorProto.INT64, [2, "n"])],
     )

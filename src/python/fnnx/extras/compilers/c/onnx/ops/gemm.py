@@ -11,19 +11,28 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from string import Template
+from textwrap import indent
 
 from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, c_type
-from fnnx.extras.compilers.c.onnx.emit import scalar_literal
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    FLOAT_TYPES,
+    HALF_TYPES,
+    c_type,
+    element_bits,
+    numpy_dtype_name,
+)
+from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS, scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
+    ConstantData,
     NodeContext,
     NodeEmission,
     ScratchBuffer,
     TensorRef,
     broadcast_strides,
+    constant_data,
     register_kernel,
 )
 from fnnx.extras.compilers.c.onnx.ops.axes import (
@@ -32,11 +41,47 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.casts import integer_range, integer_result
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
-# Both transposes and C's broadcast become strides, so one kernel per element type covers
-# every attribute combination.
+# Independent outputs share one left value. Keep the reduction in index order
+# and accumulate into the output itself, without panels or temporary arrays.
+_ROW_PRODUCT = Template("""\
+    for (row = 0; row < rows; ++row) {
+        $accumulator* dst = $destination;
+        for (column = 0; column < columns; ++column) {
+            dst[column] = $zero;
+        }
+        for (index = 0; index < inner; ++index) {
+            const $accumulator value = $left;
+            for (column = 0; column < columns; ++column) {
+                dst[column] += value * $right;
+            }
+        }$finish
+    }""")
+
+_GEMM_FINISH = Template("""
+        for (column = 0; column < columns; ++column) {
+            $element sum = dst[column];
+$store
+        }""")
+
+
+def _use_rows(context: NodeContext, right: TensorRef, inner: int, columns: int) -> bool:
+    # Narrow products and short reductions favor a scalar sum. A runtime
+    # matrix must keep the same loop form throughout its range of shapes.
+    return (
+        right.elem_type in FLOAT_TYPES
+        and columns >= 16
+        and inner >= 32
+        and not right.uniform
+        and (not context.runtime_shapes or right.name in context.constants)
+    )
+
+
 _TEMPLATE = Template("""\
-static void $name(
+static $returns $name(
     $element* out,
     const $element* left,
     const $element* right,
@@ -54,46 +99,49 @@ static void $name(
     $scalar beta)
 {
     size_t row, column, index;
+$product$finish
+}""")
+
+_DOT = Template("""\
     for (row = 0; row < rows; ++row) {
         for (column = 0; column < columns; ++column) {
-            $element sum = $zero;
+            $accumulator sum = $zero;
             for (index = 0; index < inner; ++index) {
-                sum += left[row * left_row_stride + index * left_inner_stride]
-                     * right[index * right_inner_stride + column * right_column_stride];
+                sum += $left * $right;
             }
 $store
         }
-    }
-}""")
+    }""")
 
-# The floating-point families scale in the element type, as the reference does when it
-# multiplies a float array by alpha.
-_FLOAT_STORE = Template("""\
-            sum *= alpha;
+_DIRECT_STORE = Template("""\
+            sum *= ${cast}alpha;
             if (bias != NULL) {
-                sum += beta * bias[row * bias_row_stride + column * bias_column_stride];
+                sum += ${cast}beta * ${cast}bias[row * bias_row_stride + column * bias_column_stride];
             }
-            out[row * columns + column] = sum;""")
+            out[row * columns + column] = $sum;""")
 
-# The integer families scale in double and truncate on the way back, as the reference does
-# when the float alpha promotes an integer dot product to float64.
-_INTEGER_STORE = Template("""\
+# Fractional scales promote the integer dot product to double in the evaluator.
+_FRACTIONAL_STORE = Template("""\
             {
-                double scaled = (double)sum * alpha;
+                double scaled = (double)$sum * alpha;
                 if (bias != NULL) {
                     scaled += beta
                         * (double)bias[row * bias_row_stride
                                        + column * bias_column_stride];
                 }
+                scaled = trunc(scaled);
+                if (!($valid)) return 1;
                 out[row * columns + column] = ($element)scaled;
             }""")
 
 # Numpy-style broadcasting of C arrived at opset 7; 9 and 13 widened the types, and 11 made
 # C optional, which the kernel already handles.
-_GEMM_VERSIONS = (7, 9, 11, 13)
+_GEMM_VERSIONS = (1, 6, 7, 9, 11, 13)
 
 
 def _gemm(context: NodeContext) -> NodeEmission:
+    if context.since_version < 7:
+        validate_legacy_math(context)
     left = context.require_input(0)
     right = context.require_input(1)
     bias = context.optional_input(2)
@@ -110,34 +158,91 @@ def _gemm(context: NodeContext) -> NodeEmission:
             f"Node `{context.label}`: Gemm operands `{left.name}` and `{right.name}` do "
             f"not share an inner dimension ({inner} against {right_inner})."
         )
-    left_strides = _oriented_strides(left.shape, transpose_left)
-    right_strides = _oriented_strides(right.shape, transpose_right)
+    verify_shape(context, result, (rows, columns))
+    left_strides = _oriented_strides(left, transpose_left)
+    right_strides = _oriented_strides(right, transpose_right)
+    if context.since_version < 7 and not context.int_attribute("broadcast"):
+        if bias is None or bias.shape != (rows, columns):
+            raise CompileError(
+                f"Node `{context.label}`: Gemm bias shape differs with broadcasting disabled."
+            )
     bias_strides: tuple[int, ...]
-    if bias is None or beta == 0.0:
+    if bias is None or (beta == 0.0 and context.since_version >= 7):
         # The reference drops C whenever beta is zero, so `0 * inf` never reaches the sum.
         bias_expr, bias_strides = "NULL", (0, 0)
     else:
-        bias_expr = bias.expr
+        bias_expr = bias.expr if beta != 0.0 else "NULL"
         bias_strides = broadcast_strides(
             bias, (rows, columns), node_label=context.label
         )
 
-    element = c_type(result.elem_type)
-    scales_in_element_type = result.elem_type in FLOAT_TYPES
-    scalar_type = result.elem_type if scales_in_element_type else TensorProto.DOUBLE
+    dtype = result.elem_type
+    element = c_type(dtype)
     name = f"{context.prefix}_gemm_{element}"
-    store = _FLOAT_STORE if scales_in_element_type else _INTEGER_STORE
+    helpers: list[CFunction] = []
+    cast = ""
+    total = "sum"
+    scalar_type = accumulator = dtype
+    checked = False
+    if dtype not in FLOAT_TYPES:
+        cast = "(uintmax_t)"
+        width = element_bits(dtype)
+        accumulator = TensorProto.UINT32 if width == 32 else TensorProto.UINT64
+        total = integer_result(context, "sum", helpers)
+        if bias is None:
+            beta = 0.0
+        if alpha.is_integer() and beta.is_integer():
+            # Going through double would round INT64_MAX to 2**63.
+            scalar_type = accumulator
+            alpha = int(alpha) % (1 << width)
+            beta = int(beta) % (1 << width)
+        else:
+            name += "_fractional"
+            checked = True
+            scalar_type = TensorProto.DOUBLE
+    store = (
+        _FRACTIONAL_STORE.substitute(
+            sum=total, element=element, valid=integer_range(dtype, "scaled")
+        )
+        if checked
+        else _DIRECT_STORE.substitute(cast=cast, sum=total)
+    )
+    right_expr = right.expr
+    packed: tuple[ConstantData, ...] = ()
+    accumulate_rows = _use_rows(context, right, inner, columns) and (
+        not transpose_right or right.private_weight
+    )
+    if accumulate_rows:
+        name += "_rows"
+        if transpose_right:
+            # Store a private weight in traversal order. The unreferenced
+            # original is omitted by the normal weight-planning pass.
+            values = context.constant_input(1)
+            assert values is not None
+            table, right_expr = constant_data(context, "rows", values.T)
+            packed = (table,)
+            right_strides = (columns, 1)
+    product = (_ROW_PRODUCT if accumulate_rows else _DOT).substitute(
+        accumulator=c_type(accumulator),
+        zero=scalar_literal(0, accumulator),
+        store=store,
+        destination="out + row * columns",
+        left=cast + "left[row * left_row_stride + index * left_inner_stride]",
+        right=cast + "right[index * right_inner_stride + column * right_column_stride]",
+        finish=_GEMM_FINISH.substitute(element=element, store=store),
+    )
     definition = _TEMPLATE.substitute(
         name=name,
         element=element,
         scalar=c_type(scalar_type),
-        zero=scalar_literal(0, result.elem_type),
-        store=store.substitute(element=element),
+        returns="int" if checked else "void",
+        product=product,
+        finish="\n    return 0;" if checked else "",
     )
     call = "\n".join(
         [
             f"{name}(",
-            f"    {result.expr}, {left.expr}, {right.expr}, {bias_expr},",
+            f"    {result.expr}, {left.expr}, {right_expr}, {bias_expr},",
             f"    {rows}u, {columns}u, {inner}u,",
             f"    {left_strides[0]}u, {left_strides[1]}u, "
             f"{right_strides[0]}u, {right_strides[1]}u,",
@@ -146,7 +251,14 @@ def _gemm(context: NodeContext) -> NodeEmission:
             f"{scalar_literal(beta, scalar_type)});",
         ]
     )
-    return NodeEmission(functions=(CFunction(name, definition),), statements=(call,))
+    if checked:
+        status = f"{context.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        call = f"if ({call.removesuffix(';')} != 0) return {status};"
+    return NodeEmission(
+        functions=(*helpers, CFunction(name, definition)),
+        statements=(call,),
+        constants=packed,
+    )
 
 
 def _oriented_shape(
@@ -162,9 +274,11 @@ def _oriented_shape(
     return (columns, rows) if transposed else (rows, columns)
 
 
-def _oriented_strides(shape: tuple[int, ...], transposed: bool) -> tuple[int, int]:
+def _oriented_strides(operand: TensorRef, transposed: bool) -> tuple[int, int]:
     """Strides along the two axes of the oriented operand, into its row-major buffer."""
-    return (1, shape[1]) if transposed else (shape[1], 1)
+    if operand.uniform:
+        return (0, 0)
+    return (1, operand.shape[1]) if transposed else (operand.shape[1], 1)
 
 
 register_kernel("", "Gemm", _GEMM_VERSIONS, _gemm)
@@ -204,25 +318,12 @@ $parameters)
             left_base += coordinate * left_batch_strides[axis];
             right_base += coordinate * right_batch_strides[axis];
         }
-        for (row = 0; row < rows; ++row) {
-            for (column = 0; column < columns; ++column) {
-                $element sum = $zero;
-                for (index = 0; index < inner; ++index) {
-                    sum += left[left_base + row * inner + index]
-                         * right[right_base + index * columns + column];
-                }
-                out[(batch * rows + row) * columns + column] = sum;
-            }
-        }
+$product
     }
 }""")
 
-# MatMul's semantics have not changed since opset 1: 9 added the integer families and 13
-# bfloat16. Only 13 is claimed all the same, because it is the only revision anything can
-# vouch for — the reference evaluator is version-faithful there and the corpus's own MatMul
-# tests import it, while nothing checks 1 or 9. A model importing one of those gets the
-# unsupported-version error rather than a kernel no oracle has ever seen.
-_MATMUL_VERSIONS = (13,)
+# Later MatMul revisions widen the supported element types.
+_MATMUL_VERSIONS = (1, 9, 13)
 
 
 @dataclass(frozen=True)
@@ -293,24 +394,57 @@ def matrix_product(
 
 
 def _matmul(context: NodeContext) -> NodeEmission:
+    if context.since_version == 1:
+        validate_legacy_math(context)
     left = context.require_input(0)
     right = context.require_input(1)
     result = context.require_output(0)
+    dtype = result.elem_type
+    if left.elem_type != dtype or right.elem_type != dtype:
+        raise CompileError(
+            f"Node `{context.label}`: `MatMul` requires matching tensor types."
+        )
     product = matrix_product(context, left, right)
     verify_shape(context, result, product.result_shape)
     if result.elem_count == 0:
         return NodeEmission(functions=(), statements=())
 
-    element = c_type(result.elem_type)
-    name = kernel_name(context, element)
+    conversions = Conversions(context.prefix)
+    half = dtype in HALF_TYPES
+    accumulator = TensorProto.FLOAT if half else dtype
+    name = kernel_name(context, numpy_dtype_name(dtype) if half else c_type(dtype))
+    store = conversions.write(dtype, "sum") if half else "sum"
+    cast = ""
+    if accumulator not in FLOAT_TYPES:
+        accumulator = (
+            TensorProto.UINT32 if element_bits(dtype) == 32 else TensorProto.UINT64
+        )
+        cast = "(uintmax_t)"
+        store = integer_result(context, "sum", conversions.helpers)
+    accumulate_rows = _use_rows(context, right, product.inner, product.columns)
+    if accumulate_rows:
+        name += "_rows"
+    dot = (_ROW_PRODUCT if accumulate_rows else _DOT).substitute(
+        accumulator=c_type(accumulator),
+        zero=scalar_literal(0, accumulator),
+        left=cast + conversions.operand(dtype, "left[left_base + row * inner + index]"),
+        right=cast
+        + conversions.operand(dtype, "right[right_base + index * columns + column]"),
+        store=f"            out[(batch * rows + row) * columns + column] = {store};",
+        destination="out + (batch * rows + row) * columns",
+        finish="",
+    )
     definition = _MATMUL_TEMPLATE.substitute(
         name=name,
-        element=element,
-        zero=scalar_literal(0, result.elem_type),
+        element=c_type(dtype),
+        product=indent(dot, "    "),
         parameters=PRODUCT_PARAMETERS,
     )
     call = call_kernel(name, [result.expr, left.expr, right.expr, *product.arguments])
-    return NodeEmission(functions=(CFunction(name, definition),), statements=(call,))
+    return NodeEmission(
+        functions=(*conversions.helpers, CFunction(name, definition)),
+        statements=(call,),
+    )
 
 
 def _matrix_stack(
@@ -421,13 +555,12 @@ static void $name(
     }
 }""")
 
-# Det arrived at 11 and 22 added bfloat16. Only 22 is claimed, for the reason MatMul claims
-# only 13: it is the revision the reference evaluator is faithful for and the one both corpus
-# tests import, and nothing vouches for 11.
-_DET_VERSIONS = (22,)
+_DET_VERSIONS = (11, 22)
 
 
 def _det(context: NodeContext) -> NodeEmission:
+    if context.since_version == 11:
+        validate_legacy_math(context)
     source = context.require_input(0)
     result = context.require_output(0)
     if len(source.shape) < 2 or source.shape[-1] != source.shape[-2]:

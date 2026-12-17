@@ -118,6 +118,7 @@ def _entrypoint(source: Path) -> Callable[..., CompileResult]:
 def _summary(source: Path, result: CompileResult) -> list[str]:
     report = result.report
     memory = report["memory"]
+    workspace = report["workspace"]
     fields = [
         ("header", str(result.header_path)),
         ("report", str(result.report_path)),
@@ -131,9 +132,13 @@ def _summary(source: Path, result: CompileResult) -> list[str]:
         ),
         ("kernels", str(len(report["kernels"]))),
         (
-            "static memory",
+            "buffer payload",
             f"{memory['static_bytes']} bytes (weights {memory['weights_bytes']}, "
             f"arena {memory['arena_bytes']})",
+        ),
+        (
+            "workspace (host)",
+            f"{workspace['host_bytes']} bytes including arena, alignment {workspace['host_alignment']}",
         ),
     ]
     width = max(len(label) for label, _ in fields) + 2

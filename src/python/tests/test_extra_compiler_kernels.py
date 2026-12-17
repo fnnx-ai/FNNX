@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 import shutil
+from pathlib import Path
+from typing import Any, TypedDict
 
 import pytest
 
@@ -20,7 +22,7 @@ np = pytest.importorskip("numpy")
 # The harness refuses to import without numpy, so this covers both dependencies.
 harness = pytest.importorskip("fnnx.extras.compilers.c.harness")
 
-from onnx import TensorProto, helper  # noqa: E402
+from onnx import ModelProto, TensorProto, helper  # noqa: E402
 from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
@@ -36,6 +38,13 @@ requires_c_compiler = pytest.mark.skipif(
     not any(shutil.which(name) for name in harness.COMPILER_CANDIDATES),
     reason="no system C compiler available",
 )
+
+
+class _NodeAttrs(TypedDict, total=False):
+    axis: int
+    size: int
+    min: float
+    max: float
 
 
 def _tensor(name, elem_type, shape):
@@ -202,8 +211,11 @@ def test_a_cast_kernel_is_emitted_per_target_type(tmp_path):
 
     report, header = _compile(model, tmp_path)
 
-    assert len(set(_kernels(report, "cast"))) == 2
-    assert "(int16_t)x0" in header and "(int32_t)x0" in header
+    narrow, wide = _kernels(report, "cast")
+    assert narrow != wide
+    assert header.count(f"if ({narrow}(") == 1
+    assert header.count(f"if ({wide}(") == 2
+    assert "(int16_t)value" in header and "(int32_t)value" in header
 
 
 @requires_c_compiler
@@ -229,7 +241,7 @@ def test_casting_to_and_from_bool_emits_a_kernel_for_each_direction(tmp_path):
     outputs = result.load().run({"x": values})
 
     assert len(set(_kernels(result.report, "cast"))) == 2
-    expected = ReferenceEvaluator(model).run(None, {"x": values})
+    expected = _reference(model, {"x": values})
     np.testing.assert_array_equal(outputs["y"], expected[0])
 
 
@@ -447,7 +459,7 @@ def test_a_runtime_scan_axis_compiles_to_a_call_per_axis(tmp_path):
     assert header.count("case 0:") == 1 and header.count("case 1:") == 1
     for axis in (0, 1, -1, -2):
         feeds = {"x": values, "axis": np.array(axis, dtype=np.int32)}
-        expected = ReferenceEvaluator(model).run(None, feeds)
+        expected = _reference(model, feeds)
         np.testing.assert_array_equal(compiled.run(feeds)["y"], expected[0])
 
 
@@ -773,6 +785,7 @@ def test_the_l1_norm_sums_absolute_values(tmp_path):
     )
     feeds = {"x": np.array([[1.0, -2.0, 3.0], [-1.0, -1.0, 2.0]], dtype=np.float32)}
 
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
     outputs = compile_onnx(model, tmp_path).load().run(feeds)
 
     path = tmp_path / "lpnormalization.onnx"
@@ -793,7 +806,7 @@ def test_a_normalization_without_a_channel_axis_is_rejected(
     tmp_path, op_type, inputs, shapes
 ):
     """Both read their operand as instances by channels; a vector has no channels."""
-    attributes = {"size": 3} if op_type == "LRN" else {}
+    attributes: _NodeAttrs = {"size": 3} if op_type == "LRN" else {}
     model = _model(
         [helper.make_node(op_type, inputs, ["y"], name="norm", **attributes)],
         [
@@ -1058,8 +1071,8 @@ def test_determinants_share_one_working_matrix_sized_for_the_largest(tmp_path):
     report, header = _compile(model, tmp_path)
 
     (kernel,) = _kernels(report, "det")
-    assert f"static float {kernel}_work[16];" in header
-    assert header.count(f"{kernel}_work,") == 2
+    assert f"    float {kernel}_work[16];" in header
+    assert header.count(f"workspace->{kernel}_work,") == 2
     assert report["memory"]["arena_bytes"] == 16 * 4
 
 
@@ -1080,8 +1093,8 @@ def test_a_determinant_of_another_element_type_gets_its_own_working_matrix(tmp_p
     report, header = _compile(model, tmp_path)
 
     prefix = report["prefix"]
-    assert f"static float {prefix}_det_float_work[4];" in header
-    assert f"static double {prefix}_det_double_work[4];" in header
+    assert f"    float {prefix}_det_float_work[4];" in header
+    assert f"    double {prefix}_det_double_work[4];" in header
     assert report["memory"]["arena_bytes"] == 4 * 4 + 4 * 8
 
 
@@ -1160,7 +1173,7 @@ def test_the_resolved_padding_reaches_the_kernel_as_literals(tmp_path):
 
     _, header = _compile(model, tmp_path)
 
-    assert "(const ptrdiff_t[]){2, 1}" in header
+    assert "        2,\n        1);" in header
 
 
 def test_a_valid_convolution_pads_nothing(tmp_path):
@@ -1176,7 +1189,23 @@ def test_a_valid_convolution_pads_nothing(tmp_path):
     )
 
     assert report["entrypoint"]["outputs"][0]["shape"] == [1, 1, 3, 3]
-    assert "(const ptrdiff_t[]){0, 0}" in header
+    assert "        0,\n        0);" in header
+
+
+@requires_c_compiler
+def test_the_image_kernel_clips_the_resolved_edges(tmp_path: Path) -> None:
+    model = _conv_model(
+        (1, 1, 5, 5),
+        (1, 1, 4, 2),
+        auto_pad="SAME_LOWER",
+        strides=[2, 1],
+        dilations=[1, 2],
+    )
+    x = np.ones((1, 1, 5, 5), dtype=np.float32)
+    w = np.ones((1, 1, 4, 2), dtype=np.float32)
+    actual = compile_onnx(model, tmp_path).load().run(x=x, w=w)["y"]
+    expected = np.outer([2, 4, 3], [1, 2, 2, 2, 1])
+    np.testing.assert_array_equal(actual[0, 0], expected)
 
 
 def test_a_convolution_writing_no_elements_emits_no_call(tmp_path):
@@ -1373,14 +1402,12 @@ def test_a_grouped_transposed_convolution_is_its_groups_run_separately(tmp_path)
     channels, filters = x_shape[1] // groups, w_shape[1]
     expected = np.concatenate(
         [
-            ReferenceEvaluator(
+            _reference(
                 _transpose_model(
                     (x_shape[0], channels, *x_shape[2:]),
                     (channels, filters, *w_shape[2:]),
                     **attributes,
-                )
-            ).run(
-                None,
+                ),
                 {
                     "x": x[:, group * channels : (group + 1) * channels],
                     "w": w[group * channels : (group + 1) * channels],
@@ -2109,6 +2136,7 @@ def _assert_matches_onnxruntime(tmp_path, model, feeds):
     """
     runtime = pytest.importorskip("onnxruntime")
     runtime.set_default_logger_severity(3)
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
     session = runtime.InferenceSession(
         model.SerializeToString(), providers=["CPUExecutionProvider"]
     )
@@ -2151,8 +2179,8 @@ def test_recurrent_nodes_of_one_element_type_share_a_kernel(tmp_path, op):
     assert header.count(f"if ({kernel}(") == 2
     # The wider node's state decides the shared scratch; the narrower one reuses it.
     symbol = f"{report['prefix']}_{op.lower()}"
-    assert f"static float {symbol}_hidden_float[3];" in header
-    assert f"static float {symbol}_gates_float[{3 * rows}];" in header
+    assert f"    float {symbol}_hidden_float[3];" in header
+    assert f"    float {symbol}_gates_float[{3 * rows}];" in header
 
 
 @pytest.mark.parametrize(
@@ -2834,8 +2862,8 @@ def test_the_geometry_reaches_the_kernel_as_call_site_literals(tmp_path):
         "NULL",
         f"{report['prefix']}_w_scales",
         "NULL",
-        f"{report['prefix']}_resize_work",
-        f"{report['prefix']}_resize_spare",
+        f"workspace->{report['prefix']}_resize_work",
+        f"workspace->{report['prefix']}_resize_spare",
         "40u",
         "32u",
         "4",
@@ -2929,7 +2957,7 @@ def test_the_working_buffers_are_static_and_sized_for_the_widest_pass(tmp_path):
 
     widest = 1 * 2 * 12 * 10
     for role in ("work", "spare"):
-        assert f"static double {report['prefix']}_resize_{role}[{widest}];" in header
+        assert f"    double {report['prefix']}_resize_{role}[{widest}];" in header
     # The two buffers, plus the results of the two nodes and the embedded scales.
     assert report["memory"]["arena_bytes"] >= 2 * widest * 8
 
@@ -2957,8 +2985,8 @@ def test_a_run_time_scale_the_artifact_was_not_compiled_for_is_reported(tmp_path
     compiled_output = compiled.run(
         {"x": values, "scales": np.array([1.0, 1.0, 2.0, 3.0], dtype=np.float32)}
     )["y"]
-    expected = ReferenceEvaluator(model).run(
-        None, {"x": values, "scales": np.array([1.0, 1.0, 2.0, 3.0], dtype=np.float32)}
+    expected = _reference(
+        model, {"x": values, "scales": np.array([1.0, 1.0, 2.0, 3.0], dtype=np.float32)}
     )[0]
     np.testing.assert_array_equal(compiled_output, expected)
 
@@ -3095,40 +3123,134 @@ def test_a_declared_result_the_axes_do_not_allow_is_rejected(
     assert message in str(error.value)
 
 
-@pytest.mark.parametrize(
-    ("op_type", "opset", "nearest"),
-    [("Resize", 18, 19), ("Upsample", 7, 9)],
-)
-def test_a_resize_below_its_supported_revision_names_the_nearest_version(
-    tmp_path, op_type, opset, nearest
-):
-    """Resize was revised at 19 and Upsample took its scales as an attribute up to 7.
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [1, 6, 7, 8])
+@pytest.mark.parametrize("linear", [True, False])
+def test_legacy_upsample_fractional_scale(
+    tmp_path: Path, opset: int, linear: bool
+) -> None:
+    x = np.arange(12, dtype=np.float32).reshape(1, 2, 2, 3)
+    mode = "bilinear" if opset < 7 else "linear"
+    attrs: dict[str, Any] = (
+        {"height_scale": 1.5, "width_scale": 2.5}
+        if opset < 7
+        else {"scales": [1.0, 1.0, 1.5, 2.5]}
+    )
+    node = helper.make_node(
+        "Upsample", ["x"], ["y"], mode=mode if linear else "nearest", **attrs
+    )
+    model = _model(
+        [node],
+        [_tensor("x", TensorProto.FLOAT, x.shape)],
+        [helper.make_empty_tensor_value_info("y")],
+        opset=opset,
+    )
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    rows = np.minimum(np.arange(3) / 1.5, 1)[:, None]
+    cols = np.minimum(np.arange(7) / 2.5, 2)
+    if not linear:
+        rows, cols = np.floor(rows), np.floor(cols)
+    expected = 3 * rows + cols + np.array([0, 6])[:, None, None]
+    np.testing.assert_allclose(actual, expected[None], rtol=1e-6)
 
-    Neither older revision has an oracle — the reference evaluator applies today's
-    implementation to them and the backend corpus has no test at one — so no kernel claims
-    them, and dispatch says so rather than serving the current walk under the old op's name.
-    """
-    scales = [1.0, 1.0, 2.0, 2.0]
-    if op_type == "Upsample":
-        # The revision that took its scales as an attribute rather than as an operand.
-        model = _model(
-            [helper.make_node(op_type, ["x"], ["y"], name="node", scales=scales)],
-            [_tensor("x", TensorProto.FLOAT, (1, 1, 4, 4))],
-            [helper.make_empty_tensor_value_info("y")],
-            opset=opset,
-        )
+
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [10, 11, 13, 18])
+def test_legacy_resize_nearest_defaults(tmp_path: Path, opset: int) -> None:
+    x = np.arange(32, dtype=np.float32).reshape(1, 1, 8, 4)
+    model = _resize_model(
+        x.shape,
+        scales=[1.0, 1.0, 0.75, 1.5],
+        roi=[] if opset == 11 else None,
+        opset=opset,
+    )
+    if opset == 10:
+        del model.graph.node[0].input[1]
+    result = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    if opset == 10:
+        rows = [0, 2, 3, 4, 6, 7]
+        cols = [0, 0, 1, 2, 2, 3]
     else:
-        model = _resize_model(
-            (1, 1, 4, 4), op_type=op_type, scales=scales, opset=opset, name="node"
-        )
+        rows = [0, 1, 3, 4, 5, 7]
+        cols = [0, 0, 1, 2, 2, 3]
+    expected = x[:, :, rows, :][:, :, :, cols]
+    np.testing.assert_array_equal(result, expected)
 
-    with pytest.raises(CompileError) as error:
+
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [11, 12, 13, 18])
+def test_legacy_crop_uses_actual_output_extent(tmp_path: Path, opset: int) -> None:
+    x = np.arange(4, dtype=np.float32).reshape(1, 1, 4, 1)
+    model = _resize_model(
+        x.shape,
+        scales=[1.0, 1.0, 0.6, 1.0],
+        roi=[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        opset=opset,
+        coordinate_transformation_mode="tf_crop_and_resize",
+    )
+    result = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(result, x[:, :, [0, -1], :])
+
+
+@requires_c_compiler
+def test_resize_11_tf_half_pixel_for_nn(tmp_path: Path) -> None:
+    x = np.arange(6, dtype=np.float32)
+    model = _resize_model(
+        x.shape,
+        roi=[],
+        scales=[],
+        sizes=[3],
+        opset=11,
+        coordinate_transformation_mode="tf_half_pixel_for_nn",
+    )
+    result = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(result, [1, 3, 5])
+
+
+@pytest.mark.parametrize(
+    "opset,attrs",
+    [
+        (1, {"height_scale": 2.0, "width_scale": 0.0}),
+        (1, {"height_scale": 1.0, "width_scale": 2.0, "mode": "linear"}),
+        (7, {"scales": [1.0, 1.0, 1.0, 0.5]}),
+        (7, {"scales": [1.0, 1.0, 1.0, 2.0], "mode": "bilinear"}),
+        (7, {"scales": [1.0, 1.0]}),
+    ],
+)
+def test_legacy_upsample_rejects_bad_attributes(
+    tmp_path: Path, opset: int, attrs: dict[str, Any]
+) -> None:
+    model = _model(
+        [helper.make_node("Upsample", ["x"], ["y"], **attrs)],
+        [_tensor("x", TensorProto.FLOAT, (1, 1, 2, 2))],
+        [_tensor("y", TensorProto.FLOAT, (1, 1, 2, 4))],
+        opset=opset,
+    )
+    with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
 
-    message = str(error.value)
-    assert "`node`" in message
-    assert f"opset version {opset}" in message
-    assert f"Nearest supported version: {nearest}" in message
+
+@pytest.mark.parametrize(
+    "opset,attrs",
+    [
+        (10, {"mode": "cubic"}),
+        (10, {"nearest_mode": "floor"}),
+        (11, {"axes": [0]}),
+        (13, {"antialias": 1}),
+        (13, {"coordinate_transformation_mode": "tf_half_pixel_for_nn"}),
+        (18, {"coordinate_transformation_mode": "half_pixel_symmetric"}),
+    ],
+)
+def test_legacy_resize_rejects_unavailable_options(
+    tmp_path: Path, opset: int, attrs: dict[str, Any]
+) -> None:
+    model = _resize_model(
+        (4,), scales=[1.5], roi=[] if opset == 11 else None, opset=opset, **attrs
+    )
+    if opset == 10:
+        del model.graph.node[0].input[1]
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
 
 
 # --------------------------------------------------------------------------------------
@@ -3541,6 +3663,7 @@ def test_an_affine_grid_maps_the_same_coordinates_at_either_precision(tmp_path):
         dtype=np.float64,
     )
 
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
     outputs = compile_onnx(model, tmp_path).load().run({"theta": theta})
 
     session = runtime.InferenceSession(
@@ -3777,18 +3900,11 @@ def test_an_affine_grid_the_compiler_cannot_serve_is_rejected(
 def test_an_extent_read_at_run_time_is_rejected_as_a_dynamic_shape(
     tmp_path, op_type, runtime, operand
 ):
-    """The operands that decide these results' shapes have to be fixed by the graph.
-
-    Which is what the corpus's own tests of both ops do not do — every one of them feeds the
-    extents — so the frontend names the operand rather than letting a kernel reach for values
-    that are not there.
-    """
+    """A runtime extent still requires a fixed output contract."""
     model = (
         _affine_grid_model((2, 3, 4, 5), runtime=True)
         if op_type == "AffineGrid"
-        else _col2im_model(
-            (1, 5, 5), (5, 5), (1, 5), runtime=runtime, output=(1, 1, 5, 5)
-        )
+        else _col2im_model((1, 5, 5), (5, 5), (1, 5), runtime=runtime)
     )
 
     with pytest.raises(CompileError) as error:
@@ -3876,52 +3992,102 @@ def test_a_block_shuffle_without_a_blocksize_is_rejected(tmp_path):
         compile_onnx(model, tmp_path)
 
 
+@requires_c_compiler
 @pytest.mark.parametrize(
-    ("op_type", "opset", "nearest"),
+    "opset,mode", [(16, None), (16, "bicubic"), (20, "linear"), (20, "cubic")]
+)
+def test_legacy_grid_sample_uses_original_spelling(
+    tmp_path: Path, opset: int, mode: str | None
+) -> None:
+    x = np.arange(40, dtype=np.float32).reshape(1, 2, 4, 5)
+    grid = np.array([[[[0, 0], [0.4, 0]]]], dtype=np.float32)
+    model = _grid_sample_model(
+        x.shape, grid.shape, **({} if mode is None else {"mode": mode})
+    )
+    model.opset_import[0].version = opset
+    result = compile_onnx(model, tmp_path).load().run(x=x, g=grid)["y"]
+    np.testing.assert_allclose(result, [[[[9.5, 10.5]], [[29.5, 30.5]]]], rtol=1e-6)
+
+
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [10, 16])
+def test_legacy_roi_align_coordinate_origin(tmp_path: Path, opset: int) -> None:
+    x = np.arange(20, dtype=np.float32).reshape(1, 1, 4, 5)
+    model = _roi_model(
+        "RoiAlign", x.shape, 1, output_height=2, output_width=2, sampling_ratio=1
+    )
+    model.opset_import[0].version = opset
+    result = (
+        compile_onnx(model, tmp_path)
+        .load()
+        .run(
+            x=x,
+            rois=np.array([[0, 0, 4, 3]], np.float32),
+            batch_indices=np.array([0], np.int64),
+        )["y"]
+    )
+    expected = np.array([[[[4.75, 6.75], [12.25, 14.25]]]])
+    # Moving both coordinates back by half a pixel subtracts half a row and half a column.
+    np.testing.assert_array_equal(result, expected if opset == 10 else expected - 3)
+
+
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [1, 21])
+def test_legacy_max_roi_pool_includes_both_endpoints(
+    tmp_path: Path, opset: int
+) -> None:
+    x = np.arange(20, dtype=np.float32).reshape(1, 1, 4, 5)
+    model = _roi_model("MaxRoiPool", x.shape, 1, pooled_shape=[2, 2])
+    model.opset_import[0].version = opset
+    result = (
+        compile_onnx(model, tmp_path)
+        .load()
+        .run(x=x, rois=np.array([[0, 0, 0, 4, 3]], np.float32))["y"]
+    )
+    np.testing.assert_array_equal(result, [[[[7, 9], [17, 19]]]])
+
+
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [1, 11])
+def test_legacy_block_shuffles_preserve_channel_order(
+    tmp_path: Path, opset: int
+) -> None:
+    image = np.arange(48, dtype=np.float32).reshape(1, 2, 4, 6)
+    packed = np.concatenate(
+        [image[:, :, i::2, j::2] for i in range(2) for j in range(2)], axis=1
+    )
+    for op, x, expected in [
+        ("DepthToSpace", packed, image),
+        ("SpaceToDepth", image, packed),
+    ]:
+        model = _block_model(op, x.shape, blocksize=2)
+        model.opset_import[0].version = opset
+        result = compile_onnx(model, tmp_path / op).load().run(x=x)["y"]
+        np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    "opset,model",
     [
-        ("GridSample", 16, 22),
-        ("GridSample", 20, 22),
-        ("RoiAlign", 10, 22),
-        ("RoiAlign", 16, 22),
-        ("MaxRoiPool", 21, 22),
-        ("DepthToSpace", 11, 13),
-        ("SpaceToDepth", 1, 13),
+        (16, _grid_sample_model((1, 1, 4), (1, 3, 1))),
+        (16, _grid_sample_model((1, 1, 4, 5), (1, 3, 3, 2), mode="linear")),
+        (20, _grid_sample_model((1, 1, 4, 5), (1, 3, 3, 2), mode="bicubic")),
+        (
+            10,
+            _roi_model(
+                "RoiAlign", (1, 1, 4, 5), 1, coordinate_transformation_mode="half_pixel"
+            ),
+        ),
+        (1, _block_model("DepthToSpace", (1, 8, 2, 3), blocksize=2, mode="CRD")),
+        (13, _block_model("SpaceToDepth", (1, 2, 4, 6), blocksize=2, mode="CRD")),
     ],
 )
-def test_a_sampler_below_its_supported_revision_names_the_nearest_version(
-    tmp_path, op_type, opset, nearest
-):
-    """None of the older revisions has an oracle — the reference evaluator applies today's
-    implementation to them and the backend corpus tests none of them — so no kernel claims
-    them, and dispatch says so rather than serving the current walk under an older name."""
-    models = {
-        "GridSample": lambda: _grid_sample_model(
-            (1, 2, 4, 5), (1, 3, 3, 2), name="node"
-        ),
-        "RoiAlign": lambda: _roi_model(
-            "RoiAlign", (1, 2, 4, 5), 2, name="node", output_height=2, output_width=2
-        ),
-        "MaxRoiPool": lambda: _roi_model(
-            "MaxRoiPool", (1, 2, 4, 5), 2, name="node", pooled_shape=[2, 2]
-        ),
-        "DepthToSpace": lambda: _block_model(
-            "DepthToSpace", (1, 8, 2, 3), name="node", blocksize=2
-        ),
-        "SpaceToDepth": lambda: _block_model(
-            "SpaceToDepth", (1, 2, 6, 4), name="node", blocksize=2
-        ),
-    }
-    model = models[op_type]()
-    del model.opset_import[:]
-    model.opset_import.append(helper.make_opsetid("", opset))
-
-    with pytest.raises(CompileError) as error:
+def test_legacy_samplers_reject_later_options(
+    tmp_path: Path, opset: int, model: ModelProto
+) -> None:
+    model.opset_import[0].version = opset
+    with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
-
-    message = str(error.value)
-    assert "`node`" in message
-    assert f"opset version {opset}" in message
-    assert f"Nearest supported version: {nearest}" in message
 
 
 # --------------------------------------------------------------------------------------
@@ -4007,9 +4173,11 @@ def _tensor_scatter_model(
     )
 
 
-def _reference(model, feeds):
+def _reference(model: ModelProto, feeds: dict[str, Any]) -> list[Any]:
     """What ONNX's own evaluator computes for the model, as the oracle for a kernel test."""
-    return ReferenceEvaluator(model).run(None, feeds)
+    outputs = ReferenceEvaluator(model).run(None, feeds)
+    assert isinstance(outputs, list)
+    return outputs
 
 
 def test_scatters_of_one_fold_and_type_share_a_kernel(tmp_path):
@@ -4334,17 +4502,11 @@ def test_a_tensor_scatter_of_disagreeing_shapes_is_rejected(tmp_path, kwargs):
 
 @pytest.mark.parametrize(
     ("op_type", "opset"),
-    [("ScatterElements", 11), ("ScatterElements", 16), ("ScatterND", 13)],
+    [("ScatterElements", 10), ("ScatterND", 10)],
 )
 def test_a_scatter_below_its_supported_revision_names_the_nearest_version(
     tmp_path, op_type, opset
 ):
-    """`reduction` arrived at 16 and grew at 18, so the older revisions are a different op.
-
-    The reference evaluator applies today's implementation to all of them and the backend
-    corpus tests none of them, so nothing can vouch for one; dispatch says so rather than
-    serving the current fold under an older revision's name.
-    """
     model = _scatter_model(
         op_type,
         (3, 4),
@@ -4354,13 +4516,14 @@ def test_a_scatter_below_its_supported_revision_names_the_nearest_version(
         opset=opset,
     )
 
+    model.graph.output[0].CopyFrom(_tensor("y", TensorProto.FLOAT, (3, 4)))
     with pytest.raises(CompileError) as error:
         compile_onnx(model, tmp_path)
 
     message = str(error.value)
     assert "`node`" in message
     assert f"opset version {opset}" in message
-    assert "Nearest supported version: 18" in message
+    assert "Nearest supported version: 11" in message
 
 
 # --------------------------------------------------------------------------------------
@@ -4612,50 +4775,20 @@ def test_an_einsum_below_its_supported_revision_names_the_nearest_version(tmp_pa
 # --------------------------------------------------------------------------------------
 
 
-def test_softmax_below_its_supported_revision_names_the_nearest_version(tmp_path):
-    """Up to opset 12 Softmax flattened the axes from `axis` on, which nothing can vouch for.
-
-    The reference evaluator applies the current semantics to those revisions and the backend
-    corpus has no test at one, so no kernel claims them — and dispatch says so rather than
-    serving the current formula under the old op's name.
-    """
-    model = _model(
-        [helper.make_node("Softmax", ["x"], ["y"], name="soft", axis=1)],
-        [_tensor("x", TensorProto.FLOAT, (2, 3))],
-        [helper.make_empty_tensor_value_info("y")],
-        opset=12,
-    )
-
-    with pytest.raises(CompileError) as error:
-        compile_onnx(model, tmp_path)
-
-    message = str(error.value)
-    assert "`soft`" in message
-    assert "opset version 12" in message
-    assert "Nearest supported version: 13" in message
-
-
 @pytest.mark.parametrize(
     ("op_type", "shapes", "opset", "nearest"),
     [
-        ("MatMul", ((2, 3), (3, 4)), 12, 13),
-        ("Det", ((2, 2),), 21, 22),
-        ("Conv", ((1, 1, 5, 5), (1, 1, 3, 3)), 21, 22),
-        ("ConvTranspose", ((1, 1, 5, 5), (1, 1, 3, 3)), 21, 22),
+        ("Det", ((2, 2),), 10, 11),
     ],
 )
 def test_a_matrix_op_below_its_supported_revision_names_the_nearest_version(
     tmp_path, op_type, shapes, opset, nearest
 ):
-    """None of these ops changed semantics at its claimed revision — but nothing vouches for
-    the older ones either: the reference evaluator applies today's implementation to them and
-    the backend corpus has no test at one, so no kernel claims them.
-    """
     names = ["x", "z"][: len(shapes)]
     model = _model(
         [helper.make_node(op_type, names, ["y"], name="node")],
         [_tensor(name, TensorProto.FLOAT, shape) for name, shape in zip(names, shapes)],
-        [helper.make_empty_tensor_value_info("y")],
+        [_tensor("y", TensorProto.FLOAT, ())],
         opset=opset,
     )
 
@@ -4678,7 +4811,11 @@ def test_each_opset_gets_the_semantics_of_its_own_revision(tmp_path):
     """
     values = np.arange(-3, 3, dtype=np.float32).reshape(2, 3)
     results = {}
-    for opset, attributes in ((6, {"min": -1.0, "max": 1.0}), (13, {})):
+    cases: tuple[tuple[int, _NodeAttrs], ...] = (
+        (6, {"min": -1.0, "max": 1.0}),
+        (13, {}),
+    )
+    for opset, attributes in cases:
         model = _model(
             [helper.make_node("Clip", ["x"], ["y"], name="clip", **attributes)],
             [_tensor("x", TensorProto.FLOAT, (2, 3))],
@@ -4690,7 +4827,7 @@ def test_each_opset_gets_the_semantics_of_its_own_revision(tmp_path):
             compile_onnx(model, tmp_path / str(opset)).load().run({"x": values})["y"]
         )
 
-        expected = ReferenceEvaluator(model).run(None, {"x": values})[0]
+        expected = _reference(model, {"x": values})[0]
         np.testing.assert_array_equal(results[opset], expected)
     assert not np.array_equal(results[6], results[13])
 
@@ -4819,7 +4956,7 @@ def test_dropout_pinned_to_inference_passes_its_input_and_mask_through(tmp_path)
 
     outputs = compile_onnx(model, tmp_path).load().run({"x": values})
 
-    expected = ReferenceEvaluator(model).run(None, {"x": values})
+    expected = _reference(model, {"x": values})
     np.testing.assert_array_equal(outputs["y"], expected[0])
     np.testing.assert_array_equal(outputs["mask"], expected[1])
 
@@ -4974,13 +5111,7 @@ def test_reversing_what_onnx_does_not_define_is_rejected(
     assert expected in message
 
 
-def test_an_op_only_folding_serves_is_refused_where_folding_declines(tmp_path):
-    """`ConstantOfShape` carries no kernel: a graph that fixes its shape folds it away.
-
-    That rests on the reference evaluator being a valid oracle for the revision, which it is
-    only from 25 on. Below it the node survives folding and dispatch refuses it by name,
-    rather than a kernel serving semantics nothing can vouch for.
-    """
+def test_constant_of_shape_folds_at_earlier_revisions(tmp_path: Path) -> None:
     model = _model(
         [
             helper.make_node(
@@ -4997,58 +5128,63 @@ def test_an_op_only_folding_serves_is_refused_where_folding_declines(tmp_path):
         opset=21,
     )
 
-    with pytest.raises(CompileError) as error:
-        compile_onnx(model, tmp_path)
-
-    message = str(error.value)
-    assert "`ConstantOfShape`" in message
-    assert "opset version 21" in message
-    assert "no kernel is registered" in message
+    compiled = compile_onnx(model, tmp_path)
+    assert compiled.report["kernels"] == []
+    np.testing.assert_array_equal(compiled.load().run({})["y"], np.full((2, 3), 1.5))
 
 
-def test_the_pad_revision_onnx_infers_no_shape_for_names_the_nearest_version(tmp_path):
-    """Pad-1 spells its pads `paddings`, and ONNX derives no shape for a node of it.
-
-    A revision whose result the compiler can only take on the model's word is one it cannot
-    prove anything about, so dispatch refuses it by name instead of reading the attribute
-    under another spelling.
-    """
+@requires_c_compiler
+@pytest.mark.parametrize("mode", ["constant", "reflect", "edge"])
+def test_pad_one_infers_asymmetric_paddings(tmp_path: Path, mode: str) -> None:
+    x = np.arange(12, dtype=np.float32).reshape(3, 4)
+    node = helper.make_node(
+        "Pad", ["x"], ["y"], paddings=[1, 2, 2, 0], mode=mode, value=-1.5
+    )
     model = _model(
-        [
-            helper.make_node(
-                "Pad", ["x"], ["y"], name="fill", paddings=[1, 0, 1, 0], mode="constant"
-            )
-        ],
+        [node],
+        [_tensor("x", TensorProto.FLOAT, x.shape)],
+        [helper.make_empty_tensor_value_info("y")],
+        opset=1,
+    )
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    kwargs = {"constant_values": -1.5} if mode == "constant" else {}
+    np.testing.assert_array_equal(
+        actual, np.pad(x, ((1, 2), (2, 0)), mode=mode, **kwargs)
+    )
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"paddings": [1, 0, 1, 0], "mode": "wrap"},
+        {"pads": [1, 0, 1, 0]},
+        {"paddings": [-1, 0, 3, 0]},
+        {"paddings": [0, 1, 1]},
+        {"paddings": [0, 1, 0, 1]},
+    ],
+)
+def test_pad_one_rejects_later_options_and_conflicting_extents(
+    tmp_path: Path, attributes: dict[str, Any]
+) -> None:
+    model = _model(
+        [helper.make_node("Pad", ["x"], ["y"], name="fill", **attributes)],
         [_tensor("x", TensorProto.FLOAT, (2, 3))],
         [_tensor("y", TensorProto.FLOAT, (4, 3))],
         opset=1,
     )
-
-    with pytest.raises(CompileError) as error:
+    with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
 
-    message = str(error.value)
-    assert "`Pad`" in message
-    assert "opset version 1" in message
-    assert "Nearest supported version: 2" in message
 
-
-@pytest.mark.parametrize(
-    ("op_type", "opset", "nearest"),
-    [("Tile", 5, 6), ("Concat", 1, 4)],
-)
-def test_a_view_revision_no_kernel_claims_names_the_nearest_version(
-    tmp_path, op_type, opset, nearest
-):
-    """Tile-1 repeats along one named axis, and Concat-1's `axis` default is unreadable.
-
-    Neither is the op the generator implements, and neither has an oracle to prove one
-    against, so dispatch says so rather than serving the current semantics under the old
-    revision's name.
-    """
+@requires_c_compiler
+@pytest.mark.parametrize(("op_type", "opset"), [("Tile", 5), ("Concat", 1)])
+def test_initial_view_repeats_the_leading_axis(
+    tmp_path: Path, op_type: str, opset: int
+) -> None:
     # Tile-1 takes a repeat count and the single axis to apply it to, both as operands of
     # the tensor's own element type; Concat takes any number of operands and an axis.
     tiling = op_type == "Tile"
+    attributes: _NodeAttrs = {} if tiling else {"axis": 0}
     model = _model(
         [
             helper.make_node(
@@ -5056,7 +5192,7 @@ def test_a_view_revision_no_kernel_claims_names_the_nearest_version(
                 ["x", "n", "a"] if tiling else ["x", "x"],
                 ["y"],
                 name="view",
-                **({} if tiling else {"axis": 0}),
+                **attributes,
             )
         ],
         [_tensor("x", TensorProto.FLOAT, (2, 3))],
@@ -5066,6 +5202,30 @@ def test_a_view_revision_no_kernel_claims_names_the_nearest_version(
             for name, value in (("n", 2.0), ("a", 0.0))
         ]
         if tiling
+        else [],
+        opset=opset,
+    )
+
+    x = np.arange(6, dtype=np.float32).reshape(2, 3)
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(actual, np.concatenate([x, x]))
+
+
+@pytest.mark.parametrize(
+    ("op_type", "opset", "nearest"),
+    [("Expand", 7, 8), ("StringConcat", 19, 20)],
+)
+def test_a_view_revision_no_kernel_claims_names_the_nearest_version(
+    tmp_path: Path, op_type: str, opset: int, nearest: int
+) -> None:
+    expand = op_type == "Expand"
+    dtype = TensorProto.FLOAT if expand else TensorProto.STRING
+    model = _model(
+        [helper.make_node(op_type, ["x", "shape" if expand else "x"], ["y"])],
+        [_tensor("x", dtype, (2, 3))],
+        [_tensor("y", dtype, (2, 3))],
+        initializer=[onnx.numpy_helper.from_array(np.array([2, 3], np.int64), "shape")]
+        if expand
         else [],
         opset=opset,
     )
@@ -5160,7 +5320,8 @@ def test_every_transform_of_one_element_type_shares_a_kernel(tmp_path):
 
     report, header = _compile(model, tmp_path)
 
-    (kernel,) = _kernels(report, "dft")
+    reverse, kernel = _kernels(report, "dft")
+    assert header.count(f"static size_t {reverse}(") == 1
     assert header.count(f"static void {kernel}(") == 1
     # The call sites, told from the definition by the indent their arguments carry.
     assert header.count(f"{kernel}(\n        ") == 3
@@ -5258,8 +5419,8 @@ def test_an_axis_named_at_run_time_switches_over_the_axes_it_could_name(tmp_path
     assert f"default:\n        return {prefix}_ERROR_INVALID_ARGUMENT;" in header
     for axis in (0, 1, 2, -2, -3, -4):
         outputs = loaded.run({"x": signal, "axis": np.array(axis, dtype=np.int64)})
-        expected = ReferenceEvaluator(model).run(
-            None, {"x": signal, "axis": np.array(axis, dtype=np.int64)}
+        expected = _reference(
+            model, {"x": signal, "axis": np.array(axis, dtype=np.int64)}
         )
         np.testing.assert_allclose(outputs["y"], expected[0], rtol=1e-3, atol=1e-6)
 
@@ -5359,7 +5520,7 @@ def test_a_window_is_read_at_run_time(tmp_path):
     assert f"{kernel}(\n        y,\n        x,\n        window,\n" in (
         result.header_path.read_text(encoding="utf-8")
     )
-    expected = ReferenceEvaluator(model).run(None, {"x": signal, "window": window})
+    expected = _reference(model, {"x": signal, "window": window})
     np.testing.assert_allclose(outputs["y"], expected[0], rtol=1e-3, atol=1e-6)
 
 
@@ -5763,10 +5924,10 @@ def test_a_filter_zero_point_per_channel_is_read_by_channel_at_any_rank(tmp_path
 
     expected = np.concatenate(
         [
-            ReferenceEvaluator(
-                _conv_integer_model(shape, (1, *filter_shape[1:]), filter_zero_shape=())
-            ).run(
-                None,
+            _reference(
+                _conv_integer_model(
+                    shape, (1, *filter_shape[1:]), filter_zero_shape=()
+                ),
                 {
                     "x": x,
                     "w": w[channel : channel + 1],
@@ -5867,19 +6028,19 @@ def test_a_filter_parameter_of_neither_granularity_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("op_type", "nearest"), [("QuantizeLinear", 10), ("DequantizeLinear", 19)]
+    ("op_type", "nearest"), [("QuantizeLinear", 10), ("DequantizeLinear", 10)]
 )
 def test_a_map_below_its_supported_revision_names_the_nearest_version(
     tmp_path, op_type, nearest
 ):
-    """Opset 13 revised both, and no oracle covers that revision: the reference evaluator
-    does not distinguish it and no corpus test imports it, so it is not claimed at all."""
     model = (
-        _quantize_model((4, 8), (), opset=13)
+        _quantize_model((4, 8), (), opset=9)
         if op_type == "QuantizeLinear"
-        else _dequantize_model((4, 8), (), opset=13)
+        else _dequantize_model((4, 8), (), opset=9)
     )
 
+    dtype = TensorProto.UINT8 if op_type == "QuantizeLinear" else TensorProto.FLOAT
+    model.graph.output[0].CopyFrom(_tensor("y", dtype, (4, 8)))
     with pytest.raises(CompileError) as error:
         compile_onnx(model, tmp_path)
 
@@ -5953,7 +6114,7 @@ def test_a_quantized_model_stays_on_the_grid_between_its_ops(tmp_path):
     header = result.header_path.read_text(encoding="utf-8")
     assert "static uint8_t" in header
     assert not re.search(r"^static (float|double)", header, re.MULTILINE)
-    expected = ReferenceEvaluator(model).run(None, feeds)[0]
+    expected = _reference(model, feeds)[0]
     np.testing.assert_allclose(got, expected, rtol=1e-3, atol=1e-7)
 
 
@@ -6104,7 +6265,7 @@ def test_a_label_the_node_ignores_may_sit_outside_the_class_axis(tmp_path):
 
     outputs = compile_onnx(model, tmp_path).load().run(feeds)
 
-    expected = ReferenceEvaluator(model).run(None, feeds)
+    expected = _reference(model, feeds)
     np.testing.assert_allclose(outputs["loss"], expected[0], rtol=1e-3, atol=1e-7)
 
 
@@ -6168,7 +6329,7 @@ def _linear_attention_operands(
     head or one the heads share for beta -- and leaving either out is how `update_rule`
     reaches a node: the rule forbids the operand it does not read.
     """
-    operands = {
+    operands: dict[str, tuple[int, ...]] = {
         "query": (batch, steps, q_heads * d_k),
         "key": (batch, steps, kv_heads * d_k),
         "value": (batch, steps, kv_heads * d_v),
@@ -6244,6 +6405,7 @@ def _linear_attention_emission(operands, results, **attributes):
         **{"q_num_heads": 2, "kv_num_heads": 2, **attributes},
     )
     spec = KERNELS.select("", "LinearAttention", _LINEAR_ATTENTION_OPSET)
+    assert spec is not None
     context = NodeContext(
         node=node,
         domain="",
@@ -6423,7 +6585,7 @@ def test_the_running_state_is_the_present_state_buffer(tmp_path):
         "present_state",
         "query",
     ]
-    assert f"static float {report['prefix']}_linearattention" not in header
+    assert f"    float {report['prefix']}_linearattention" not in header
 
 
 @pytest.mark.parametrize(
@@ -6504,7 +6666,7 @@ def test_a_sequence_decoded_one_token_at_a_time_matches_the_prefill(tmp_path):
     packing = {"decay": "per_key_dim", "beta": "per_head", "past": True}
     prefill = _linear_attention_model(steps=steps, **packing)
     feeds = _linear_attention_feeds(prefill)
-    expected = ReferenceEvaluator(prefill).run(None, feeds)
+    expected = _reference(prefill, feeds)
 
     compiled = compile_onnx(
         _linear_attention_model(steps=1, **packing), tmp_path
@@ -6688,12 +6850,17 @@ def test_a_narrowed_softmax_precision_emits_a_scorer_of_its_own(tmp_path):
     ]
 
 
-def test_a_boolean_mask_emits_a_bias_of_its_own(tmp_path):
+@requires_c_compiler
+def test_a_boolean_mask_emits_a_bias_of_its_own(tmp_path: Path) -> None:
     """The two mask forms are different expressions over a differently typed operand."""
     model = _model(
         [
-            helper.make_node("Attention", ["q", "k", "v", "f"], ["y"], name="additive"),
-            helper.make_node("Attention", ["q", "k", "v", "b"], ["z"], name="boolean"),
+            helper.make_node(
+                "Attention", ["q", "k", "v", "f"], ["y"], name="additive", is_causal=1
+            ),
+            helper.make_node(
+                "Attention", ["q", "k", "v", "b"], ["z"], name="boolean", is_causal=1
+            ),
         ],
         [
             _tensor("q", TensorProto.FLOAT, (1, 2, 2, 4)),
@@ -6706,13 +6873,22 @@ def test_a_boolean_mask_emits_a_bias_of_its_own(tmp_path):
         opset=_TRANSFORMER_OPSET,
     )
 
-    report, header = _compile(model, tmp_path)
-
-    assert len(_attention_kernels(report)) == 2
-    assert len(_attention_kernels(report, "bias")) == 2
-    # The NaN a boolean mask turns an entry that does take part into under `is_causal`;
-    # the additive form has no such value anywhere in it.
-    assert header.count("(causal ? (double)NAN : 0.0) : -INFINITY;") == 1
+    artifact = compile_onnx(model, tmp_path)
+    assert len(_attention_kernels(artifact.report)) == 2
+    assert len(_attention_kernels(artifact.report, "bias")) == 2
+    mask = np.array([[True, True, True], [False, False, False]])
+    values = np.arange(24, dtype=np.float32).reshape(1, 2, 3, 4)
+    result = artifact.load().run(
+        q=np.zeros((1, 2, 2, 4), dtype=np.float32),
+        k=np.zeros_like(values),
+        v=values,
+        f=np.where(mask, 0, -np.inf).astype(np.float32),
+        b=mask,
+    )
+    expected = values[:, :, :2].copy()
+    expected[:, :, 1] = 0
+    for name in ("y", "z"):
+        np.testing.assert_array_equal(result[name], expected)
 
 
 def test_the_caches_are_written_only_where_the_node_asks_for_them(tmp_path):
@@ -6749,9 +6925,7 @@ def test_the_row_of_scores_is_one_buffer_sized_for_the_longest_row(tmp_path):
 
     report, header = _compile(model, tmp_path)
 
-    assert (
-        header.count(f"static double {report['prefix']}_attention_scores_double[") == 1
-    )
+    assert header.count(f"    double {report['prefix']}_attention_scores_double[") == 1
     assert f"{report['prefix']}_attention_scores_double[7];" in header
 
 
@@ -6766,7 +6940,7 @@ def test_a_mask_of_one_axis_reaches_every_query_row(tmp_path):
 
     got = compile_onnx(model, tmp_path).load().run(feeds)["Y"]
 
-    expected = ReferenceEvaluator(model).run(None, feeds)[0]
+    expected = _reference(model, feeds)[0]
     np.testing.assert_allclose(got, expected, rtol=1e-3, atol=1e-7)
 
 
@@ -6893,12 +7067,14 @@ def test_a_position_the_cache_has_no_row_for_is_reported(tmp_path):
             {},
             "reads `attn_mask` along 4 key position(s), but the node attends 3",
         ),
-        # The reference takes the triangle's extent from the mask's own query axis, so a
-        # mask with no such axis is a node it cannot evaluate at all.
         (
-            {"attn_mask": (TensorProto.FLOAT, (3,))},
+            {
+                "nonpad_kv_seqlen": (TensorProto.INT64, (1,)),
+                "past_key": (TensorProto.FLOAT, (1, 2, 1, 4)),
+                "past_value": (TensorProto.FLOAT, (1, 2, 1, 4)),
+            },
             {"is_causal": 1},
-            "the triangle's extent from the mask's own query axis",
+            "nonpad_kv_seqlen cannot accompany cache tensors",
         ),
     ],
 )
@@ -7036,7 +7212,7 @@ def test_two_losses_ignoring_different_labels_share_one_kernel(tmp_path):
 
     assert len([name for name in report["kernels"] if "crossentropy" in name]) == 1
     outputs = compile_onnx(model, tmp_path / "run").load().run(feeds)
-    expected = ReferenceEvaluator(model).run(None, feeds)
+    expected = _reference(model, feeds)
     np.testing.assert_allclose(outputs["y"], expected[0], rtol=1e-6, atol=1e-6)
 
 
@@ -7172,6 +7348,7 @@ def _tfidf_emission(shape, elem_type, width=7, **attributes):
         },
     )
     spec = KERNELS.select("", "TfIdfVectorizer", _TFIDF_OPSET)
+    assert spec is not None
     context = NodeContext(
         node=node,
         domain="",

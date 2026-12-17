@@ -46,14 +46,11 @@ from fnnx.extras.compilers.c.onnx.kernels import (
 )
 from fnnx.extras.compilers.c.onnx.ops.axes import checked_call, verify_shape
 from fnnx.extras.compilers.c.onnx.ops.broadcast import expand
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 
-# The recurrent ops arrived at opset 1 and were revised repeatedly since — 7 dropped the
-# legacy broadcast attributes, 14 added `layout`, 22 widened the element types. Only 22 is
-# claimed: it is the revision every recurrent test in the backend corpus imports, and the one
-# the reference evaluator is version-faithful for across the whole family, so it is the only
-# one anything can vouch for. A model importing an older one gets the unsupported-version
-# error.
-_VERSIONS = (22,)
+# GRU alone added linear_before_reset in 3. Revision 7 changed how each
+# recurrent matrix is read, and 14 made the batch-first layout available.
+_VERSIONS = (1, 7, 14, 22)
 
 _DIRECTIONS = {"forward": 1, "reverse": 1, "bidirectional": 2}
 
@@ -87,7 +84,7 @@ class _Activation:
 _ACTIVATIONS: dict[str, _Activation] = {
     "Affine": _Activation("alpha * x + beta", alpha=True, beta=True),
     "Elu": _Activation(
-        "(x >= $zero) ? x : alpha * (exp$f(x) - $one)", alpha=True, schema="Elu"
+        "(x >= $zero) ? x : alpha * expm1$f(x)", alpha=True, schema="Elu"
     ),
     "HardSigmoid": _Activation(
         "fmin$f(fmax$f(alpha * x + beta, $zero), $one)",
@@ -103,7 +100,7 @@ _ACTIVATIONS: dict[str, _Activation] = {
     "Sigmoid": _Activation(
         "x > $zero ? $one / ($one + exp$f(-x)) : exp$f(x) / ($one + exp$f(x))"
     ),
-    "Softplus": _Activation("log$f($one + exp$f(x))"),
+    "Softplus": _Activation("(x > $zero ? x : $zero) + log1p$f(exp$f(-fabs$f(x)))"),
     "Softsign": _Activation("x / ($one + fabs$f(x))"),
     "Tanh": _Activation("tanh$f(x)"),
     "ThresholdedRelu": _Activation(
@@ -284,7 +281,7 @@ _LSTM_RECURRENCE = """\
                     total += w[unit * input_size + term] * values[term];
                 }
                 for (term = 0; term < hidden_size; ++term) {
-                    total += r[unit * hidden_size + term] * hidden[term];
+                    total += r[$recurrent_unit] * hidden[term];
                 }
                 gates[unit] = total;
             }
@@ -369,7 +366,7 @@ _GRU_RECURRENCE = """\
                     total += w[unit * input_size + term] * values[term];
                 }
                 for (term = 0; term < hidden_size; ++term) {
-                    total += r[unit * hidden_size + term] * hidden[term];
+                    total += r[$recurrent_unit] * hidden[term];
                 }
                 if (clipped) {
                     total = $clip(total, clip);
@@ -387,7 +384,7 @@ _GRU_RECURRENCE = """\
                        included. */
                     $element carried = bias == NULL ? $zero : bias[gate_count + gate];
                     for (term = 0; term < hidden_size; ++term) {
-                        carried += r[gate * hidden_size + term] * hidden[term];
+                        carried += r[$recurrent_gate] * hidden[term];
                     }
                     total += gates[hidden_size + unit] * carried;
                 } else {
@@ -397,7 +394,7 @@ _GRU_RECURRENCE = """\
                         total += bias[gate_count + gate];
                     }
                     for (term = 0; term < hidden_size; ++term) {
-                        total += r[gate * hidden_size + term]
+                        total += r[$recurrent_gate]
                             * (gates[hidden_size + term] * hidden[term]);
                     }
                 }
@@ -454,7 +451,7 @@ _RNN_RECURRENCE = """\
                     total += w[unit * input_size + term] * values[term];
                 }
                 for (term = 0; term < hidden_size; ++term) {
-                    total += r[unit * hidden_size + term] * hidden[term];
+                    total += r[$recurrent_unit] * hidden[term];
                 }
                 if (clipped) {
                     total = $clip(total, clip);
@@ -597,7 +594,23 @@ class _Geometry:
         )
 
 
+def _recurrent_index(row: str, legacy: bool) -> str:
+    # Each gate owns a square R. The old equations multiply H by R, not R.T.
+    if legacy:
+        return f"({row} / hidden_size * hidden_size + term) * hidden_size + {row} % hidden_size"
+    return f"{row} * hidden_size + term"
+
+
 def _recurrent(context: NodeContext, layer: _Layer) -> NodeEmission:
+    legacy = context.since_version < 7
+    if context.since_version < 22:
+        validate_legacy_math(context)
+    if legacy:
+        sequence = context.int_attribute("output_sequence")
+        if sequence not in (0, 1) or (sequence and context.outputs[0] is None):
+            raise CompileError(
+                f"Node `{context.label}`: invalid `output_sequence` or missing Y."
+            )
     geometry = _geometry(context, layer)
     activations = _activations(context, layer, geometry.directions)
     _verify_operands(context, layer, geometry)
@@ -611,9 +624,13 @@ def _recurrent(context: NodeContext, layer: _Layer) -> NodeEmission:
     elem_type = context.require_input(0).elem_type
     element = c_type(elem_type)
     name = f"{context.prefix}_{layer.symbol}_{element}"
+    if legacy:
+        name += "_legacy"
     bound = _clip_function(context, elem_type)
     definition = layer.template.substitute(
         name=name,
+        recurrent_unit=_recurrent_index("unit", legacy),
+        recurrent_gate=_recurrent_index("gate", legacy),
         element=element,
         gates=layer.gates,
         clip=bound.name,
@@ -800,7 +817,7 @@ def _geometry(context: NodeContext, layer: _Layer) -> _Geometry:
 
 
 def _layout(context: NodeContext, layer: _Layer) -> int:
-    layout = context.int_attribute("layout")
+    layout = int(context.attribute("layout", 0))
     if layout not in (0, 1):
         raise CompileError(
             f"Node `{context.label}`: `{layer.op_type}`'s `layout` is {layout}, but ONNX "
@@ -893,7 +910,10 @@ def _scratch(
     }
     return tuple(
         ScratchBuffer(
-            f"{context.prefix}_{layer.symbol}_{role}_{element}", elem_type, counts[role]
+            f"{context.prefix}_{layer.symbol}_{role}_{element}",
+            elem_type,
+            counts[role],
+            call_local=True,
         )
         for role in layer.scratch
     )
@@ -938,7 +958,7 @@ def _arguments(
         str(int(geometry.runs_backwards(direction))),
     ]
     if layer.mode is not None:
-        arguments.append(str(int(context.int_attribute(layer.mode) != 0)))
+        arguments.append(str(int(context.attribute(layer.mode, 0) != 0)))
     arguments += [
         str(int(clip is not None)),
         scalar_literal(_clip_threshold(context, layer, clip), elem_type),
@@ -965,4 +985,5 @@ def _clip_threshold(context: NodeContext, layer: _Layer, clip: float | None) -> 
 
 
 for _layer in _LAYERS:
-    register_kernel("", _layer.op_type, _VERSIONS, partial(_recurrent, layer=_layer))
+    versions = (1, 3, 7, 14, 22) if _layer.op_type == "GRU" else _VERSIONS
+    register_kernel("", _layer.op_type, versions, partial(_recurrent, layer=_layer))

@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from functools import partial
 from string import Template
 
-from onnx import TensorProto
+import numpy as np
+from onnx import TensorProto, helper
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, c_type
+from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, HALF_TYPES, c_type
 from fnnx.extras.compilers.c.onnx.emit import scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
@@ -24,18 +26,19 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     expand,
     pointwise,
 )
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # Revision 1 of the older activations carried the legacy `consumed_inputs` attribute; the
 # revisions listed after the first are the ones that only widened type constraints.
-_RELU_VERSIONS = (6, 13, 14)
-_SIGMOID_VERSIONS = (6, 13)
-_LEAKY_RELU_VERSIONS = (6, 16)
-# PRelu-7 replaced the legacy broadcast attributes with numpy-style broadcasting of `slope`.
-_PRELU_VERSIONS = (7, 9, 16)
-_ELU_VERSIONS = (6, 22)
-_SELU_VERSIONS = (6, 22)
-_CELU_VERSIONS = (12,)
-_HARD_SIGMOID_VERSIONS = (6, 22)
+_RELU_VERSIONS = (1, 6, 13, 14)
+_SIGMOID_VERSIONS = (1, 6, 13)
+_LEAKY_RELU_VERSIONS = (1, 6, 16)
+# PRelu up to revision 6 uses one slope per channel, later revisions use trailing dimensions.
+_PRELU_VERSIONS = (1, 6, 7, 9, 16)
+_ELU_VERSIONS = (1, 6, 22)
+_SELU_VERSIONS = (1, 6, 22)
+_CELU_VERSIONS = (12, 28)
+_HARD_SIGMOID_VERSIONS = (1, 6, 22)
 _SOFTPLUS_VERSIONS = (1, 22)
 _SOFTSIGN_VERSIONS = (1, 22)
 _SHRINK_VERSIONS = (9,)
@@ -63,16 +66,11 @@ static $element $name($element x)
 # `$element`, `$zero`, `$one` and `$f` come from the element type; the attribute names are
 # passed to the kernel as parameters, so one kernel serves every node running the op.
 _ATTRIBUTE_ACTIVATIONS: dict[str, tuple[tuple[int, ...], tuple[str, ...], str]] = {
-    "Elu": (
-        _ELU_VERSIONS,
-        ("alpha",),
-        "(x0 > $zero) ? x0 : alpha * (exp$f(x0) - $one)",
-    ),
     "LeakyRelu": (_LEAKY_RELU_VERSIONS, ("alpha",), "(x0 > $zero) ? x0 : x0 * alpha"),
     "Selu": (
         _SELU_VERSIONS,
         ("alpha", "gamma"),
-        "((x0 > $zero) ? x0 : exp$f(x0) * alpha - alpha) * gamma",
+        "((x0 > $zero) ? x0 : expm1$f(x0) * alpha) * gamma",
     ),
     "ThresholdedRelu": (
         _THRESHOLDED_RELU_VERSIONS,
@@ -83,27 +81,30 @@ _ATTRIBUTE_ACTIVATIONS: dict[str, tuple[tuple[int, ...], tuple[str, ...], str]] 
 
 # The same, without attributes.
 _PLAIN_ACTIVATIONS: dict[str, tuple[tuple[int, ...], str]] = {
-    "Softplus": (_SOFTPLUS_VERSIONS, "log$f(exp$f(x0) + $one)"),
+    "Softplus": (
+        _SOFTPLUS_VERSIONS,
+        "(x0 > $zero ? x0 : $zero) + log1p$f(exp$f(-fabs$f(x0)))",
+    ),
     "Softsign": (_SOFTSIGN_VERSIONS, "x0 / (fabs$f(x0) + $one)"),
 }
 
 
 def _relu(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
-    # The spec is `max(0, x)`, evaluated as numpy's `maximum`: NaN propagates and -0 comes
-    # out as +0, both of which a plain `value > 0 ? value : 0` would get wrong.
-    guard = (
-        "x0 > $zero || isnan(x0)" if result.elem_type in FLOAT_TYPES else "x0 > $zero"
-    )
+    # numpy keeps negative zero only for float16 in maximum(x, 0).
+    guard = "x0 >= $zero" if result.elem_type == TensorProto.FLOAT16 else "x0 > $zero"
+    if result.elem_type in FLOAT_TYPES | HALF_TYPES:
+        guard += " || isnan(x0)"
     return pointwise(context, f"({guard}) ? x0 : $zero")
 
 
 def _sigmoid(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
-    name = f"{context.prefix}_sigmoid_{c_type(result.elem_type)}"
+    compute = TensorProto.FLOAT if result.elem_type in HALF_TYPES else result.elem_type
+    name = f"{context.prefix}_sigmoid_{c_type(compute)}"
     helper = CFunction(
         name,
-        expand(_SIGMOID_TEMPLATE.safe_substitute(name=name), result.elem_type),
+        expand(_SIGMOID_TEMPLATE.safe_substitute(name=name), compute),
     )
     return pointwise(context, f"{name}(x0)", helpers=(helper,))
 
@@ -122,27 +123,52 @@ def _attribute_activation(
     )
 
 
-def _prelu(context: NodeContext) -> NodeEmission:
-    result = context.require_output(0)
-    return elementwise(
+def _elu(context: NodeContext) -> NodeEmission:
+    elem_type = context.require_output(0).elem_type
+    alpha = context.float_attribute("alpha")
+    compute = elem_type
+    if elem_type in HALF_TYPES:
+        dtype = helper.tensor_dtype_to_np_dtype(elem_type)
+        alpha = float(np.asarray(alpha, dtype=dtype))
+        compute = TensorProto.FLOAT
+
+    conversions = Conversions(context.prefix)
+    argument = "x0"
+    if context.node.op_type == "Celu":
+        if not math.isfinite(alpha) or alpha == 0.0:
+            raise CompileError(
+                f"Node `{context.label}`: Celu needs a finite nonzero alpha."
+            )
+        argument = "x0 / alpha"
+        if elem_type in HALF_TYPES:
+            argument = conversions.rounded(elem_type, argument)
+    value = f"expm1$f({argument})"
+    if elem_type in HALF_TYPES:
+        value = conversions.rounded(elem_type, value)
+    # alpha * expm1(x / alpha) has the sign of x for either sign of alpha.
+    # Bypass the exponential on positive inputs to avoid spurious overflow.
+    return pointwise(
         context,
-        expression=expand("(x0 > $zero) ? x0 : x0 * x1", result.elem_type),
-        operands=(context.require_input(0), context.require_input(1)),
-        result=result,
+        f"x0 >= $zero ? x0 : alpha * {value}",
+        scalars=(Scalar("alpha", compute, alpha),),
+        helpers=conversions.helpers,
     )
 
 
-def _celu(context: NodeContext) -> NodeEmission:
-    """Celu: `max(0, x) + min(0, alpha * (exp(x / alpha) - 1))`, as ONNX defines it."""
+def _prelu(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
-    largest = combiner(context, result.elem_type, largest=True)
-    smallest = combiner(context, result.elem_type, largest=False)
-    return pointwise(
+    source, slope = context.require_input(0), context.require_input(1)
+    if context.since_version <= 6 and slope.elem_count != 1:
+        if len(source.shape) < 2 or slope.shape != (source.shape[1],):
+            raise CompileError(
+                f"Node `{context.label}`: expected a scalar or one slope per channel."
+            )
+        slope = replace(slope, shape=slope.shape + (1,) * (len(source.shape) - 2))
+    return elementwise(
         context,
-        f"{largest.name}($zero, x0) + "
-        f"{smallest.name}($zero, alpha * (exp$f(x0 / alpha) - $one))",
-        scalars=(Scalar("alpha", result.elem_type, context.float_attribute("alpha")),),
-        helpers=(largest, smallest),
+        expression=expand("(x0 > $zero) ? x0 : x0 * x1", result.elem_type),
+        operands=(source, slope),
+        result=result,
     )
 
 
@@ -223,7 +249,8 @@ for _op_type, (_versions, _template) in _PLAIN_ACTIVATIONS.items():
 register_kernel("", "Relu", _RELU_VERSIONS, _relu)
 register_kernel("", "Sigmoid", _SIGMOID_VERSIONS, _sigmoid)
 register_kernel("", "PRelu", _PRELU_VERSIONS, _prelu)
-register_kernel("", "Celu", _CELU_VERSIONS, _celu)
+register_kernel("", "Elu", _ELU_VERSIONS, _elu)
+register_kernel("", "Celu", _CELU_VERSIONS, _elu)
 register_kernel("", "HardSigmoid", _HARD_SIGMOID_VERSIONS, _hard_sigmoid)
 register_kernel("", "Gelu", _GELU_VERSIONS, _gelu)
 register_kernel("", "Shrink", _SHRINK_VERSIONS, _shrink)

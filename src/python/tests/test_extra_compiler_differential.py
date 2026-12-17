@@ -1,9 +1,7 @@
-"""Differential sweep: every registered kernel against the ONNX reference evaluator.
+"""Differential sweep of registered kernels.
 
-The backend corpus is example-based. It does not cover every attribute combination, every
-dtype a schema allows, or the numerical edges, so this suite generates single-node models
-systematically and takes every expected value from `onnx.reference.ReferenceEvaluator` --
-the executable form of the spec. Nothing here decides what an op should compute.
+Tensor cases use the ONNX reference evaluator or an explicit alternate oracle.
+Sampling uses controlled caller draws. Map cases check packing order directly.
 
 **Oracle validity.** The evaluator carries a versioned implementation class only for the
 revisions whose semantics it distinguishes; to every other opset it silently applies the
@@ -27,6 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cache, partial
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -47,6 +46,7 @@ from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
 from fnnx.extras.compilers.c.onnx.dtypes import (  # noqa: E402
     C_TYPES,
     FLOAT_TYPES,
+    HALF_TYPES,
     UNSIGNED_TYPES,
     c_type,
     element_size,
@@ -168,12 +168,15 @@ class Variant:
     label: str
     shapes: tuple[tuple[int, ...] | None, ...]
     attributes: Mapping[str, Any] = field(default_factory=dict)
-    values: Mapping[int, float | Sequence[float]] = field(default_factory=dict)
+    values: Mapping[int, float | Sequence[float] | Sequence[str]] = field(
+        default_factory=dict
+    )
     domains: Mapping[int, Domain] = field(default_factory=dict)
     operand_types: Mapping[int, int] = field(default_factory=dict)
     versions: tuple[int, ...] | None = None
     elem_types: tuple[int, ...] | None = None
     outputs: int = 1
+    output_shape: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -189,8 +192,8 @@ class Sweep:
     `equivalent_model` builds what the oracle is run on instead, for an op ONNX defines as
     equal to another one and implements either nowhere or not faithfully; the expected values
     still come from the oracle, on the model ONNX's own specification says computes the same
-    thing. `oracle` replaces the reference evaluator itself, for the one op ONNX ships no
-    reference implementation for at all -- see the MaxRoiPool entry, which is the only user.
+    thing. `oracle` replaces the reference evaluator where ONNX provides no implementation
+    or controlled draws need a mathematical oracle.
     """
 
     kind: Kind
@@ -199,6 +202,7 @@ class Sweep:
     type_operand: int = 0
     operand_types: Mapping[int, int] = field(default_factory=dict)
     constant_operands: tuple[int, ...] = ()
+    storage_types: frozenset[int] = frozenset()
     equivalent_model: Callable[[Case], ModelProto] | None = None
     oracle: Callable[[ModelProto, Mapping[str, Any]], list[Any]] | None = None
 
@@ -285,22 +289,49 @@ _DROPOUT_VARIANTS = (
     Variant("ratio", ((4, 8), ()), values={1: 0.75}),
     Variant("ratio_zero", ((4, 8), ()), values={1: 0.0}),
     Variant("ratio_nan", ((4, 8), ()), values={1: float("nan")}),
+    Variant(
+        "seeded_mask",
+        ((3, 5, 23), (), ()),
+        {"seed": 197},
+        values={1: 0.375, 2: 1.0},
+        operand_types={2: TensorProto.BOOL},
+        outputs=2,
+    ),
+    Variant(
+        "training_zero_ratio",
+        ((4, 8), (), ()),
+        values={1: 0.0, 2: 1.0},
+        operand_types={2: TensorProto.BOOL},
+        outputs=2,
+    ),
 )
 
-# ONNX defines Mod's fmod=0 for the integer families only, so the floored formula is swept
-# there alone; the broadcasting it shares with fmod=1 is covered by the shape family above.
+# Mod-28 also defines floored remainders for floating-point inputs.
 _INTEGER_TYPES = tuple(
     elem_type
     for elem_type in sorted(C_TYPES)
     if elem_type not in FLOAT_TYPES and elem_type != TensorProto.BOOL
 )
-_MOD_VARIANTS = tuple(
-    replace(variant, label=f"{variant.label}_fmod", attributes={"fmod": 1})
-    for variant in _BROADCAST_VARIANTS
-) + tuple(
-    replace(variant, label=f"{variant.label}_floored", elem_types=_INTEGER_TYPES)
-    for variant in _BROADCAST_VARIANTS
-    if variant.label in ("wide", "trailing_axis")
+_MOD_VARIANTS = (
+    tuple(
+        replace(variant, label=f"{variant.label}_fmod", attributes={"fmod": 1})
+        for variant in _BROADCAST_VARIANTS
+    )
+    + tuple(
+        replace(variant, label=f"{variant.label}_floored", elem_types=_INTEGER_TYPES)
+        for variant in _BROADCAST_VARIANTS
+        if variant.label in ("wide", "trailing_axis")
+    )
+    + tuple(
+        replace(
+            variant,
+            label=f"{variant.label}_floored",
+            elem_types=tuple(sorted(FLOAT_TYPES)),
+            versions=(28,),
+        )
+        for variant in _BROADCAST_VARIANTS
+        if variant.label in ("wide", "trailing_axis")
+    )
 )
 
 # BitShift's direction is a required attribute, so every shape carries one of the two.
@@ -367,6 +398,11 @@ def _cast_variants() -> tuple[Variant, ...]:
         for label, shape in (("matrix", (2, 3)), ("rank_0", ()), ("empty", (0, 3)))
     ]
     return tuple(variants)
+
+
+def _cast_oracle_model(case: Case) -> ModelProto:
+    # The evaluator expects the numeric dtype even for the old string form.
+    return _model(replace(case, version=max(6, case.version)))
 
 
 def _bitcast_variants() -> tuple[Variant, ...]:
@@ -920,7 +956,7 @@ _DEFORM_CONV_VARIANTS = (
 # QuantizeLinear the reference evaluator implements is revision 21, which refuses a node
 # carrying the attribute outright, so there is no oracle for it -- and the compiler refuses
 # it for that reason, which the kernel tests assert.
-_AXIS_VERSIONS = (19, 21, 23, 24, 25)
+_AXIS_VERSIONS = (13, 19, 21, 23, 24, 25)
 _BLOCKED_VERSIONS = (21, 23, 24, 25)
 
 # One scale per slice, a mix of exactly representable ones and ones that are not: a scale of
@@ -972,7 +1008,12 @@ _QUANTIZE_VARIANTS = (
         elem_types=(TensorProto.UINT8,),
         versions=(10, 23, 24, 25),
     ),
-    Variant("per_axis", ((4, 16), (16,), (16,)), values={1: _PER_AXIS_SCALES}),
+    Variant(
+        "per_axis",
+        ((4, 16), (16,), (16,)),
+        values={1: _PER_AXIS_SCALES},
+        versions=_AXIS_VERSIONS,
+    ),
     Variant(
         "per_axis_first",
         ((16, 4), (16,), (16,)),
@@ -1228,7 +1269,10 @@ _AVERAGE_POOL_VARIANTS = (
     Variant("spatial_1d_strided", ((2, 2, 7),), {"kernel_shape": [3], "strides": [2]}),
     Variant("spatial_1d_padded", ((2, 2, 7),), {"kernel_shape": [3], "pads": [2, 1]}),
     Variant(
-        "spatial_1d_dilated", ((2, 2, 7),), {"kernel_shape": [3], "dilations": [2]}
+        "spatial_1d_dilated",
+        ((2, 2, 7),),
+        {"kernel_shape": [3], "dilations": [2]},
+        versions=(19, 22),
     ),
     Variant("spatial_2d", ((2, 3, 5, 4),), {"kernel_shape": [3, 2]}),
     Variant("pads", ((2, 3, 5, 4),), {"kernel_shape": [3, 2], "pads": [1, 1, 1, 1]}),
@@ -1239,7 +1283,10 @@ _AVERAGE_POOL_VARIANTS = (
     ),
     Variant("strides", ((2, 3, 5, 4),), {"kernel_shape": [3, 2], "strides": [2, 2]}),
     Variant(
-        "dilations", ((2, 3, 5, 4),), {"kernel_shape": [3, 2], "dilations": [2, 1]}
+        "dilations",
+        ((2, 3, 5, 4),),
+        {"kernel_shape": [3, 2], "dilations": [2, 1]},
+        versions=(19, 22),
     ),
     Variant(
         "strided_dilated_padded",
@@ -1250,6 +1297,7 @@ _AVERAGE_POOL_VARIANTS = (
             "dilations": [1, 2],
             "pads": [1, 2, 0, 1],
         },
+        versions=(19, 22),
     ),
     # The padded positions counted, and not: the only thing that tells the two apart is a
     # window the padding reaches into, so every one of these pads.
@@ -1279,6 +1327,7 @@ _AVERAGE_POOL_VARIANTS = (
         "ceil_mode",
         ((1, 1, 4, 4),),
         {"kernel_shape": [3, 3], "strides": [2, 2], "ceil_mode": 1},
+        versions=(10, 11, 19, 22),
     ),
     Variant(
         "ceil_mode_dilated",
@@ -1289,6 +1338,7 @@ _AVERAGE_POOL_VARIANTS = (
             "dilations": [2, 2],
             "ceil_mode": 1,
         },
+        versions=(19, 22),
     ),
     # The position ONNX drops again: rounding up puts the last window's own start beyond the
     # padding, where it would cover nothing but pad.
@@ -1302,6 +1352,7 @@ _AVERAGE_POOL_VARIANTS = (
             "ceil_mode": 1,
             "count_include_pad": 1,
         },
+        versions=(10, 11, 19, 22),
     ),
     Variant("unit_window", ((2, 3, 5, 4),), {"kernel_shape": [1, 1]}),
     Variant("spatial_3d", ((1, 2, 4, 3, 3),), {"kernel_shape": [2, 2, 2]}),
@@ -1678,6 +1729,7 @@ _NON_BOOL_TYPES = tuple(
 # the family at 18, with ReduceMax and ReduceMin picking up the int8 families at 12 and the
 # boolean ones at 20.
 _REDUCTION_VERSIONS = ((1, 11, 13), (18,))
+_LOG_REDUCTION_VERSIONS = ((1, 11, 13), (18, 28))
 _SUM_VERSIONS = ((1, 11), (13,))
 _EXTREMUM_VERSIONS = ((1, 11, 12, 13), (18, 20))
 
@@ -2281,6 +2333,53 @@ _TRANSPOSE_VARIANTS = _typed_at(
     "perm_2_0_1",
 )
 
+
+_IMAGE_PIXELS = bytes((83 * i + 19) % 256 for i in range(5 * 3 * 3))
+_IMAGE_PPM = b"P6\n5 3\n255\n" + _IMAGE_PIXELS
+
+
+def _activation_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    node = model.graph.node[0]
+    x = feeds[node.input[0]]
+    (output,) = ReferenceEvaluator(model).run(None, dict(feeds))
+    if node.op_type == "Softplus":
+        # Old log(1 + exp(x)) can overflow despite a finite result.
+        overflow = np.isfinite(x) & np.isinf(output)
+        stable = np.logaddexp(np.longdouble(0), x.astype(np.longdouble))
+        return [np.where(overflow, stable.astype(x.dtype), output)]
+
+    # exp(x) - 1 in older evaluators can cancel negative inputs to +0.
+    # Preserve the evaluator on every unaffected element and revision.
+    lost_sign = np.signbit(x) & (output == 0) & ~np.signbit(output)
+    if not np.any(lost_sign):
+        return [output]
+    schema = get_schema(node.op_type, model.opset_import[0].version)
+    attrs = {key: attr.default_value.f for key, attr in schema.attributes.items()}
+    attrs.update({a.name: a.f for a in node.attribute})
+    alpha = attrs["alpha"]
+    divisor = alpha if node.op_type == "Celu" else 1.0
+    stable = (
+        alpha * np.expm1(x.astype(np.longdouble) / divisor) * attrs.get("gamma", 1.0)
+    )
+    return [np.where(lost_sign, stable.astype(x.dtype), output)]
+
+
+def _image_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    if find_spec("PIL") is not None:
+        return list(ReferenceEvaluator(model).run(None, dict(feeds)))
+    # Pillow is optional. The input is a lossless encoding of known RGB pixels.
+    pixels = np.frombuffer(_IMAGE_PIXELS, np.uint8).reshape(3, 5, 3)
+    mode = helper.get_attribute_value(model.graph.node[0].attribute[0])
+    return [pixels if mode == b"RGB" else pixels[:, :, ::-1]]
+
+
+def _string_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    # Both np.char.add on scalars and StringNormalizer can return Unicode.
+    # Preserve its value and shape in the object storage declared by ONNX.
+    (output,) = ReferenceEvaluator(model).run(None, dict(feeds))
+    return [np.asarray(output, dtype=object)]
+
+
 _CONCAT_VARIANTS = _typed_at(
     (
         Variant("wide", ((4, 8), (4, 8), (4, 8)), {"axis": 0}),
@@ -2659,14 +2758,36 @@ _PAD_VARIANTS = _typed_at(
             Variant(
                 f"attribute_{mode}",
                 ((2, 3, 4),),
-                {"pads": [1, 0, 2, 1, 2, 0], "value": 2.5, "mode": mode},
-                versions=(2,),
+                {attribute: [1, 0, 2, 1, 2, 0], "value": 2.5, "mode": mode},
+                versions=(revision,),
             )
+            for revision, attribute in ((1, "paddings"), (2, "pads"))
             for mode in _PAD_ATTRIBUTE_MODES
         ),
     ),
     "wide",
 )
+
+_RANGE_VARIANTS = (
+    Variant("ascending", ((), (), ()), values={0: -9, 1: 7, 2: 3}, output_shape=(6,)),
+    Variant(
+        "descending", ((), (), ()), values={0: 12, 1: -3, 2: -5}, output_shape=(3,)
+    ),
+    Variant("empty", ((), (), ()), values={0: 2, 1: 8, 2: -1}, output_shape=(0,)),
+    *(
+        Variant(
+            f"stash_{numpy_dtype_name(stash)}",
+            ((), (), ()),
+            {"stash_type": stash},
+            values={0: 4096, 1: 4128, 2: 0.5},
+            versions=(27,),
+            elem_types=tuple(sorted(HALF_TYPES)),
+            output_shape=(64,),
+        )
+        for stash in sorted(FLOAT_TYPES)
+    ),
+)
+
 
 # OneHot's depth is the extent of the axis it inserts, so it is an initializer; the two
 # values it selects between are parameters, pinned for the reason Clip's bounds are — and
@@ -2674,6 +2795,23 @@ _PAD_VARIANTS = _typed_at(
 # rather than by selecting, which is the same value for every pair but an infinite one and no
 # value at all for a boolean one, where numpy refuses to subtract. ONNX's own shape inference
 # refuses indices of rank 0, so the smallest case here is rank 1.
+def _one_hot_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    node = model.graph.node[0]
+    indices = feeds[node.input[0]]
+    if not np.issubdtype(indices.dtype, np.floating):
+        return list(ReferenceEvaluator(model).run(None, dict(feeds)))
+    # The reference evaluator omits the schema's cast of floating indices.
+    depth = int(numpy_helper.to_array(model.graph.initializer[0]).item())
+    result = indices.astype(np.int64)
+    if model.opset_import[0].version >= 11:
+        result = np.where(result < 0, result + depth, result)
+    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    axis = int(attrs.get("axis", -1))
+    off, on = feeds[node.input[2]]
+    values = np.where(result[..., None] == np.arange(depth), on, off)
+    return [np.moveaxis(values, -1, axis)]
+
+
 _ONE_HOT_VALUES = (2, 7)
 _ONE_HOT_VARIANTS = _typed_at(
     (
@@ -2716,8 +2854,7 @@ _ONE_HOT_VARIANTS = _typed_at(
             ((0, 3), (), (2,)),
             values={0: (), 1: 4, 2: _ONE_HOT_VALUES},
         ),
-        # ONNX types the indices and the depth as any numeric tensor, and folds an index into
-        # the depth whichever it is: a fractional one then matches no position at all.
+        # Non-integer indices convert to int64 before the range check.
         Variant(
             "float_indices",
             ((4,), (), (2,)),
@@ -3041,6 +3178,16 @@ _GRU_VARIANTS = (
     ),
 )
 
+
+def _rnn_oracle_model(case: Case) -> ModelProto:
+    # Earlier evaluators read the missing layout of RNN-7 as batch-major.
+    if case.version < 14 and onnx.defs.onnx_opset_version() < 28:
+        model = _model(replace(case, version=14))
+        model.graph.node[0].attribute.append(helper.make_attribute("layout", 0))
+        return model
+    return _model(case)
+
+
 _RNN_HIDDEN = 5
 
 _rnn_shapes = partial(_recurrent_shapes, gates=1, hidden=_RNN_HIDDEN)
@@ -3091,6 +3238,7 @@ _RNN_VARIANTS = (
         "batchwise",
         ((3, 1, 4), (1, _RNN_HIDDEN, 4), (1, _RNN_HIDDEN, _RNN_HIDDEN)),
         {**_RNN_ATTRIBUTES, "layout": 1},
+        versions=(14, 22),
         outputs=2,
     ),
 )
@@ -3420,7 +3568,15 @@ _SPACE_TO_DEPTH_VARIANTS = _typed_at(
             ("empty_channels", (2, 0, 6, 4), 2),
         )
     )
-    + (Variant("typed", ((2, 2, 6, 4),), {"blocksize": 2}),),
+    + (
+        Variant("typed", ((2, 2, 6, 4),), {"blocksize": 2}),
+        Variant(
+            "channel_first",
+            ((2, 3, 6, 4),),
+            {"blocksize": 2, "mode": "CRD"},
+            versions=(28,),
+        ),
+    ),
     "typed",
 )
 
@@ -3678,7 +3834,9 @@ def _onnxruntime_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[An
 
 def _at_the_oracle_opset(case: Case) -> ModelProto:
     """The case's node at the newest opset its oracle implements it at."""
-    return _model(replace(case, version=_MAX_ROI_POOL_ORACLE_VERSION))
+    model = _model(replace(case, version=_MAX_ROI_POOL_ORACLE_VERSION))
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
+    return model
 
 
 # --------------------------------------------------------------------------------------
@@ -3872,9 +4030,7 @@ _TENSOR_SCATTER_VARIANTS = _typed_at(
             (_TENSOR_SCATTER_CACHE, (2, 1, 1, 5), (2,)),
             values={2: (3, 0)},
         ),
-        # A batch wider than the axis the mode wraps against: ONNX takes the whole cache
-        # coordinate modulo the capacity, so the sample being written wraps along with the
-        # position inside it.
+        # A batch wider than the axis must still keep all samples distinct.
         Variant(
             "batch_wraps",
             ((5, 3, 1), (5, 1, 1), (5,)),
@@ -3885,6 +4041,29 @@ _TENSOR_SCATTER_VARIANTS = _typed_at(
     ),
     "wide",
 )
+
+
+def _tensor_scatter_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    node = model.graph.node[0]
+    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    cache, update = (feeds[n] for n in node.input[:2])
+    axis = int(attrs.get("axis", -2)) % cache.ndim
+    capacity = cache.shape[axis]
+    if attrs.get("mode") != b"circular" or max(cache.shape[:axis]) <= capacity:
+        return list(ReferenceEvaluator(model).run(None, dict(feeds)))
+    # ONNX 1.22 wraps every coordinate. The corrected definition only wraps sequence positions.
+    result = cache.copy()
+    writes = (
+        feeds[node.input[2]]
+        if len(node.input) > 2 and node.input[2]
+        else np.zeros(cache.shape[0])
+    )
+    for i, offset in enumerate(writes):
+        positions = (int(offset) + np.arange(update.shape[axis])) % capacity
+        np.moveaxis(result[i], axis - 1, 0)[positions] = np.moveaxis(
+            update[i], axis - 1, 0
+        )
+    return [result]
 
 
 def _with_attributes(
@@ -4005,9 +4184,46 @@ _ATTENTION_ATTRIBUTE_VARIANTS = (
     ),
 )
 
+
+def _attention_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    """Apply ONNX 1.23 masking errata independently of older evaluators."""
+    node = model.graph.node[0]
+    q, k, v = (feeds[name] for name in node.input[:3])
+    mask = feeds.get(node.input[3]) if len(node.input) > 3 else None
+    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    causal = bool(attrs.get("is_causal"))
+    if mask is None or not (
+        causal or mask.dtype == np.bool_ or np.isneginf(mask).any()
+    ):
+        return list(ReferenceEvaluator(model).run(None, dict(feeds)))
+
+    # These variants isolate mask composition on rank-4 inputs.
+    assert q.ndim == 4 and len(node.output) == 1 and set(attrs) <= {"is_causal"}
+    past = 0
+    if len(node.input) > 4 and node.input[4]:
+        past = feeds[node.input[4]].shape[2]
+        k = np.concatenate((feeds[node.input[4]], k), axis=2)
+        v = np.concatenate((feeds[node.input[5]], v), axis=2)
+    query_rows = np.arange(q.shape[2])[:, None]
+    keys = np.arange(k.shape[2])
+    bias = np.where(mask, 0.0, -np.inf) if mask.dtype == np.bool_ else mask
+    frontier = query_rows + past
+    if len(node.input) > 6 and node.input[6]:
+        valid = feeds[node.input[6]][:, None, None, None]
+        bias = np.where(keys < valid, bias, -np.inf)
+        frontier = query_rows + valid - q.shape[2]
+    if causal:
+        bias = np.where(keys <= frontier, bias, -np.inf)
+    scores = q @ k.swapaxes(-1, -2) / np.sqrt(q.shape[3]) + bias
+    empty = np.all(np.isneginf(bias), axis=-1, keepdims=True)
+    scores = np.where(empty, 0.0, scores)
+    exps = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    weights = np.where(empty, 0.0, exps / exps.sum(axis=-1, keepdims=True))
+    return [(weights @ v).astype(q.dtype)]
+
+
 # The mask families. A mask shorter than the key axis is padded out with -inf rather than
-# broadcast, and every axis before that one broadcasts; a boolean mask is a different
-# expression again, and a different one under `is_causal` than without it.
+# broadcast, and every axis before that one broadcasts. Boolean True allows an entry.
 _ATTENTION_MASK_VARIANTS = (
     Variant("mask_2d", (*_attention_4d(), (_ATTENTION_Q, _ATTENTION_KV))),
     Variant("mask_padded", (*_attention_4d(), (_ATTENTION_Q, 2))),
@@ -4045,18 +4261,13 @@ _ATTENTION_MASK_VARIANTS = (
         ),
         operand_types={3: TensorProto.BOOL},
     ),
-    # A True entry becomes `0 * -inf` here, which is the NaN that poisons its whole row.
     Variant(
         "mask_bool_causal",
         (*_attention_4d(), (_ATTENTION_Q, _ATTENTION_KV)),
         {"is_causal": 1},
         operand_types={3: TensorProto.BOOL},
     ),
-    # The reference adds the causal triangle *into* the mask before broadcasting it, so a
-    # mask carrying one row on the query axis — the padding mask a decoder passes alongside
-    # `is_causal` — takes the triangle's first row for every query position rather than one
-    # row each. Every rank that can carry a singleton there is swept, since which axis the
-    # 1 sits on is what the addressing has to read it off.
+    # Broadcasting a single mask row must not collapse the causal frontier.
     Variant(
         "mask_causal_one_row_2d",
         (*_attention_4d(), (1, _ATTENTION_KV)),
@@ -5261,7 +5472,7 @@ def _regressor_variants() -> tuple[Variant, ...]:
             elem_types=_FLOAT_ONLY,
         )
         for label, shape, attributes in (
-            *((label, shape, {}) for label, shape in _LEGACY_SHAPES[1:]),
+            *((label, shape, dict[str, Any]()) for label, shape in _LEGACY_SHAPES[1:]),
             ("sum", (4, 3), {"aggregate_function": "SUM"}),
             ("average", (4, 3), {"aggregate_function": "AVERAGE"}),
             ("minimum", (4, 3), {"aggregate_function": "MIN"}),
@@ -5348,7 +5559,7 @@ def _classifier_variants() -> tuple[Variant, ...]:
             outputs=2,
         )
         for label, shape, attributes in (
-            *((label, shape, {}) for label, shape in _LEGACY_SHAPES[1:]),
+            *((label, shape, dict[str, Any]()) for label, shape in _LEGACY_SHAPES[1:]),
             ("softmax", (4, 3), {"post_transform": "SOFTMAX"}),
             ("logistic", (4, 3), {"post_transform": "LOGISTIC"}),
             ("softmax_zero", (4, 3), {"post_transform": "SOFTMAX_ZERO"}),
@@ -5423,7 +5634,7 @@ def _tree_ensemble_variants() -> tuple[Variant, ...]:
         ("forest", _FOREST, 2),
         ("membership", _MEMBERSHIP, 2),
     ]
-    aggregations = (
+    aggregations: tuple[tuple[str, tuple[int, ...], dict[str, int]], ...] = (
         # Wider than the special-value list, so every float edge reaches the features.
         ("wide", (5, 3), {}),
         ("average", (4, 3), {"aggregate_function": 0}),
@@ -5807,9 +6018,177 @@ def _as_float_predictor(case: Case) -> ModelProto:
     return _cast_inputs_to_float(_as_transformed_scores(case))
 
 
+def _optimizer_variants(op: str) -> tuple[Variant, ...]:
+    width = 4 if op == "Adam" else 3
+    settings: dict[str, dict[str, float | str]] = {
+        "Momentum": {
+            "mode": "standard",
+            "alpha": 0.75,
+            "beta": 0.3,
+            "norm_coefficient": 0.125,
+        },
+        "Adam": {
+            "alpha": 0.75,
+            "beta": 0.98,
+            "epsilon": 0.01,
+            "norm_coefficient_post": 0.02,
+        },
+        "Adagrad": {"epsilon": 0.01, "decay_factor": 0.03},
+    }
+    variants = []
+    for step, shapes in [(0, ((4, 8),)), (7, ((4, 8),)), (5, ((4, 8), (3, 5)))]:
+        attrs = settings[op].copy()
+        if op == "Momentum" and step == 7:
+            attrs["mode"] = "nesterov"
+        if op != "Momentum" and step == 0:
+            attrs.clear()
+        # ONNX 1.22 promotes single-parameter bias-corrected Adam to float64
+        # and casts every multi-parameter Adam result to float32.
+        types = None
+        if op == "Adam" and step:
+            types = (TensorProto.FLOAT,) if len(shapes) > 1 else (TensorProto.DOUBLE,)
+        domains = {}
+        if op != "Momentum":
+            domains = {
+                2 + (width - 1) * len(shapes) + i: Domain.NONNEGATIVE
+                for i in range(len(shapes))
+            }
+        variants.append(
+            Variant(
+                f"step_{step}",
+                ((), (), *(shapes * width)),
+                attributes=attrs,
+                values={0: 0.125, 1: step},
+                operand_types={1: TensorProto.INT64},
+                outputs=(width - 1) * len(shapes),
+                elem_types=types,
+                domains=domains,
+            )
+        )
+    return tuple(variants)
+
+
+def _category_model_for_runtime(case: Case) -> ModelProto:
+    # Without a standard import Runtime assumes the newest installed opset,
+    # even though this graph uses only the ML domain.
+    model = _importing_standard_ops(_model(case))
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
+    return model
+
+
+# A controlled draw makes the mapping testable without fixing a PRNG algorithm.
+_SAMPLE = 0.375
+
+
+def _sample_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    (node,) = model.graph.node
+    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    if node.op_type == "Bernoulli":
+        x = feeds["in0"]
+        return [(x > _SAMPLE).astype(x.dtype)]
+    if node.op_type == "Multinomial":
+        weights = np.exp(feeds["in0"].astype(np.float64))
+        cdf = weights.cumsum(axis=1) / weights.sum(axis=1, keepdims=True)
+        choices = (cdf <= _SAMPLE).sum(axis=1, keepdims=True, dtype=np.int64)
+        return [np.repeat(choices, attrs["sample_size"], axis=1)]
+    shape = attrs["shape"] if "shape" in attrs else feeds["in0"].shape
+    if node.op_type.startswith("RandomNormal"):
+        assert attrs["scale"] == 0
+        value = attrs["mean"]
+    else:
+        value = attrs["low"] + _SAMPLE * (attrs["high"] - attrs["low"])
+    return [np.full(shape, value, dtype=numpy_dtype_name(attrs["dtype"]))]
+
+
+def _random_sweep(distribution: str, like: bool) -> Sweep:
+    params: dict[str, Any] = (
+        {"mean": -2.5, "scale": 0.0}
+        if distribution == "Normal"
+        else {"low": -1.0, "high": 3.0}
+    )
+    shape = (4, 8)
+    if like:
+        params["dtype"] = TensorProto.FLOAT
+    else:
+        params["shape"] = shape
+    return Sweep(
+        Kind.POINTWISE,
+        (Variant("controlled", (shape,) if like else (), params),),
+        oracle=_sample_outputs,
+    )
+
+
 SWEEP: dict[tuple[str, str], Sweep] = {
+    (ML_DOMAIN, "CategoryMapper"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant(
+                "to_strings",
+                ((2, 2),),
+                {
+                    "cats_int64s": [5, -3],
+                    "cats_strings": ["red", "blue"],
+                    "default_string": "other",
+                },
+                values={0: (5, -3, 10, 5)},
+                elem_types=(TensorProto.INT64,),
+            ),
+            Variant(
+                "to_numbers",
+                ((2, 2),),
+                {
+                    "cats_int64s": [5, -3],
+                    "cats_strings": ["red", "blue"],
+                    "default_int64": 42,
+                },
+                values={0: ("blue", "red", "unknown", "blue")},
+                elem_types=(TensorProto.STRING,),
+            ),
+        ),
+        storage_types=frozenset({TensorProto.STRING}),
+        equivalent_model=_category_model_for_runtime,
+        oracle=_onnxruntime_outputs,
+    ),
     **{
-        ("", op_type): Sweep(Kind.POINTWISE, _UNARY_VARIANTS)
+        ("", f"Random{distribution}{suffix}"): _random_sweep(distribution, bool(suffix))
+        for distribution in ("Uniform", "Normal")
+        for suffix in ("", "Like")
+    },
+    ("", "Bernoulli"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant(
+                "threshold", ((2, 3),), values={0: (0.0, 0.25, 0.375, 0.5, 0.875, 1.0)}
+            ),
+        ),
+        oracle=_sample_outputs,
+    ),
+    ("", "Multinomial"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant(
+                "rows",
+                ((3, 4),),
+                {"sample_size": 3, "dtype": TensorProto.INT64},
+                values={
+                    0: (0.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, -2.0, 0.0, 0.0, 2.0)
+                },
+            ),
+        ),
+        oracle=_sample_outputs,
+    ),
+    **{
+        ("ai.onnx.preview.training", op): Sweep(
+            Kind.POINTWISE, _optimizer_variants(op), type_operand=2
+        )
+        for op in ("Adagrad", "Adam", "Momentum")
+    },
+    **{
+        ("", op_type): Sweep(
+            Kind.POINTWISE,
+            _UNARY_VARIANTS,
+            oracle=_activation_outputs if op_type == "Softplus" else None,
+        )
         for op_type in _POINTWISE_UNARY_OPS
     },
     # The reference divides into a 0-d output array, which numpy refuses outright, so a
@@ -5838,14 +6217,22 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     },
     **{
         ("", op_type): Sweep(
-            Kind.POINTWISE, _with_attributes(_UNARY_VARIANTS, combinations)
+            Kind.POINTWISE,
+            _with_attributes(_UNARY_VARIANTS, combinations),
+            oracle=_activation_outputs if op_type in {"Celu", "Elu", "Selu"} else None,
         )
         for op_type, combinations in _ACTIVATION_ATTRIBUTES.items()
     },
     # Comparisons and boolean logic: nothing they compute can leave a dtype's range, so
     # every operand sweeps its extremes.
     **{
-        ("", op_type): Sweep(Kind.POINTWISE, _BROADCAST_VARIANTS)
+        ("", op_type): Sweep(
+            Kind.POINTWISE,
+            _BROADCAST_VARIANTS,
+            storage_types=frozenset({TensorProto.STRING})
+            if op_type == "Equal"
+            else frozenset(),
+        )
         for op_type in (
             "And",
             "BitwiseAnd",
@@ -5866,7 +6253,9 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     },
     ("", "BitShift"): Sweep(Kind.POINTWISE, _BIT_SHIFT_VARIANTS),
     ("", "BitCast"): Sweep(Kind.POINTWISE, _bitcast_variants()),
-    ("", "Cast"): Sweep(Kind.POINTWISE, _cast_variants()),
+    ("", "Cast"): Sweep(
+        Kind.POINTWISE, _cast_variants(), equivalent_model=_cast_oracle_model
+    ),
     ("", "IsInf"): Sweep(
         Kind.POINTWISE, _with_attributes(_UNARY_VARIANTS, _IS_INF_ATTRIBUTES)
     ),
@@ -5906,6 +6295,23 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         _DFT_VARIANTS,
         operand_types={1: TensorProto.INT64, 2: TensorProto.INT64},
         constant_operands=(1, 2),
+    ),
+    ("", "MelWeightMatrix"): Sweep(
+        Kind.ACCUMULATING,
+        (
+            Variant(
+                "even", ((),) * 5, values={0: 12, 1: 128, 2: 16000, 3: 50, 4: 7600}
+            ),
+            Variant(
+                "odd",
+                ((),) * 5,
+                {"output_datatype": TensorProto.DOUBLE},
+                values={0: 7, 1: 65, 2: 22050, 3: 200, 4: 11000},
+                operand_types={3: TensorProto.DOUBLE, 4: TensorProto.DOUBLE},
+            ),
+        ),
+        operand_types={3: TensorProto.FLOAT, 4: TensorProto.FLOAT},
+        constant_operands=(0, 1),
     ),
     ("", "STFT"): Sweep(
         Kind.ACCUMULATING,
@@ -6012,10 +6418,10 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     # disagrees with ONNX's own type inference. Their integer kernels are emitted the way the
     # op is defined; the sweep stops where the oracle does.
     ("", "ReduceLogSum"): _reduction_sweep(
-        Kind.ACCUMULATING, *_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
+        Kind.ACCUMULATING, *_LOG_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
     ),
     ("", "ReduceLogSumExp"): _reduction_sweep(
-        Kind.ACCUMULATING, *_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
+        Kind.ACCUMULATING, *_LOG_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
     ),
     ("", "ReduceSumSquare"): _reduction_sweep(
         Kind.ACCUMULATING, *_REDUCTION_VERSIONS, elem_types=_FLOAT_ELEM_TYPES
@@ -6035,6 +6441,53 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         for op_type in ("LogSoftmax", "Softmax")
     },
     ("", "Hardmax"): Sweep(Kind.POINTWISE, _ALONG_AXIS_VARIANTS),
+    ("", "NonMaxSuppression"): Sweep(
+        Kind.ACCUMULATING,
+        (
+            Variant(
+                "batches", ((2, 8, 4), (2, 3, 8), (1,), (1,)), values={2: 4, 3: 0.3}
+            ),
+            Variant(
+                "center",
+                ((1, 16, 4), (1, 2, 16), (1,), (1,), (1,)),
+                {"center_point_box": 1},
+                values={2: 6, 3: 0.5, 4: 0.1},
+                domains={0: Domain.NONNEGATIVE},
+            ),
+        ),
+        operand_types={2: TensorProto.INT64},
+    ),
+    ("", "Unique"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant("flatten", ((4, 8),), outputs=4),
+            Variant("slices", ((2, 8, 3),), {"axis": -2}, outputs=4),
+            Variant("stable", ((32,),), {"sorted": 0}, outputs=4),
+            Variant("empty", ((0,),)),
+        ),
+    ),
+    ("", "SplitToSequence"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant("scalar", ((4, 8), ()), {"axis": 1}, values={1: 3}),
+            Variant("vector", ((2, 8, 2), (3,)), {"axis": -2}, values={1: [3, 4, 1]}),
+            Variant("remove_axis", ((4, 8),), {"keepdims": 0}),
+        ),
+        operand_types={1: TensorProto.INT64},
+    ),
+    ("", "NonZero"): Sweep(
+        Kind.POINTWISE,
+        (Variant("matrix", ((4, 8),)), Variant("empty", ((3, 0),))),
+    ),
+    ("", "Compress"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant("flatten", ((4, 8), (32,))),
+            Variant("short_mask", ((2, 4, 3), (3,)), {"axis": 1}),
+            Variant("negative_axis", ((4, 8), (8,)), {"axis": -1}, versions=(11,)),
+        ),
+        operand_types={1: TensorProto.BOOL},
+    ),
     ("", "CumSum"): Sweep(
         Kind.ACCUMULATING,
         _CUMULATIVE_VARIANTS,
@@ -6065,6 +6518,68 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     # goes in and has to come back out unchanged, signed zeros included.
     ("", "Transpose"): Sweep(Kind.POINTWISE, _TRANSPOSE_VARIANTS),
     ("", "Concat"): Sweep(Kind.POINTWISE, _CONCAT_VARIANTS),
+    ("", "StringSplit"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant("whitespace", ((3, 5),), {"maxsplit": 2}, outputs=2),
+            Variant("substring", ((8,),), {"delimiter": "a", "maxsplit": 3}, outputs=2),
+        ),
+        storage_types=frozenset({TensorProto.STRING}),
+    ),
+    ("", "ImageDecoder"): Sweep(
+        Kind.POINTWISE,
+        tuple(
+            Variant(
+                mode,
+                ((len(_IMAGE_PPM),),),
+                {"pixel_format": mode},
+                values={0: tuple(_IMAGE_PPM)},
+                output_shape=(3, 5, 3),
+            )
+            for mode in ("RGB", "BGR")
+        ),
+        oracle=_image_outputs,
+    ),
+    ("", "RegexFullMatch"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant("optional", ((3, 5),), {"pattern": r"(a(.b)?|[0-9.]+|🦊)?"}),
+            Variant("unicode", ((8,),), {"pattern": r"^([^é]|Café){1,2}$"}),
+        ),
+        storage_types=frozenset({TensorProto.STRING}),
+    ),
+    ("", "StringNormalizer"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant(
+                "sensitive",
+                ((4,),),
+                {
+                    "case_change_action": "LOWER",
+                    "stopwords": ["A"],
+                    "is_case_sensitive": 1,
+                },
+                values={0: ["A", "a", "YES", "A"]},
+            ),
+            Variant(
+                "insensitive",
+                ((1, 4),),
+                {"case_change_action": "UPPER", "stopwords": ["a"]},
+                values={0: ["A", "a", "No", "YEs"]},
+            ),
+            Variant(
+                "all_filtered", ((2,),), {"stopwords": ["a"]}, values={0: ["a", "a"]}
+            ),
+        ),
+        storage_types=frozenset({TensorProto.STRING}),
+        oracle=_string_outputs,
+    ),
+    ("", "StringConcat"): Sweep(
+        Kind.POINTWISE,
+        _BROADCAST_VARIANTS,
+        storage_types=frozenset({TensorProto.STRING}),
+        oracle=_string_outputs,
+    ),
     ("", "Flatten"): Sweep(Kind.POINTWISE, _FLATTEN_VARIANTS),
     # The operand describing the result's shape is carried in the model as an initializer:
     # one a graph computes at run time makes the result's shape depend on input data, which
@@ -6133,6 +6648,7 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         Kind.POINTWISE,
         _TENSOR_SCATTER_VARIANTS,
         operand_types={2: TensorProto.INT64},
+        oracle=_tensor_scatter_outputs,
     ),
     ("", "Pad"): Sweep(
         Kind.POINTWISE,
@@ -6140,9 +6656,11 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         operand_types={1: TensorProto.INT64, 3: TensorProto.INT64},
         constant_operands=(1, 3),
     ),
+    ("", "Range"): Sweep(Kind.POINTWISE, _RANGE_VARIANTS, storage_types=HALF_TYPES),
     ("", "OneHot"): Sweep(
         Kind.POINTWISE,
         _ONE_HOT_VARIANTS,
+        oracle=_one_hot_outputs,
         # The output — and so the sweep's element types — is the type of the two values the
         # op selects between; the indices and the depth are typed independently of it.
         type_operand=2,
@@ -6169,7 +6687,10 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         Kind.ACCUMULATING, _GRU_VARIANTS, operand_types={4: TensorProto.INT32}
     ),
     ("", "RNN"): Sweep(
-        Kind.ACCUMULATING, _RNN_VARIANTS, operand_types={4: TensorProto.INT32}
+        Kind.ACCUMULATING,
+        _RNN_VARIANTS,
+        operand_types={4: TensorProto.INT32},
+        equivalent_model=_rnn_oracle_model,
     ),
     # LinearAttention sums a whole key dimension per state cell and per answer, and carries
     # the state forward through every remaining token, so it accumulates for the reason the
@@ -6261,6 +6782,7 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         Kind.ACCUMULATING,
         _ATTENTION_VARIANTS,
         operand_types={6: TensorProto.INT64},
+        oracle=_attention_outputs,
     ),
     # RotaryEmbedding computes two products and one sum per rotated pair, in the order the
     # reference writes them, so the float edges are compared rather than left out: arithmetic,
@@ -6351,6 +6873,104 @@ SWEEP: dict[tuple[str, str], Sweep] = {
 }
 
 
+# The tensor sweep assumes every operand has a shape. Map operands instead
+# exercise a vocabulary order or an integer packing rule, with an absent key.
+class MapCase(NamedTuple):
+    op_type: str
+    key: int
+    value: int
+    output: int
+    form: str = ""
+
+    @property
+    def id(self) -> str:
+        types = "-".join(
+            numpy_dtype_name(t) for t in (self.key, self.value, self.output)
+        )
+        return f"{self.op_type}-{types}-{self.form or 'vocabulary'}"
+
+
+MAP_CASES = (
+    *(
+        MapCase("DictVectorizer", key, value, value)
+        for key in (TensorProto.INT64, TensorProto.STRING)
+        for value in (
+            TensorProto.INT64,
+            TensorProto.STRING,
+            TensorProto.FLOAT,
+            TensorProto.DOUBLE,
+        )
+        if key != value
+    ),
+    *(
+        MapCase("CastMap", TensorProto.INT64, value, output, form)
+        for form in ("DENSE", "SPARSE")
+        for value, output in (
+            (TensorProto.FLOAT, TensorProto.FLOAT),
+            (TensorProto.FLOAT, TensorProto.INT64),
+            (TensorProto.STRING, TensorProto.STRING),
+        )
+    ),
+)
+
+
+def check_map(case: MapCase, version: int, directory: Path) -> None:
+    keys: tuple[str | int, ...] = (
+        ("b", "a", "z") if case.key == TensorProto.STRING else (3, 0, 1)
+    )
+    first, second, absent = keys
+    entries: tuple[str | int | float, ...]
+    if case.value == TensorProto.STRING:
+        entries = ("red", "blue", "")
+    elif case.value == TensorProto.INT64:
+        entries = (2**53 + 1, -3, 0)
+    else:
+        entries = (2.5, -3.25, 0.0)
+    x, y, zero = entries
+    attrs: dict[str, Any]
+    if case.op_type == "DictVectorizer":
+        vocabulary = (
+            "string_vocabulary"
+            if case.key == TensorProto.STRING
+            else "int64_vocabulary"
+        )
+        attrs = {vocabulary: [second, absent, first]}
+        expected = [y, zero, x]
+    else:
+        attrs = {
+            "map_form": case.form,
+            "cast_to": "TO_" + TensorProto.DataType.Name(case.output),
+        }
+        expected = [y, x]
+        if case.form == "SPARSE":
+            attrs["max_map"] = 5
+            expected = [y, zero, zero, x, zero]
+    spec = helper.make_map_type_proto(
+        case.key, helper.make_tensor_type_proto(case.value, [])
+    )
+    graph = helper.make_graph(
+        [helper.make_node(case.op_type, ["X"], ["Y"], domain=ML_DOMAIN, **attrs)],
+        "map",
+        [helper.make_value_info("X", spec)],
+        [helper.make_tensor_value_info("Y", case.output, [1, len(expected)])],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid(ML_DOMAIN, version)]
+    )
+    onnx.checker.check_model(model)
+    compiled = compile_onnx(model, directory).load()
+    actual = compiled.run({"X": {first: x, second: y}})["Y"]
+    np.testing.assert_array_equal(
+        actual, np.asarray([expected], dtype=numpy_dtype_name(case.output)), strict=True
+    )
+
+
+@pytest.mark.parametrize("case", MAP_CASES, ids=lambda case: case.id)
+def test_map_kernel_matches_packing_order(case: MapCase, tmp_path: Path) -> None:
+    assert tuple(KERNELS.registered_versions(ML_DOMAIN, case.op_type)) == (1,)
+    check_map(case, 1, tmp_path)
+
+
 @dataclass(frozen=True)
 class Case:
     """One generated model: an op at one revision, one element type, one variant."""
@@ -6390,7 +7010,9 @@ class Case:
 
 
 def _faithful_revisions(domain: str, op_type: str) -> tuple[int, ...]:
-    """Registered revisions of the op the reference evaluator is a valid oracle for."""
+    """Registered revisions the selected oracle can verify."""
+    if SWEEP[domain, op_type].oracle is _sample_outputs:
+        return tuple(KERNELS.registered_versions(domain, op_type))
     return tuple(
         version
         for version in KERNELS.registered_versions(domain, op_type)
@@ -6409,7 +7031,7 @@ def _cases() -> tuple[Case, ...]:
             continue
         for version in _faithful_revisions(domain, op_type):
             schema = get_schema(op_type, version, domain)
-            for elem_type in _swept_element_types(schema, sweep.type_operand):
+            for elem_type in _swept_element_types(schema, sweep):
                 cases.extend(
                     Case(domain, op_type, version, elem_type, sweep.kind, variant)
                     for variant in sweep.variants
@@ -6428,20 +7050,23 @@ def _variant_applies(
     return _schema_takes(schema, variant)
 
 
-def _swept_element_types(schema: OpSchema, operand: int) -> tuple[int, ...]:
+def _swept_element_types(schema: OpSchema, sweep: Sweep) -> tuple[int, ...]:
     """Element types the schema allows for the sweep's type operand and the compiler supports.
 
     Read off the schema's type constraints rather than listed by hand, so a dtype ONNX adds
     to an op is swept from the moment the installed package defines it.
     """
-    allowed = _allowed_type_strings(schema, operand)
+    allowed = _allowed_type_strings(schema, sweep.type_operand)
+    supported = C_TYPES.keys() | sweep.storage_types
     return tuple(
-        elem_type for elem_type in sorted(C_TYPES) if _type_string(elem_type) in allowed
+        elem_type
+        for elem_type in sorted(supported)
+        if _type_string(elem_type) in allowed
     )
 
 
 def _allowed_type_strings(schema: OpSchema, operand: int) -> frozenset[str]:
-    type_str = schema.inputs[operand].type_str
+    type_str = (schema.inputs or schema.outputs)[operand].type_str
     for constraint in schema.type_constraints:
         if constraint.type_param_str == type_str:
             return frozenset(constraint.allowed_type_strs)
@@ -6478,8 +7103,8 @@ def _schema_takes(schema: OpSchema, variant: Variant) -> bool:
 def _model(case: Case) -> ModelProto:
     """A single-node model importing exactly the opset the case's kernel revision claims.
 
-    The output carries no declared type: shape inference derives it, so the generated model
-    states nothing about the op's result that could disagree with the oracle.
+    Shape inference derives the result unless a runtime operand determines its shape.
+    For those cases the checked output contract is part of the variant.
     """
     names = [
         "" if shape is None else f"in{index}"
@@ -6488,13 +7113,18 @@ def _model(case: Case) -> ModelProto:
     while names and not names[-1]:
         names.pop()
     results = [f"out{index}" for index in range(case.variant.outputs)]
+    attrs = dict(case.variant.attributes)
+    if case.op_type in {"RandomNormal", "RandomUniform"}:
+        attrs["dtype"] = case.elem_type
+    if case.op_type == "Cast" and case.version < 6:
+        attrs["to"] = TensorProto.DataType.Name(attrs["to"])
     node = helper.make_node(
         case.op_type,
         names,
         results,
         name="node",
         domain=case.domain,
-        **dict(case.variant.attributes),
+        **attrs,
     )
     constants = SWEEP[(case.domain, case.op_type)].constant_operands
     graph = helper.make_graph(
@@ -6505,7 +7135,14 @@ def _model(case: Case) -> ModelProto:
             for index, (name, shape) in enumerate(zip(names, case.variant.shapes))
             if shape is not None and index not in constants
         ],
-        [helper.make_empty_tensor_value_info(name) for name in results],
+        [
+            helper.make_empty_tensor_value_info(name)
+            if case.variant.output_shape is None
+            else helper.make_tensor_value_info(
+                name, case.elem_type, case.variant.output_shape
+            )
+            for name in results
+        ],
         initializer=[
             numpy_helper.from_array(_operand(case, index, shape), name)
             for index, (name, shape) in enumerate(zip(names, case.variant.shapes))
@@ -6561,6 +7198,9 @@ def _values(
     generator = np.random.default_rng([SEED, operand])
     dtype = np.dtype(numpy_dtype_name(elem_type))
     size = math.prod(shape)
+    if elem_type == TensorProto.STRING:
+        words = np.array(["", "a", "Café", "1.25", "🦊", "a\x00b", "ß"], dtype=object)
+        return generator.choice(words, size=shape)
     specials = generator.permutation(_special_values(dtype, kind))[:size]
     filler = _random_values(generator, size - len(specials), dtype, kind)
     values = np.concatenate([specials, filler]).astype(dtype)
@@ -6662,7 +7302,12 @@ def _execute(case: Case, directory: Path) -> tuple[list[Any], list[Any]]:
             if sweep.oracle is None
             else sweep.oracle(oracle, feeds)
         )
-    outputs = compile_onnx(model, directory).load().run(feeds)
+    compiled = compile_onnx(model, directory).load()
+    outputs = (
+        compiled.run(feeds, rng=lambda seed, index: _SAMPLE)
+        if sweep.oracle is _sample_outputs
+        else compiled.run(feeds)
+    )
     return [outputs[entry.name] for entry in model.graph.output], expected
 
 
@@ -6687,6 +7332,11 @@ def _assert_zero_signs_match(case: Case, got: Any, want: Any) -> None:
     the same sign. Accumulating kernels are exempt: 0 + (-0) is +0, which makes a sum's zero
     sign a function of the summation order the spec does not fix.
     """
+    if isinstance(want, list):
+        assert isinstance(got, list)
+        for actual, expected in zip(got, want, strict=True):
+            _assert_zero_signs_match(case, actual, expected)
+        return
     if case.kind is Kind.ACCUMULATING or want.dtype.kind != "f":
         return
     zeros = want == 0
@@ -6847,10 +7497,10 @@ def test_every_operand_of_every_swept_op_is_fed_the_whole_special_set():
         arity = max(len(variant.shapes) for variant in sweep.variants)
         for operand in range(arity):
             drawn = [
-                variant.shapes[operand]
+                shape
                 for variant in sweep.variants
                 if operand < len(variant.shapes)
-                and variant.shapes[operand] is not None
+                and (shape := variant.shapes[operand]) is not None
                 and operand not in variant.values
             ]
             # An operand no variant both draws and shapes — Clip's bounds, Dropout's ratio —
@@ -6881,6 +7531,7 @@ def _elem_type(dtype: str) -> int:
 def test_every_registered_op_is_swept_here():
     """Half the acceptance rule: a kernel with no differential coverage is not implemented."""
     covered = {(case.domain, case.op_type) for case in _cases()}
+    covered.update((ML_DOMAIN, case.op_type) for case in MAP_CASES)
     missing = [
         f"`{op_type}` (domain `{display_domain(domain)}`)"
         for domain, op_type in KERNELS.registered_ops()
@@ -6932,7 +7583,7 @@ def test_the_maxroipool_oracle_runs_the_same_op():
     rather than taken on trust — and the one type the newer revision adds is one this
     compiler supports at neither.
     """
-    (claimed,) = KERNELS.registered_versions("", "MaxRoiPool")
+    claimed = max(KERNELS.registered_versions("", "MaxRoiPool"))
     newer = get_schema("MaxRoiPool", claimed, "")
     older = get_schema("MaxRoiPool", _MAX_ROI_POOL_ORACLE_VERSION, "")
 
@@ -6961,7 +7612,7 @@ def test_the_two_scatter_revisions_are_one_op():
     # Everything but the document, which gained the notice quoted below.
     assert _signature(older)[1:] == _signature(newer)[1:]
     assert _allowed_type_strings(older, 0) == _allowed_type_strings(newer, 0)
-    assert "Please use ScatterElements" in newer.doc
+    assert newer.doc is not None and "Please use ScatterElements" in newer.doc
 
 
 @pytest.mark.parametrize("op_type", ["TreeEnsembleRegressor", "TreeEnsembleClassifier"])
@@ -7050,16 +7701,9 @@ def test_the_ops_resting_on_the_sweep_alone_are_spelled_out():
     soon as a test of it compiles -- at which point the pass list has to cover the op and
     this expectation shrinks in the same change.
 
-    `AffineGrid`, `Col2Im` and `STFT` join the first for the same reason the rest of it is
-    there: every node test of them hands the op the extents that decide the shape of its
-    result as a run-time input — for `STFT`, the frame step every frame of the result is one
-    of, and the frame length each of those transforms. `LabelEncoder` joins it for a reason
-    of its own: every node test of it maps to or from a string tensor, which is a run-time
-    string whatever the kernel does, and all four are ledgered as exactly that.
-
     The second list is where the ONNX-ML preprocessing ops, the two legacy tree ensembles and
     the four support-vector and linear predictors sit, alongside `GlobalLpPool` and
-    `MaxRoiPool`: the corpus carries a node test for three of the fifteen ONNX-ML ops this
+    `MaxRoiPool`: the corpus carries a node test for three of the ONNX-ML ops this
     compiler serves and none at all for the rest, which is the thinness their own targeted
     tests make up for. `GlobalLpPool` and `MaxRoiPool` are the two ops ONNX ships neither a
     node test nor a reference implementation for, and their sweeps above are the whole of what
@@ -7068,20 +7712,22 @@ def test_the_ops_resting_on_the_sweep_alone_are_spelled_out():
     """
     exercised, ledgered_only, mentioned = _corpus_op_types()
 
-    assert sorted(set(KERNELS.registered_ops()) & ledgered_only) == [
-        ("", "AffineGrid"),
-        ("", "Col2Im"),
-        ("", "Expand"),
-        ("", "OneHot"),
-        ("", "Pad"),
-        ("", "STFT"),
-        ("", "Tile"),
-        ("", "TopK"),
-        (ML_DOMAIN, "LabelEncoder"),
-    ]
+    assert set(KERNELS.registered_ops()) & ledgered_only == {
+        ("", "ImageDecoder"),
+        ("", "Bernoulli"),
+        ("", "RandomUniformLike"),
+    }
+    assert (ML_DOMAIN, "LabelEncoder") in exercised
     assert sorted(set(KERNELS.registered_ops()) - mentioned) == [
         ("", "GlobalLpPool"),
         ("", "MaxRoiPool"),
+        ("", "Multinomial"),
+        ("", "RandomNormal"),
+        ("", "RandomNormalLike"),
+        ("", "RandomUniform"),
+        (ML_DOMAIN, "CastMap"),
+        (ML_DOMAIN, "CategoryMapper"),
+        (ML_DOMAIN, "DictVectorizer"),
         (ML_DOMAIN, "FeatureVectorizer"),
         (ML_DOMAIN, "Imputer"),
         (ML_DOMAIN, "LinearClassifier"),

@@ -6,7 +6,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.emit import sanitize_identifier
+from fnnx.extras.compilers.c.onnx.emit import (
+    UniqueNames,
+    reserve_workspace,
+    sanitize_identifier,
+)
 
 
 @dataclass(frozen=True)
@@ -47,16 +51,26 @@ class ShapeTerm:
 
 
 def resolve_runtime_dims(
-    runtime_dims: Mapping[str, int] | None, dim_bindings: Mapping[str, int] | None
+    runtime_dims: Mapping[str, int] | None,
+    dim_bindings: Mapping[str, int] | None,
+    *,
+    prefix: str = "",
 ) -> tuple[RuntimeDim, ...]:
     """Validate the requested runtime dimensions, in the order they were declared."""
     identifiers: dict[str, str] = {}
+    macros: dict[str, str] = {}
+    names = UniqueNames()
+    reserve_workspace(names, sanitize_identifier(prefix, fallback="fnnx_model"))
     resolved = []
     for name, maximum in (runtime_dims or {}).items():
         if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < 1:
             raise CompileError(
                 f"Runtime dimension `{name}` needs a maximum of at least 1, got "
                 f"{maximum!r}."
+            )
+        if maximum > 2**31 - 1:
+            raise CompileError(
+                f"Runtime dimension `{name}` exceeds the int32_t parameter range."
             )
         if name in (dim_bindings or {}):
             raise CompileError(
@@ -75,6 +89,14 @@ def resolve_runtime_dims(
                 f"Runtime dimensions `{identifiers[identifier]}` and `{name}` both "
                 f"sanitize to the C identifier `{identifier}`; rename one of them."
             )
+        macro = identifier.upper()
+        if macro in macros:
+            raise CompileError(
+                f"Runtime dimensions `{macros[macro]}` and `{name}` use the same C macro "
+                f"for their limits."
+            )
+        macros[macro] = name
         identifiers[identifier] = name
-        resolved.append(RuntimeDim(name, maximum, identifier))
+        parameter = names.assign(f"dim_{identifier}", fallback="dim")
+        resolved.append(RuntimeDim(name, maximum, parameter.removeprefix("dim_")))
     return tuple(resolved)

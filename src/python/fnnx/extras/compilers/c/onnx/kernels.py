@@ -28,6 +28,15 @@ class TensorRef:
     elem_type: int
     shape: tuple[int, ...]
     expr: str
+    length_expr: str | None = None
+    nullable: bool = False
+    sequence_width: int | None = None
+    string_parts: int = 1
+    string_buffer: tuple[str, str] | None = None
+    uniform: bool = False
+    # The sole reader may replace this initializer with a different layout.
+    private_weight: bool = False
+    map_key: int | None = None
 
     @property
     def elem_count(self) -> int:
@@ -61,6 +70,7 @@ class NodeContext:
     inputs: tuple[TensorRef | None, ...]
     outputs: tuple[TensorRef | None, ...]
     constants: Mapping[str, TensorProto] = field(default_factory=dict)
+    runtime_shapes: bool = False
 
     @property
     def label(self) -> str:
@@ -138,12 +148,15 @@ class ScratchBuffer:
     — and the artifact allocates nothing, so the space is reserved at compile time and counted
     in the reported footprint like every other buffer. `symbol` is what it is deduplicated by:
     the nodes that share a kernel share its buffer, sized for the largest of them, which is
-    safe under the artifact's one-call-at-a-time contract.
+    safe because each simultaneous call receives a separate workspace.
     """
 
     symbol: str
     elem_type: int
     elem_count: int
+    # True only for scratch passed as an argument and fully initialized inside
+    # each call. Persistent state and arrays named by kernel definitions stay private.
+    call_local: bool = False
 
 
 @dataclass(frozen=True)
@@ -169,6 +182,10 @@ class NodeEmission:
     statements: tuple[str, ...]
     scratch: tuple[ScratchBuffer, ...] = ()
     constants: tuple[ConstantData, ...] = ()
+    prechecks: tuple[str, ...] = ()
+    # Exact input/output aliases the kernel permits if the input dies at this call.
+    inplace_pairs: tuple[tuple[str, str], ...] = ()
+    requires_rng: bool = False
 
 
 KernelGenerator = Callable[[NodeContext], NodeEmission]
@@ -220,14 +237,16 @@ def constant_data(
     one definition and two different tables can never collide on a name.
     """
     array = np.ascontiguousarray(values)
-    digest = hashlib.sha256(
-        f"{array.dtype.str}{array.shape}".encode() + array.tobytes()
-    )
+    tensor = from_array(array)
+    # Object arrays store process-local pointers. Hash the serialized string payloads.
+    payload = tensor.SerializeToString() if array.dtype.hasobject else array.tobytes()
+    digest = hashlib.sha256(f"{array.dtype.str}{array.shape}".encode() + payload)
     symbol = (
         f"{context.prefix}_{context.node.op_type.lower()}_{role}_"
         f"{digest.hexdigest()[:12]}"
     )
-    return ConstantData(symbol, from_array(array, symbol)), symbol
+    tensor.name = symbol
+    return ConstantData(symbol, tensor), symbol
 
 
 def broadcast_strides(
@@ -243,7 +262,7 @@ def broadcast_strides(
         raise _broadcast_error(source, shape, node_label)
     padded = (1,) * (len(shape) - len(source.shape)) + source.shape
     strides = []
-    stride = 1
+    stride = 0 if source.uniform else 1
     for size, target in zip(reversed(padded), reversed(shape)):
         if size == target:
             strides.append(stride)

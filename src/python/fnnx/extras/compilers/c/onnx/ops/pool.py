@@ -20,7 +20,7 @@ pooling's `Indices` output recorded, leaving the rest at zero.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from string import Template
 
@@ -46,9 +46,11 @@ from fnnx.extras.compilers.c.onnx.ops.window import (
     auto_pad_mode,
     declared_pads,
     offsets,
+    pool_positions,
     resolve_pads,
     spatial_attribute,
     spatial_extents,
+    verify_spatial_schema,
 )
 
 # The parameters every pooling kernel takes after its buffers. `counted_shape` is the operand
@@ -204,13 +206,11 @@ static int $name(
     return 0;
 }""")
 
-# Every pooling arrived at opset 1 and was revised repeatedly since — AveragePool gained
-# `ceil_mode` at 10 and `dilations` at 19, MaxPool `Indices` at 8 and `dilations` at 10 — and
-# 22 widened them all to bfloat16. Only 22 is claimed: it is the revision the reference
-# evaluator is version-faithful for and the one every pooling test in the backend corpus
-# imports, so it is the only one anything can vouch for. A model importing an older one gets
-# the unsupported-version error.
-_VERSIONS = (22,)
+# AveragePool introduced count_include_pad at 7 and dilations at 19.
+# MaxPool gained indices at 8 and dilations at 10. Both added ceil_mode at 10.
+_AVERAGE_VERSIONS = (1, 7, 10, 11, 19, 22)
+_MAX_VERSIONS = (1, 8, 10, 11, 12, 22)
+_LP_VERSIONS = (1, 2, 11, 18, 22)
 
 
 @dataclass(frozen=True)
@@ -351,14 +351,19 @@ def _lp_fold(context: NodeContext, elem_type: int) -> _Fold:
                     total += pow$f(fabs$f(values[offset]), ($element)order);
                 }""",
         finish="pow$f(total, $one / ($element)order)",
-        parameters=("int order",),
-        arguments=(str(_lp_order(context)),),
+        parameters=(f"{c_type(elem_type)} order",),
+        arguments=(scalar_literal(_lp_order(context), elem_type),),
     )
 
 
-def _lp_order(context: NodeContext) -> int:
-    order = context.int_attribute("p")
-    if order < 1:
+def _lp_order(context: NodeContext) -> float:
+    # Revision 1 defines p as a float, including fractional orders.
+    order = (
+        context.float_attribute("p")
+        if context.since_version == 1
+        else context.int_attribute("p")
+    )
+    if not math.isfinite(order) or order <= 0:
         raise CompileError(
             f"Node `{context.label}`: `{context.node.op_type}` takes the norm of order "
             f"{order}; ONNX defines `p` as the order of an Lp norm, which is positive."
@@ -447,6 +452,8 @@ def _max_pool(context: NodeContext) -> NodeEmission:
 def _max_unpool(context: NodeContext) -> NodeEmission:
     """MaxUnpool: every element written back where the pooling that chose it read it."""
     source = context.require_input(0)
+    if context.since_version < 22:
+        verify_spatial_schema(context)
     positions = context.require_input(1)
     result = context.require_output(0)
     if positions.shape != source.shape:
@@ -486,9 +493,20 @@ def _max_unpool(context: NodeContext) -> NodeEmission:
 def _geometry(context: NodeContext) -> _Geometry:
     """The window a pooling node states, resolved to concrete extents and pads."""
     source = context.require_input(0)
+    if context.since_version < 22:
+        verify_spatial_schema(context)
     rank = _spatial_rank(context, source)
     window_shape = _kernel_shape(context, rank)
     strides = spatial_attribute(context, "strides", rank, 1)
+    if (
+        context.node.op_type == "LpPool"
+        and context.since_version in (1, 2)
+        and auto_pad_mode(context).startswith("SAME")
+        and any(step != 1 for step in strides)
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: ambiguous legacy LpPool SAME stride."
+        )
     dilations = spatial_attribute(context, "dilations", rank, 1)
     begins, ends = resolve_pads(
         context, source.shape[2:], window_shape, dilations, strides
@@ -497,8 +515,14 @@ def _geometry(context: NodeContext) -> _Geometry:
         batch_count=source.shape[0],
         channels=source.shape[1],
         input_shape=source.shape[2:],
-        output_shape=_window_positions(
-            context, source.shape[2:], window_shape, dilations, strides, begins, ends
+        output_shape=pool_positions(
+            source.shape[2:],
+            window_shape,
+            dilations,
+            strides,
+            begins,
+            ends,
+            ceil_mode=context.attribute("ceil_mode", 0) != 0,
         ),
         window_shape=window_shape,
         strides=strides,
@@ -513,6 +537,8 @@ def _geometry(context: NodeContext) -> _Geometry:
 def _global_geometry(context: NodeContext) -> _Geometry:
     """A `Global*` pooling: one window covering every spatial position of the operand."""
     source = context.require_input(0)
+    if context.since_version < 22:
+        verify_spatial_schema(context)
     rank = _spatial_rank(context, source)
     return _Geometry(
         batch_count=source.shape[0],
@@ -547,35 +573,6 @@ def _kernel_shape(context: NodeContext, rank: int) -> tuple[int, ...]:
     return window_shape
 
 
-def _window_positions(
-    context: NodeContext,
-    input_shape: Sequence[int],
-    window_shape: Sequence[int],
-    dilations: Sequence[int],
-    strides: Sequence[int],
-    begins: Sequence[int],
-    ends: Sequence[int],
-) -> tuple[int, ...]:
-    """How many windows fit each axis, under `ceil_mode`'s rounding.
-
-    Rounding up lets the last window reach past the operand's padded end, where the taps
-    beyond the pads are simply not read — unless it would *start* past the padding, in which
-    case the window would be nothing but padding and ONNX drops the position instead.
-    """
-    ceil_mode = context.int_attribute("ceil_mode") != 0
-    positions = []
-    for extent, window, dilation, stride, begin, end in zip(
-        input_shape, window_shape, dilations, strides, begins, ends
-    ):
-        reach = extent + begin + end - (window - 1) * dilation - 1
-        if not ceil_mode:
-            positions.append(reach // stride + 1)
-            continue
-        count = -(-reach // stride) + 1
-        positions.append(count - 1 if (count - 1) * stride >= extent + begin else count)
-    return tuple(positions)
-
-
 def _unpooled_shape(context: NodeContext, source: TensorRef) -> tuple[int, ...]:
     """The extent the max pooling that produced this operand read, which is what is filled.
 
@@ -602,10 +599,10 @@ def _unpooled_shape(context: NodeContext, source: TensorRef) -> tuple[int, ...]:
     )
 
 
-register_kernel("", "AveragePool", _VERSIONS, _pooling(_average_fold))
-register_kernel("", "LpPool", _VERSIONS, _pooling(_lp_fold))
-register_kernel("", "MaxPool", _VERSIONS, _max_pool)
-register_kernel("", "GlobalAveragePool", _VERSIONS, _global_pooling(_average_fold))
-register_kernel("", "GlobalLpPool", _VERSIONS, _global_pooling(_lp_fold))
-register_kernel("", "GlobalMaxPool", _VERSIONS, _global_pooling(_max_fold))
-register_kernel("", "MaxUnpool", _VERSIONS, _max_unpool)
+register_kernel("", "AveragePool", _AVERAGE_VERSIONS, _pooling(_average_fold))
+register_kernel("", "LpPool", _LP_VERSIONS, _pooling(_lp_fold))
+register_kernel("", "MaxPool", _MAX_VERSIONS, _max_pool)
+register_kernel("", "GlobalAveragePool", (1, 22), _global_pooling(_average_fold))
+register_kernel("", "GlobalLpPool", (1, 2, 22), _global_pooling(_lp_fold))
+register_kernel("", "GlobalMaxPool", (1, 22), _global_pooling(_max_fold))
+register_kernel("", "MaxUnpool", (9, 11, 22), _max_unpool)

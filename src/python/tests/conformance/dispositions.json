@@ -46,9 +46,7 @@
       "disposition": "native-kernel"
     },
     "Bernoulli": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a Bernoulli distribution, so its result is not a function of its inputs; folding one would bake a single draw into the artifact and compiling one would need a generator the artifact does not carry."
+      "disposition": "native-kernel"
     },
     "BitCast": {
       "disposition": "native-kernel"
@@ -70,7 +68,7 @@
     },
     "BlackmanWindow": {
       "disposition": "folding-or-graph-pass",
-      "note": "A window is the `size` operand and nothing else, so the folding pass resolves every node whose `size` the graph fixes into an initializer; a `size` that is only known at run time makes the window's own extent data-dependent."
+      "note": "The window folds when its size is constant or checked against the fixed output length."
     },
     "Cast": {
       "disposition": "native-kernel"
@@ -97,17 +95,14 @@
       "disposition": "native-kernel"
     },
     "Compress": {
-      "disposition": "unsupported",
-      "reason": "data-dependent-shape",
-      "note": "Keeps the elements a run-time condition selects, so how many elements its result holds is a function of input values rather than of input shapes."
+      "disposition": "native-kernel"
     },
     "Concat": {
       "disposition": "native-kernel"
     },
     "ConcatFromSequence": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "Internal sequences with statically known items lower to tensor concatenation, including insertion of a new axis for stacking."
     },
     "Constant": {
       "disposition": "folding-or-graph-pass",
@@ -115,7 +110,7 @@
     },
     "ConstantOfShape": {
       "disposition": "folding-or-graph-pass",
-      "note": "Reads the extent of its result out of its operand, so a node the graph fixes that operand for folds into an initializer and one that does not has a data-dependent shape."
+      "note": "A constant shape folds into an initializer. A runtime shape checked against a fixed output broadcasts one scalar."
     },
     "Conv": {
       "disposition": "native-kernel"
@@ -249,14 +244,12 @@
       "disposition": "native-kernel"
     },
     "If": {
-      "disposition": "unsupported",
-      "reason": "control-flow",
-      "note": "Control flow the compiler serves only where constant folding resolves it away; a branch that survives folding is one whose condition is a run-time value, and the two branches need not agree on the shapes they produce."
+      "disposition": "folding-or-graph-pass",
+      "note": "The graph emitter evaluates the selected branch with its captured tensors and requires fixed output layouts."
     },
     "ImageDecoder": {
-      "disposition": "unsupported",
-      "reason": "external-codec",
-      "note": "Decodes an encoded image, which needs an image codec; the generated artifact depends on libm at most, and the extent of the decoded image is a function of the bytes it is handed."
+      "disposition": "native-kernel",
+      "note": "The fixed HWC kernel accepts subsets of BMP, Netpbm, TIFF and noninterlaced 8-bit PNG. Unsupported streams and dimension mismatches return INVALID_ARGUMENT at runtime."
     },
     "InstanceNormalization": {
       "disposition": "native-kernel"
@@ -295,9 +288,8 @@
       "disposition": "native-kernel"
     },
     "Loop": {
-      "disposition": "unsupported",
-      "reason": "control-flow",
-      "note": "Control flow the compiler serves only where constant folding resolves it away; a loop that survives folding has a trip count no static buffer can be sized for."
+      "disposition": "folding-or-graph-pass",
+      "note": "The graph emitter checks fixed scan limits and reuses tensor state. Append-only sequence states also support per-iteration maps with runtime count and capacity checks."
     },
     "LpNormalization": {
       "disposition": "native-kernel"
@@ -330,8 +322,7 @@
       "disposition": "native-kernel"
     },
     "MelWeightMatrix": {
-      "disposition": "folding-or-graph-pass",
-      "note": "Both extents of the matrix come from operands, so the folding pass resolves the nodes whose operands the graph fixes and the rest have a data-dependent shape."
+      "disposition": "native-kernel"
     },
     "Min": {
       "disposition": "native-kernel"
@@ -346,9 +337,7 @@
       "disposition": "native-kernel"
     },
     "Multinomial": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws a categorical sample per row, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "Neg": {
       "disposition": "native-kernel"
@@ -357,14 +346,10 @@
       "disposition": "function-expansion"
     },
     "NonMaxSuppression": {
-      "disposition": "unsupported",
-      "reason": "data-dependent-shape",
-      "note": "Returns the boxes that survive suppression, so the extent of its result is a function of input values."
+      "disposition": "native-kernel"
     },
     "NonZero": {
-      "disposition": "unsupported",
-      "reason": "data-dependent-shape",
-      "note": "Reports the coordinates of the non-zero elements, so the extent of its result is a function of input values."
+      "disposition": "native-kernel"
     },
     "Not": {
       "disposition": "native-kernel"
@@ -373,18 +358,16 @@
       "disposition": "native-kernel"
     },
     "Optional": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces an optional value, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "The presence bit of a terminal optional sequence is carried alongside the borrowed item views."
     },
     "OptionalGetElement": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Unwraps an optional or a sequence, neither of which the compiler holds; the pass-through of a plain tensor that ONNX also allows at opset 18 is the degenerate case of an op whose purpose the compiler does not serve, and it has no kernel of its own."
+      "disposition": "folding-or-graph-pass",
+      "note": "The plain tensor form at opset 18 and later is an identity. A nullable tensor or borrowed sequence must be present when read."
     },
     "OptionalHasElement": {
       "disposition": "folding-or-graph-pass",
-      "note": "Whether an optional value is present is a compile-time property here: the node ONNX writes with no operand at all folds to `false`, and an operand of optional type is refused by the type check as non-tensor I/O."
+      "note": "The compiler resolves statically known presence and tests optional tensor input pointers for null at runtime."
     },
     "Or": {
       "disposition": "native-kernel"
@@ -414,28 +397,19 @@
       "disposition": "native-kernel"
     },
     "RandomNormal": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a normal distribution, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "RandomNormalLike": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a normal distribution, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "RandomUniform": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a uniform distribution, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "RandomUniformLike": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a uniform distribution, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "Range": {
-      "disposition": "folding-or-graph-pass",
-      "note": "Reads its result, extent and values alike, out of three operands, so a node the graph fixes them for folds into an initializer. Below opset 27 the folding pass declines -- ONNX revised the op there, and the reference evaluator it folds through cannot be vouched for at the older revision -- and such a node is refused rather than served with semantics nothing can confirm."
+      "disposition": "native-kernel"
     },
     "Reciprocal": {
       "disposition": "native-kernel"
@@ -471,9 +445,7 @@
       "disposition": "native-kernel"
     },
     "RegexFullMatch": {
-      "disposition": "unsupported",
-      "reason": "runtime-strings",
-      "note": "Matches a run-time string tensor against a pattern; the compiler holds strings only as the compile-time constants ONNX-ML attribute tables carry."
+      "disposition": "native-kernel"
     },
     "Relu": {
       "disposition": "native-kernel"
@@ -500,9 +472,8 @@
       "disposition": "native-kernel"
     },
     "Scan": {
-      "disposition": "unsupported",
-      "reason": "control-flow",
-      "note": "Control flow the compiler serves only where constant folding resolves it away; a scan that survives folding carries state across a run-time number of iterations."
+      "disposition": "folding-or-graph-pass",
+      "note": "The graph emitter iterates over tensor slices with checked state layouts, restarting each state per batch item for fixed-length Scan-8 graphs."
     },
     "Scatter": {
       "disposition": "native-kernel"
@@ -517,39 +488,32 @@
       "disposition": "native-kernel"
     },
     "SequenceAt": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "Append-only loops can index captured sequences by the current iteration after checking that every accessed item exists."
     },
     "SequenceConstruct": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "Terminal sequences of fixed inputs and constants are emitted as borrowed spans, including those returned through conditional branches."
     },
     "SequenceEmpty": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "A zero-item result or initial append-only sequence has a fixed descriptor and no payload."
     },
     "SequenceErase": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "An internal sequence with known items can drop an element at a fixed valid index before lowering its consumers."
     },
     "SequenceInsert": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "A terminal insertion of an input or initializer splits a borrowed sequence into two spans and the inserted item. The runtime validates the item shapes and insertion position."
     },
     "SequenceLength": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "A borrowed input provides a checked item count, including when it controls a loop."
     },
     "SequenceMap": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Maps a subgraph over a sequence: its operands are sequences, and the body runs a run-time number of times."
+      "disposition": "folding-or-graph-pass",
+      "note": "Stateless maps over checked sequence views support identities, full shapes and floating arithmetic with broadcasting. Computed payloads require caller storage with an exact sizing query."
     },
     "Shape": {
       "disposition": "folding-or-graph-pass",
@@ -596,9 +560,7 @@
       "disposition": "native-kernel"
     },
     "SplitToSequence": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "native-kernel"
     },
     "Sqrt": {
       "disposition": "native-kernel"
@@ -607,19 +569,13 @@
       "disposition": "native-kernel"
     },
     "StringConcat": {
-      "disposition": "unsupported",
-      "reason": "runtime-strings",
-      "note": "Concatenates run-time string tensors, whose elements have no fixed width to hold a buffer of."
+      "disposition": "native-kernel"
     },
     "StringNormalizer": {
-      "disposition": "unsupported",
-      "reason": "runtime-strings",
-      "note": "Case-folds and filters a run-time string tensor, and drops the elements it filters out, which also makes the extent of its result a function of its values."
+      "disposition": "native-kernel"
     },
     "StringSplit": {
-      "disposition": "unsupported",
-      "reason": "runtime-strings",
-      "note": "Splits a run-time string tensor, whose elements have no fixed width to hold a buffer of."
+      "disposition": "native-kernel"
     },
     "Sub": {
       "disposition": "native-kernel"
@@ -658,9 +614,7 @@
       "disposition": "native-kernel"
     },
     "Unique": {
-      "disposition": "unsupported",
-      "reason": "data-dependent-shape",
-      "note": "Returns the distinct elements, so the extent of its result is a function of input values."
+      "disposition": "native-kernel"
     },
     "Unsqueeze": {
       "disposition": "native-kernel"
@@ -683,19 +637,13 @@
       "disposition": "native-kernel"
     },
     "CastMap": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a map, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "native-kernel"
     },
     "CategoryMapper": {
-      "disposition": "unsupported",
-      "reason": "runtime-strings",
-      "note": "Maps integer categories to string ones and back, so one side of it is a run-time string tensor whichever direction a node runs in."
+      "disposition": "native-kernel"
     },
     "DictVectorizer": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a map, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "native-kernel"
     },
     "FeatureVectorizer": {
       "disposition": "native-kernel"
@@ -739,6 +687,17 @@
     "ZipMap": {
       "disposition": "folding-or-graph-pass",
       "note": "Removed by the ZipMap graph pass, which promotes the probability tensor it reads to the graph output in its place and publishes its class labels as header metadata."
+    }
+  },
+  "ai.onnx.preview.training": {
+    "Adagrad": {
+      "disposition": "native-kernel"
+    },
+    "Adam": {
+      "disposition": "native-kernel"
+    },
+    "Momentum": {
+      "disposition": "native-kernel"
     }
   }
 }

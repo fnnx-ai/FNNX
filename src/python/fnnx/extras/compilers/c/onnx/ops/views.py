@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from functools import partial
 from string import Template
+
+from onnx import TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import c_type
@@ -32,6 +35,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     copy_tensor,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.legacy_view_shapes import tile_repeats
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     call_kernel,
     normalize_axis,
@@ -39,23 +43,24 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
+from fnnx.extras.compilers.c.onnx.ops.runtime_slice import runtime_slice
+from fnnx.extras.compilers.c.onnx.ops.shape_checks import (
+    check_values,
+    reject_if,
+    relabel_check,
+)
+from fnnx.extras.compilers.c.onnx.ops.window import verify_spatial_schema
 
-# None of the ops below read the operand that decides their result's shape — the shape ONNX
-# inferred is what every buffer and every stride is derived from — so a revision that only
-# moved that operand between an attribute and an input, or widened the types it accepts,
-# emits the identical code and is served by the same generator.
-#
 # Reshape moved `shape` to an input at 5 and gained `allowzero` at 14; Squeeze and Unsqueeze
 # moved `axes` to an input at 13; Flatten, Transpose and Concat kept their attributes
-# throughout. Concat-1 is the one revision left out: it defaulted `axis` to 1 while its
-# schema reports no default at all, so the value a node omitting the attribute means cannot
-# be read off ONNX itself. From 4 on the attribute is required.
+# throughout.
 _RESHAPE_VERSIONS = (1, 5, 13, 14, 19, 21, 23, 24, 25)
 _FLATTEN_VERSIONS = (1, 9, 11, 13, 21, 23, 24, 25)
 _SQUEEZE_VERSIONS = (1, 11, 13, 21, 23, 24, 25)
 _UNSQUEEZE_VERSIONS = (1, 11, 13, 21, 23, 24, 25)
 _TRANSPOSE_VERSIONS = (1, 13, 21, 23, 24, 25)
-_CONCAT_VERSIONS = (4, 11, 13)
+_CONCAT_VERSIONS = (1, 4, 11, 13)
 _SPLIT_VERSIONS = (1, 2, 11, 13, 18)
 _EXPAND_VERSIONS = (8, 13)
 
@@ -64,15 +69,12 @@ _EXPAND_VERSIONS = (8, 13)
 _SLICE_ATTRIBUTE_VERSIONS = (1,)
 _SLICE_OPERAND_VERSIONS = (10, 11, 13)
 
-# Tile-1 is deliberately absent: its second and third operands are a repeat count and the
-# single axis to apply it to, not the per-axis repeat vector every revision since 6 takes.
-_TILE_VERSIONS = (6, 13)
+# Tile-1 repeats one axis; later revisions supply a count per axis.
+_TILE_VERSIONS = (1, 6, 13)
 
-# DepthToSpace gained its `mode` at 11 and SpaceToDepth never changed; 13 widened the types
-# of both. Only 13 is claimed for either: it is the revision the reference evaluator is
-# version-faithful for and the one both corpus tests import, so it is the only one anything
-# can vouch for. A model importing an older one gets the unsupported-version error.
-_BLOCK_VERSIONS = (13,)
+# SpaceToDepth-28 adds CRD order, the inverse of DepthToSpace in that mode.
+_DEPTH_TO_SPACE_VERSIONS = (1, 11, 13, 28)
+_SPACE_TO_DEPTH_VERSIONS = (1, 13, 28)
 
 _COPY_TEMPLATE = Template("""\
 static void $name(
@@ -214,7 +216,10 @@ def _relabel(context: NodeContext) -> NodeEmission:
             f"{source.elem_count} element(s) from `{source.name}` but writes "
             f"{result.elem_count} to `{result.name}`; this op only relabels axes."
         )
-    return copy_tensor(source, result)
+    copy = copy_tensor(source, result)
+    if context.optional_input(1) is not None and context.constant_input(1) is None:
+        return _combined((relabel_check(context), copy))
+    return copy
 
 
 def _transpose(context: NodeContext) -> NodeEmission:
@@ -244,13 +249,51 @@ def _transpose(context: NodeContext) -> NodeEmission:
     )
 
 
+def _string_concat(context: NodeContext) -> NodeEmission:
+    result = context.require_output(0)
+    operands = (context.require_input(0), context.require_input(1))
+    if any(
+        t.elem_type != TensorProto.STRING for t in (*operands, result)
+    ) or result.string_parts != sum(t.string_parts for t in operands):
+        raise CompileError(
+            f"Node `{context.label}`: StringConcat requires statically sized string views."
+        )
+    # Each logical result appends whole descriptors without copying their bytes.
+    strides = row_major_strides((*result.shape, result.string_parts))
+    emissions = []
+    base = 0
+    for operand in operands:
+        parts = operand.string_parts
+        source = broadcast_strides(operand, result.shape, node_label=context.label)
+        emissions.append(
+            copy_elements(
+                context,
+                source=operand,
+                result=result,
+                shape=(*result.shape, parts),
+                source_strides=(*(stride * parts for stride in source), 1),
+                result_strides=strides,
+                result_base=base,
+            )
+        )
+        base += parts
+    return _combined(emissions)
+
+
 def _concat(context: NodeContext) -> NodeEmission:
     """Concat: each operand written into its own band of the result along one axis."""
     result = context.require_output(0)
     operands = [
         context.require_input(index) for index in range(len(context.node.input))
     ]
-    axis = normalize_axis(context, context.int_attribute("axis"), len(result.shape))
+    # Concat-1 documents the default only in its attribute description.
+    axis = normalize_axis(
+        context,
+        context.attribute("axis", 1)
+        if context.since_version == 1
+        else context.int_attribute("axis"),
+        len(result.shape),
+    )
     _verify_bands(context, operands, result, axis)
     strides = row_major_strides(result.shape)
     emissions = []
@@ -299,7 +342,33 @@ def _split(context: NodeContext) -> NodeEmission:
             )
         )
         offset += result.shape[axis]
-    return _combined(emissions)
+    combined = _combined(emissions)
+    if context.optional_input(1) is not None and context.constant_input(1) is None:
+        widths = [result.shape[axis] for result in results]
+        if context.since_version == 1:
+            return _combined((_legacy_split_checks(context, widths), combined))
+        checks = check_values(context, widths)
+        return replace(combined, statements=checks + combined.statements)
+    return combined
+
+
+def _exact_length(value: str, expected: int) -> str:
+    # Promote the input, so C cannot round a large expected extent to float.
+    if float(expected) != expected:
+        raise CompileError("A floating shape operand cannot represent this extent.")
+    return f"(double){value} == {expected}"
+
+
+def _legacy_split_checks(context: NodeContext, widths: list[int]) -> NodeEmission:
+    operand = context.require_input(1)
+    if operand.shape != (len(widths),):
+        raise CompileError("Split-1 expects a vector of lengths.")
+    conversions = Conversions(context.prefix)
+    conditions = []
+    for i, width in enumerate(widths):
+        value = conversions.read(operand.elem_type, f"{operand.expr}[{i}]")
+        conditions.append(f"!({_exact_length(value, width)})")
+    return NodeEmission(tuple(conversions.helpers), reject_if(context, conditions))
 
 
 def _verify_bands(
@@ -398,13 +467,16 @@ def _slice(
     """Slice: the operand walked from a per-axis start, by a per-axis step.
 
     A step is a stride multiplier and a start an offset into the operand, so the whole of the
-    op is addressing. The bounds are clamped the way Python's own slice does it, which is
-    what numpy — and through it the ONNX reference evaluator — applies; the extents that come
-    out are checked against the shape ONNX inferred rather than trusted.
+    op is addressing. The extents that come out are checked against the shape ONNX inferred.
     """
     source = context.require_input(0)
     result = context.require_output(0)
     rank = len(source.shape)
+    if any(
+        operand is not None and operand.name not in context.constants
+        for operand in context.inputs[1:]
+    ):
+        return runtime_slice(context)
     starts, ends, axes, steps = bounds(context)
     if axes is None:
         axes = tuple(range(len(starts)))
@@ -435,9 +507,14 @@ def _slice(
                 f"Node `{context.label}`: `Slice` steps by 0 along axis {resolved}, which "
                 "ONNX does not define."
             )
-        first, stop, stride = slice(start, end, step).indices(source.shape[resolved])
+        extent = source.shape[resolved]
+        # ONNX clamps a reverse start that precedes the tensor to zero.
+        if step < 0 and start < -extent:
+            start = 0
+        first, stop, stride = slice(start, end, step).indices(extent)
         sliced[resolved] = len(range(first, stop, stride))
-        walk[resolved] = strides[resolved] * stride
+        # A huge step may overflow ptrdiff_t but is never taken on a singleton axis.
+        walk[resolved] = strides[resolved] * stride if sliced[resolved] > 1 else 0
         base += first * strides[resolved]
 
     verify_shape(context, result, sliced)
@@ -455,12 +532,11 @@ def _expand(context: NodeContext) -> NodeEmission:
     """Expand: the operand stretched onto the shape it broadcasts with.
 
     A stretched axis is a stride of zero, so every coordinate along it reads the same
-    element; which axes those are follows from the shape ONNX inferred for the result, the
-    same shape the `shape` operand had to be constant to produce.
+    element. A runtime target can itself be broadcast against the source.
     """
     source = context.require_input(0)
     result = context.require_output(0)
-    return copy_elements(
+    copy = copy_elements(
         context,
         source=source,
         result=result,
@@ -469,6 +545,51 @@ def _expand(context: NodeContext) -> NodeEmission:
             source, result.shape, node_label=context.label
         ),
     )
+    if context.constant_input(1) is not None:
+        return copy
+    target = context.require_input(1)
+    rank = len(result.shape)
+    if (
+        target.shape != (target.elem_count,)
+        or max(len(source.shape), target.elem_count) != rank
+    ):
+        raise CompileError(f"Node `{context.label}`: incompatible Expand ranks.")
+    padded = (1,) * (rank - len(source.shape)) + source.shape
+    offset = rank - target.elem_count
+    if padded[:offset] != result.shape[:offset]:
+        raise CompileError(
+            f"Node `{context.label}`: incompatible leading Expand dimensions."
+        )
+    conditions = []
+    for i, size in enumerate(result.shape[offset:]):
+        value = f"{target.expr}[{i}]"
+        condition = f"{value} != {size}"
+        if padded[offset + i] == size and size != 1:
+            condition = f"({condition} && {value} != 1)"
+        conditions.append(condition)
+    return replace(copy, statements=reject_if(context, conditions) + copy.statements)
+
+
+def _legacy_tile_checks(context: NodeContext, counts: tuple[int, ...]) -> NodeEmission:
+    # Tile-1's two floating controls must describe the one fixed output layout.
+    source = context.require_input(0)
+    tiles, axis = context.require_input(1), context.require_input(2)
+    if tiles.elem_count != 1 or axis.elem_count != 1:
+        raise CompileError("Tile-1 expects a single count and axis.")
+    conversions = Conversions(context.prefix)
+    n = conversions.read(tiles.elem_type, f"{tiles.expr}[0]")
+    a = conversions.read(axis.elem_type, f"{axis.expr}[0]")
+    changed = [i for i, c in enumerate(counts) if c != 1 and source.shape[i]]
+    if len(changed) > 1 or not counts:
+        raise CompileError("Tile-1 can repeat only one axis.")
+    allowed = []
+    for i in changed or range(len(counts)):
+        valid = _exact_length(n, counts[i])
+        if not source.shape[i]:
+            valid = f"{n} >= 0 && {n} < 0x1p63 && trunc({n}) == {n}"
+        allowed.append(f"(({a} == {i} || {a} == {i - len(counts)}) && {valid})")
+    checks = reject_if(context, ["!(" + " || ".join(allowed) + ")"])
+    return NodeEmission(tuple(conversions.helpers), checks)
 
 
 def _tile(context: NodeContext) -> NodeEmission:
@@ -481,15 +602,34 @@ def _tile(context: NodeContext) -> NodeEmission:
     """
     source = context.require_input(0)
     result = context.require_output(0)
-    repeats = context.constant_input(1)
-    if repeats is None:
-        raise CompileError(
-            f"Node `{context.label}`: `Tile` takes its repeat counts from "
-            f"`{context.require_input(1).name}`, which is not known at compile time; the "
-            "shape of the result then depends on input data, which the C compiler cannot "
-            "compile."
+    counts: tuple[int, ...] | None
+    if context.since_version == 1:
+        counts = tile_repeats(context.node, len(source.shape), context.constants)
+    else:
+        repeats = context.constant_input(1)
+        counts = (
+            tuple(int(c) for c in repeats.reshape(-1)) if repeats is not None else None
         )
-    counts = tuple(int(count) for count in repeats.reshape(-1))
+    checks = NodeEmission((), ())
+    if counts is None:
+        if len(result.shape) != len(source.shape):
+            raise CompileError(f"Node `{context.label}`: incompatible Tile ranks.")
+        counts = tuple(
+            out // dim if dim else 0 for dim, out in zip(source.shape, result.shape)
+        )
+        if context.since_version == 1:
+            checks = _legacy_tile_checks(context, counts)
+        else:
+            operand = context.require_input(1)
+            if operand.shape != (len(source.shape),):
+                raise CompileError(f"Node `{context.label}`: incompatible Tile ranks.")
+            conditions = [
+                f"{operand.expr}[{i}] != {count}"
+                if source.shape[i]
+                else f"{operand.expr}[{i}] < 0"
+                for i, count in enumerate(counts)
+            ]
+            checks = NodeEmission((), reject_if(context, conditions))
     if len(counts) != len(source.shape):
         raise CompileError(
             f"Node `{context.label}`: `Tile` was given {len(counts)} repeat count(s) for "
@@ -507,13 +647,14 @@ def _tile(context: NodeContext) -> NodeEmission:
     for axis, count in enumerate(counts):
         interleaved += [count, source.shape[axis]]
         source_strides += [0, strides[axis]]
-    return copy_elements(
+    copy = copy_elements(
         context,
         source=source,
         result=result,
         shape=interleaved,
         source_strides=source_strides,
     )
+    return _combined((checks, copy))
 
 
 def _block_shuffle(
@@ -555,14 +696,7 @@ def _depth_to_space(context: NodeContext) -> NodeEmission:
         context.require_output(0),
         (batch, depth, rows * block, columns * block),
     )
-    mode = context.attribute("mode", b"DCR")
-    mode = mode.decode() if isinstance(mode, bytes) else str(mode)
-    if mode not in ("DCR", "CRD"):
-        raise CompileError(
-            f"Node `{context.label}`: `DepthToSpace` asks for `mode` `{mode}`, which is "
-            "not one of the modes ONNX defines (`DCR`, `CRD`)."
-        )
-    if mode == "DCR":
+    if _block_mode(context) == "DCR":
         return _block_shuffle(
             context, (batch, block, block, depth, rows, columns), (0, 3, 4, 1, 5, 2)
         )
@@ -588,11 +722,26 @@ def _space_to_depth(context: NodeContext) -> NodeEmission:
     return _block_shuffle(
         context,
         (batch, channels, rows // block, block, columns // block, block),
-        (0, 3, 5, 1, 2, 4),
+        (0, 3, 5, 1, 2, 4) if _block_mode(context) == "DCR" else (0, 1, 3, 5, 2, 4),
     )
 
 
+def _block_mode(context: NodeContext) -> str:
+    mode = context.attribute("mode", b"DCR")
+    mode = mode.decode() if isinstance(mode, bytes) else str(mode)
+    if mode not in ("DCR", "CRD"):
+        raise CompileError(
+            f"Node `{context.label}`: `{context.node.op_type}` asks for `mode` `{mode}`, which is "
+            "not one of the modes ONNX defines (`DCR`, `CRD`)."
+        )
+    return mode
+
+
 def _image(context: NodeContext) -> tuple[int, int, int, int]:
+    if context.since_version < 13 or (
+        context.node.op_type == "SpaceToDepth" and context.since_version < 28
+    ):
+        verify_spatial_schema(context)
     source = context.require_input(0)
     if len(source.shape) != 4:
         raise CompileError(
@@ -623,6 +772,7 @@ register_kernel("", "Flatten", _FLATTEN_VERSIONS, _relabel)
 register_kernel("", "Squeeze", _SQUEEZE_VERSIONS, _relabel)
 register_kernel("", "Unsqueeze", _UNSQUEEZE_VERSIONS, _relabel)
 register_kernel("", "Transpose", _TRANSPOSE_VERSIONS, _transpose)
+register_kernel("", "StringConcat", (20,), _string_concat)
 register_kernel("", "Concat", _CONCAT_VERSIONS, _concat)
 register_kernel("", "Split", _SPLIT_VERSIONS, _split)
 register_kernel(
@@ -633,5 +783,5 @@ register_kernel(
 )
 register_kernel("", "Expand", _EXPAND_VERSIONS, _expand)
 register_kernel("", "Tile", _TILE_VERSIONS, _tile)
-register_kernel("", "DepthToSpace", _BLOCK_VERSIONS, _depth_to_space)
-register_kernel("", "SpaceToDepth", _BLOCK_VERSIONS, _space_to_depth)
+register_kernel("", "DepthToSpace", _DEPTH_TO_SPACE_VERSIONS, _depth_to_space)
+register_kernel("", "SpaceToDepth", _SPACE_TO_DEPTH_VERSIONS, _space_to_depth)

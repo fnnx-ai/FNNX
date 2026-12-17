@@ -240,7 +240,7 @@ def print_report(result: Any) -> None:
     print(f"  runtime dims: {runtime_dims}")
     print(f"  kernels:      {len(report['kernels'])} ({', '.join(report['kernels'])})")
     print(
-        f"  static mem:   {memory['static_bytes']} B "
+        f"  payload:      {memory['static_bytes']} B "
         f"(weights {memory['weights_bytes']}, arena {memory['arena_bytes']})"
     )
 
@@ -261,12 +261,13 @@ C_MAIN = """\
 
 int main(void)
 {{
+    static scoring_workspace_t workspace;
     /* Buffers are sized by the macros the header states, i.e. for the maximum
        batch; this call passes {batch} rows and only those are read and written. */
     float x[SCORING_INPUT_X_COUNT] = {{{values}}};
     float score[SCORING_OUTPUT_SCORE_COUNT];
 
-    if (scoring_run({batch}, x, score) != SCORING_OK) {{
+    if (scoring_run({batch}, x, score, &workspace) != SCORING_OK) {{
         return 1;
     }}
     for (int row = 0; row < {batch}; ++row) {{

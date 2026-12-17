@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -48,11 +49,12 @@ from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
 from fnnx.extras.compilers.c.errors import CompileError  # noqa: E402
-from fnnx.extras.compilers.c.onnx.folding import NONDETERMINISTIC_OPS  # noqa: E402
 from fnnx.extras.compilers.c.onnx.kernels import KERNELS  # noqa: E402
 from fnnx.extras.compilers.c.onnx.loader import (  # noqa: E402
     ML_DOMAIN,
+    OPTIMIZER_DOMAIN,
     SUPPORTED_DOMAINS,
+    _OPTIMIZER_INPUT_GROUPS,
     display_domain,
     max_supported_opset,
     normalize_domain,
@@ -83,26 +85,24 @@ DISPOSITIONS = (
     "unsupported",
 )
 
-# The ledger categories that cannot be a reason an *op* is unsupported. Two describe a test
-# rather than an op: a corpus test is out of scope because of the domain it imports and
-# dtype-limited because of the tensors it carries, neither of which is a property of an op the
-# supported domains define. The third, `op-not-implemented`, is the milestone category the
-# kernel tasks drive down, and admitting it here would reopen as a *disposition* the very
-# "not implemented yet" excuse the closed category set exists to refuse: a straggler is to be
-# implemented or refused for a structural reason, never parked in the table. What remains is
-# exactly the reasons this module re-derives from the compiler or from the op's own schema.
-_NOT_OP_REASONS = ("out-of-scope-domain", "unsupported-dtype", "op-not-implemented")
+# Corpus-specific limits, including samples from an unspecified random stream,
+# cannot excuse an unsupported operator.
+_NOT_OP_REASONS = (
+    "out-of-scope-domain",
+    "unsupported-dtype",
+    "rng-stream",
+    "op-not-implemented",
+)
 UNSUPPORTED_REASONS = tuple(
     category for category in LEDGER_CATEGORIES if category not in _NOT_OP_REASONS
 )
 
 # Where a reason names a family the compiler itself decides membership of, the set it decides
-# it from. A table cannot declare that an op is control flow, or a draw: it can only record
+# it from. A table cannot declare that an op is control flow: it can only record
 # what the compiler already rejects it as.
 _REASON_FAMILIES: Mapping[str, frozenset[str]] = {
     "control-flow": CONTROL_FLOW_OPS,
     "data-dependent-shape": DATA_DEPENDENT_SHAPE_OPS,
-    "random-op": NONDETERMINISTIC_OPS,
     "external-codec": CODEC_OPS,
 }
 
@@ -152,6 +152,9 @@ def _schemas() -> dict[tuple[str, str], Any]:
         (schema.domain, schema.name)
         for schema in onnx.defs.get_all_schemas_with_history()
         if schema.domain in SUPPORTED_DOMAINS
+        or (
+            schema.domain == OPTIMIZER_DOMAIN and schema.name in _OPTIMIZER_INPUT_GROUPS
+        )
     }
     return {
         (domain, op_type): onnx.defs.get_schema(
@@ -373,6 +376,30 @@ class Proof:
     oracle: ModelProto | None = None
 
 
+def _sequence_edit(erase: bool) -> Proof:
+    nodes = [helper.make_node("SequenceConstruct", ["X", "Z", "X"], ["items"])]
+    if erase:
+        nodes.append(helper.make_node("SequenceErase", ["items", "position"], ["rest"]))
+    nodes.append(
+        helper.make_node(
+            "ConcatFromSequence", ["rest" if erase else "items"], ["Y"], axis=0
+        )
+    )
+    return Proof(
+        _proof_model(
+            nodes,
+            inputs=[
+                helper.make_tensor_value_info(n, TensorProto.FLOAT, [2])
+                for n in ("X", "Z")
+            ],
+            initializer=[_constant("position", np.array(0, dtype=np.int64))]
+            if erase
+            else [],
+        ),
+        {"X": np.array([2.0, -3.0], np.float32), "Z": np.array([4.0, 1.0], np.float32)},
+    )
+
+
 def _windowed(op_type: str) -> Proof:
     """A window of a fixed length: the one operand the graph has to fix for it to compile."""
     return Proof(
@@ -504,10 +531,12 @@ def _constant(name: str, value: Any) -> Any:
 PROOFS = {
     ("", "BlackmanWindow"): lambda: _windowed("BlackmanWindow"),
     ("", "CenterCropPad"): _center_crop_pad,
+    ("", "ConcatFromSequence"): lambda: _sequence_edit(False),
     ("", "HammingWindow"): lambda: _windowed("HammingWindow"),
     ("", "HannWindow"): lambda: _windowed("HannWindow"),
     ("", "MelWeightMatrix"): _mel_weight_matrix,
     ("", "Range"): _range,
+    ("", "SequenceErase"): lambda: _sequence_edit(True),
     (ML_DOMAIN, ZIP_MAP): _zip_map,
 }
 
@@ -560,7 +589,7 @@ def test_a_disposition_the_registry_contradicts_fails_the_suite():
     """Both ways round: a kernel claimed for an op with none, and none for an op with one."""
     table = {
         **_table(),
-        ("", "NonZero"): {"disposition": "native-kernel"},
+        ("", "SequenceErase"): {"disposition": "native-kernel"},
         ("", "Add"): {
             "disposition": "unsupported",
             "reason": "data-dependent-shape",
@@ -573,7 +602,7 @@ def test_a_disposition_the_registry_contradicts_fails_the_suite():
     assert [
         problem
         for problem in problems
-        if "`NonZero`" in problem and "does not serve it" in problem
+        if "`SequenceErase`" in problem and "does not serve it" in problem
     ]
     assert [
         problem for problem in problems if "`Add`" in problem and "serves it" in problem
@@ -607,13 +636,13 @@ def test_a_reason_outside_the_ledger_categories_fails_the_suite():
     assert [problem for problem in problems if "which is not one of" in problem]
 
 
-def test_an_op_parked_as_not_yet_implemented_fails_the_suite():
-    """The ledger's milestone category is not a disposition: closure admits no backlog."""
+@pytest.mark.parametrize("reason", ["op-not-implemented", "rng-stream"])
+def test_a_corpus_exemption_cannot_excuse_an_unsupported_op(reason: str) -> None:
     table = {
         **_table(),
         ("", "NonZero"): {
             "disposition": "unsupported",
-            "reason": "op-not-implemented",
+            "reason": reason,
             "note": "invented",
         },
     }
@@ -628,7 +657,7 @@ def test_an_op_parked_as_not_yet_implemented_fails_the_suite():
 
 
 def test_a_reason_the_compiler_does_not_apply_to_the_op_fails_the_suite():
-    """A table cannot declare that an op is control flow, or a string op, or a draw."""
+    """A table cannot invent a structural limitation for an op."""
     table = {
         **_table(),
         ("", "NonZero"): {
@@ -706,17 +735,12 @@ def test_calling_an_op_the_corpus_runs_unsupported_fails_the_suite():
     ]
 
 
-def test_an_exclusion_the_table_says_is_served_fails_the_suite():
-    """`op-not-implemented` cannot be claimed for a graph of ops the table says are served."""
-    _, unimplemented = _corpus_ops()
-    assert unimplemented, "the ledger excludes nothing as `op-not-implemented`"
-    name, ops = sorted(unimplemented.items())[0]
-    table = {
-        **_table(),
-        **{key: {"disposition": "native-kernel"} for key in ops},
-    }
-
-    problems = _problems(table)
+def test_an_exclusion_the_table_says_is_served_fails_the_suite() -> None:
+    """The check must also work when the real ledger has no missing kernels."""
+    name = "synthetic_exclusion"
+    excluded = {name: frozenset({("", "Relu"), ("", "Add")})}
+    with patch(f"{__name__}._corpus_ops", return_value=(frozenset(), excluded)):
+        problems = _ledger_problems(_table())
 
     assert [
         problem
@@ -740,7 +764,7 @@ def test_every_op_served_without_a_kernel_has_evidence():
 def test_an_unproven_claim_to_serve_an_op_fails_the_suite():
     table = {
         **_table(),
-        ("", "NonZero"): {
+        ("", "RandomUniform"): {
             "disposition": "folding-or-graph-pass",
             "note": "invented",
         },
@@ -748,7 +772,7 @@ def test_an_unproven_claim_to_serve_an_op_fails_the_suite():
 
     unevidenced = _unevidenced(table)
 
-    assert [entry for entry in unevidenced if "`NonZero`" in entry]
+    assert [entry for entry in unevidenced if "`RandomUniform`" in entry]
 
 
 @pytest.mark.parametrize(
@@ -781,8 +805,7 @@ def test_a_range_below_the_revision_the_evaluator_can_be_vouched_for_is_refused(
     ONNX revised the op at opset 27, so at any older one the evaluator folding runs the node
     through implements a revision the compiler cannot vouch for. The rule the whole compiler
     is built on — never serve semantics nothing can confirm — makes that a compile error
-    naming the op, not a folded value, and that is what the ledger's remaining
-    `op-not-implemented` exclusion is.
+    naming the op. The older integer range rule does not apply to float inputs.
     """
     model = _range().model
     del model.opset_import[:]

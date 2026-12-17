@@ -11,10 +11,50 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from onnx import TensorProto, defs
+
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.kernels import NodeContext
 
 AUTO_PAD_MODES = ("NOTSET", "SAME_UPPER", "SAME_LOWER", "VALID")
+
+
+def verify_spatial_schema(context: NodeContext) -> None:
+    """Check a fixed-arity spatial op before sharing its kernel across revisions."""
+    schema = defs.get_schema(context.node.op_type, context.since_version)
+    label = f"Node `{context.label}`: `{schema.name}` at opset {context.opset_version}"
+    seen: set[str] = set()
+    for attr in context.node.attribute:
+        declared = schema.attributes.get(attr.name)
+        if attr.name in seen or declared is None or attr.type != declared.type:
+            raise CompileError(
+                f"{label} has an invalid or repeated attribute `{attr.name}`."
+            )
+        seen.add(attr.name)
+    for name, declared in schema.attributes.items():
+        if declared.required and name not in seen:
+            raise CompileError(f"{label} requires `{name}`.")
+
+    types = {c.type_param_str: c.allowed_type_strs for c in schema.type_constraints}
+    bindings: dict[str, int] = {}
+    for ports, formals in (
+        (context.inputs, schema.inputs),
+        (context.outputs, schema.outputs),
+    ):
+        if len(ports) > len(formals):
+            raise CompileError(f"{label} has too many operands.")
+        for index, formal in enumerate(formals):
+            port = ports[index] if index < len(ports) else None
+            if port is None:
+                if formal.option == defs.OpSchema.FormalParameterOption.Single:
+                    raise CompileError(f"{label} requires `{formal.name}`.")
+                continue
+            dtype = TensorProto.DataType.Name(port.elem_type).lower()
+            key = formal.type_str
+            if f"tensor({dtype})" not in types.get(key, [key]) or (
+                bindings.setdefault(key, port.elem_type) != port.elem_type
+            ):
+                raise CompileError(f"{label} cannot use `{dtype}` for `{formal.name}`.")
 
 
 def auto_pad_mode(context: NodeContext) -> str:
@@ -110,6 +150,35 @@ def resolve_pads(
         begins.append(smaller if mode == "SAME_UPPER" else larger)
         ends.append(larger if mode == "SAME_UPPER" else smaller)
     return tuple(begins), tuple(ends)
+
+
+def pool_positions(
+    input_shape: Sequence[int],
+    window_shape: Sequence[int],
+    dilations: Sequence[int],
+    strides: Sequence[int],
+    begins: Sequence[int],
+    ends: Sequence[int],
+    *,
+    ceil_mode: bool,
+) -> tuple[int, ...]:
+    """How many windows fit each axis, under `ceil_mode`'s rounding.
+
+    Rounding up lets the last window reach past the operand's padded end, where the taps
+    beyond the pads are simply not read — unless it would *start* past the padding, in which
+    case the window would be nothing but padding and ONNX drops the position instead.
+    """
+    positions = []
+    for extent, window, dilation, stride, begin, end in zip(
+        input_shape, window_shape, dilations, strides, begins, ends
+    ):
+        reach = extent + begin + end - (window - 1) * dilation - 1
+        if not ceil_mode:
+            positions.append(reach // stride + 1)
+            continue
+        count = -(-reach // stride) + 1
+        positions.append(count - 1 if (count - 1) * stride >= extent + begin else count)
+    return tuple(positions)
 
 
 def output_extents(

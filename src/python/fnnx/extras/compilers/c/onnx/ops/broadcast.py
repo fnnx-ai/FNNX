@@ -15,8 +15,16 @@ from string import Template
 
 from onnx import TensorProto
 
-from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, c_type
-from fnnx.extras.compilers.c.onnx.emit import scalar_literal
+from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    BINARY_FORMATS,
+    FLOAT_TYPES,
+    HALF_TYPES,
+    POINTWISE_FORMATS,
+    c_type,
+    element_type_name,
+)
+from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS, scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
@@ -24,21 +32,26 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     TensorRef,
     broadcast_strides,
 )
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import (
+    LEGACY_UNARY,
+    validate_legacy_math,
+)
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 _POINTWISE_TEMPLATE = Template("""\
-static void $name(
+static $returns $name(
 $parameters,
     size_t count)
 {
     size_t index;
     for (index = 0; index < count; ++index) {
-$reads
+$reads$checks
         out[index] = $expression;
-    }
+    }$finish
 }""")
 
 _BROADCAST_TEMPLATE = Template("""\
-static void $name(
+static $returns $name(
 $parameters,
     size_t count,
     int rank,
@@ -55,9 +68,9 @@ $offsets
             remainder /= shape[axis];
 $accumulate
         }
-$reads
+$reads$checks
         out[index] = $expression;
-    }
+    }$finish
 }""")
 
 # numpy's `minimum`/`maximum`, which ONNX's Min, Max, Clip, HardSigmoid and Celu are all
@@ -90,6 +103,7 @@ def elementwise(
     context: NodeContext,
     *,
     expression: str,
+    checks: Sequence[str] = (),
     operands: Sequence[TensorRef],
     result: TensorRef,
     scalars: Sequence[Scalar] = (),
@@ -103,7 +117,20 @@ def elementwise(
     differs for a reason the operand types do not capture, such as an attribute that selects
     between two formulas; `helpers` are functions the expression calls, emitted first.
     """
+    # Decode scalars inside the loop, preserving the compact tensor storage.
+    conversions = None
+    if operands and operands[0].elem_type in POINTWISE_FORMATS.get(
+        context.node.op_type, ()
+    ):
+        conversions = Conversions(context.prefix)
+        variant += "_" + element_type_name(operands[0].elem_type).lower()
+        if result.elem_type in BINARY_FORMATS:
+            expression = conversions.write(result.elem_type, expression)
     aligned = all(operand.shape == result.shape for operand in operands)
+    if aligned and any(operand.uniform for operand in operands):
+        variant += "_uniform_" + "_".join(
+            str(i) for i, operand in enumerate(operands) if operand.uniform
+        )
     name = _kernel_name(context, operands, result, variant, aligned)
     parameters = [f"    {c_type(result.elem_type)}* out"]
     parameters += [
@@ -116,12 +143,22 @@ def elementwise(
     arguments = [result.expr, *(operand.expr for operand in operands)]
     arguments += [scalar_literal(scalar.value, scalar.elem_type) for scalar in scalars]
 
+    common = {
+        "name": name,
+        "parameters": ",\n".join(parameters),
+        "returns": "int" if checks else "void",
+        "checks": "".join(f"\n        {line}" for line in checks),
+        "expression": expression,
+        "finish": "\n    return 0;" if checks else "",
+    }
     if aligned:
         definition = _POINTWISE_TEMPLATE.substitute(
-            name=name,
-            parameters=",\n".join(parameters),
-            reads=_reads(operands, lambda index: "index"),
-            expression=expression,
+            **common,
+            reads=_reads(
+                operands,
+                lambda index: "0" if operands[index].uniform else "index",
+                conversions,
+            ),
         )
         call = _call(name, [*arguments, f"{result.elem_count}u"])
     else:
@@ -130,8 +167,7 @@ def elementwise(
             for operand in operands
         ]
         definition = _BROADCAST_TEMPLATE.substitute(
-            name=name,
-            parameters=",\n".join(parameters),
+            **common,
             stride_parameters=",\n".join(
                 f"    const size_t* strides{index}" for index in range(len(operands))
             ),
@@ -142,8 +178,7 @@ def elementwise(
                 f"            offset{index} += coordinate * strides{index}[axis];"
                 for index in range(len(operands))
             ),
-            reads=_reads(operands, lambda index: f"offset{index}"),
-            expression=expression,
+            reads=_reads(operands, lambda index: f"offset{index}", conversions),
         )
         call = _call(
             name,
@@ -155,8 +190,23 @@ def elementwise(
                 *(extents(stride) for stride in strides),
             ],
         )
+    if checks:
+        status = f"{context.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        call = f"if ({call.removesuffix(';')} != 0) return {status};"
+    if conversions is not None:
+        helpers = (*conversions.helpers, *helpers)
+    # Both loops load all scalars before storing out[index]. A broadcast
+    # operand may be needed at another index, so only allow full-shape reads.
     return NodeEmission(
-        functions=(*helpers, CFunction(name, definition)), statements=(call,)
+        functions=(*helpers, CFunction(name, definition)),
+        statements=(call,),
+        inplace_pairs=tuple(
+            (operand.expr, result.expr)
+            for operand in operands
+            if operand.shape == result.shape
+            and operand.elem_type == result.elem_type != TensorProto.STRING
+            and not operand.uniform
+        ),
     )
 
 
@@ -170,9 +220,16 @@ def pointwise(
 ) -> NodeEmission:
     """A kernel for a one-operand op, whose formula is `template` over the local `x0`."""
     result = context.require_output(0)
+    if context.since_version == 1 and context.node.op_type in LEGACY_UNARY:
+        validate_legacy_math(context)
+        if context.require_input(0).shape != result.shape:
+            raise CompileError(f"Node `{context.label}` cannot change shape.")
     return elementwise(
         context,
-        expression=expand(template, result.elem_type),
+        expression=expand(
+            template,
+            TensorProto.FLOAT if result.elem_type in HALF_TYPES else result.elem_type,
+        ),
         operands=(context.require_input(0),),
         result=result,
         scalars=scalars,
@@ -219,12 +276,20 @@ def math_suffix(elem_type: int) -> str:
     return "" if elem_type == TensorProto.DOUBLE else "f"
 
 
-def _reads(operands: Sequence[TensorRef], offset: Callable[[int], str]) -> str:
-    return "\n".join(
-        f"        const {c_type(operand.elem_type)} x{index} = "
-        f"in{index}[{offset(index)}];"
-        for index, operand in enumerate(operands)
-    )
+def _reads(
+    operands: Sequence[TensorRef],
+    offset: Callable[[int], str],
+    conversions: Conversions | None,
+) -> str:
+    lines = []
+    for index, operand in enumerate(operands):
+        value = f"in{index}[{offset(index)}]"
+        element = c_type(operand.elem_type)
+        if conversions is not None and operand.elem_type in BINARY_FORMATS:
+            value = conversions.read(operand.elem_type, value)
+            element = "float"
+        lines.append(f"        const {element} x{index} = {value};")
+    return "\n".join(lines)
 
 
 def _call(name: str, arguments: Sequence[str]) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from string import Template
 
@@ -10,18 +11,22 @@ from onnx import TensorProto
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
     FLOAT_TYPES,
+    HALF_TYPES,
     UNSIGNED_TYPES,
     c_type,
+    element_bits,
     element_type_name,
 )
-from fnnx.extras.compilers.c.onnx.emit import scalar_literal
+from fnnx.extras.compilers.c.onnx.emit import INVALID_ARGUMENT_STATUS, scalar_literal
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
     NodeEmission,
+    TensorRef,
     copy_tensor,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.ops.axes import verify_same_shape
 from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     Scalar,
     combiner,
@@ -30,36 +35,41 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     math_suffix,
     pointwise,
 )
+from fnnx.extras.compilers.c.onnx.ops.casts import integer_range, integer_result
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import (
+    right_operand,
+    validate_legacy_math,
+)
+from fnnx.extras.compilers.c.onnx.ops.seeded import seeded_dropout
 
 # Numpy-style multidirectional broadcasting arrived at opset 7; 13 and 14 only widened the
 # type constraints.
-_ARITHMETIC_VERSIONS = (7, 13, 14)
+_ARITHMETIC_VERSIONS = (1, 6, 7, 13, 14)
 _ARITHMETIC_OPERATORS = {"Add": "+", "Sub": "-", "Mul": "*", "Div": "/"}
 
 # The variadic families took equal shapes until opset 8 introduced broadcasting; the later
 # revisions widened types. Sum and Mean were never defined for the integer families.
-_EXTREMUM_VERSIONS = (8, 12, 13)
-_ACCUMULATE_VERSIONS = (8, 13)
+_EXTREMUM_VERSIONS = (1, 6, 8, 12, 13)
+_ACCUMULATE_VERSIONS = (1, 6, 8, 13)
 
 # Pow-7 introduced broadcasting, 12 let the exponent carry its own type, and 13 and 15 only
 # widened the type constraints.
-_POW_VERSIONS = (7, 12, 13, 15)
-_MOD_VERSIONS = (10, 13)
+_POW_VERSIONS = (1, 7, 12, 13, 15)
+_MOD_VERSIONS = (10, 13, 28)
 # Identity has never changed for tensors; every revision listed adds element or container
 # types, and the ones this compiler does not support are rejected before dispatch.
 _IDENTITY_VERSIONS = (1, 13, 14, 16, 19, 21, 23, 24, 25)
 # Dropout-7 is inference-only; 10 made the mask output boolean; 12 added the ratio and
 # training_mode inputs; 13 and 22 only changed which element types are allowed. The kernel
 # takes the mask's element type from the graph, so the same code serves all of them.
-_DROPOUT_VERSIONS = (7, 10, 12, 13, 22)
-# Clip-6 carries its bounds as attributes and 11 moved them into optional inputs; 12 and 13
-# widened the types.
-_CLIP_ATTRIBUTE_VERSIONS = (6,)
+_DROPOUT_VERSIONS = (1, 6, 7, 10, 12, 13, 22)
+# Clip-1 and Clip-6 carry bounds as attributes. Revision 11 moved them into optional
+# inputs and 12 and 13 widened the types.
+_CLIP_ATTRIBUTE_VERSIONS = (1, 6)
 _CLIP_INPUT_VERSIONS = (11, 12, 13)
 
 # Ops with one operand whose result is a libm call or a short expression over it, each with
-# the schema revisions the formula covers. The legacy revision 1 of the older ones carried a
-# `consumed_inputs` attribute and is left unregistered.
+# the schema revisions the formula covers.
 _UNARY_MATH: dict[str, tuple[tuple[int, ...], str]] = {
     "Acos": ((7, 22), "acos$f(x0)"),
     "Acosh": ((9, 22), "acosh$f(x0)"),
@@ -67,31 +77,33 @@ _UNARY_MATH: dict[str, tuple[tuple[int, ...], str]] = {
     "Asinh": ((9, 22), "asinh$f(x0)"),
     "Atan": ((7, 22), "atan$f(x0)"),
     "Atanh": ((9, 22), "atanh$f(x0)"),
-    "Ceil": ((6, 13), "ceil$f(x0)"),
+    "Ceil": ((1, 6, 13), "ceil$f(x0)"),
     "Cos": ((7, 22), "cos$f(x0)"),
     "Cosh": ((9, 22), "cosh$f(x0)"),
     "Erf": ((9, 13), "erf$f(x0)"),
-    "Exp": ((6, 13), "exp$f(x0)"),
-    "Floor": ((6, 13), "floor$f(x0)"),
-    "Log": ((6, 13), "log$f(x0)"),
-    "Reciprocal": ((6, 13), "$one / x0"),
+    "Exp": ((1, 6, 13), "exp$f(x0)"),
+    "Floor": ((1, 6, 13), "floor$f(x0)"),
+    "Log": ((1, 6, 13), "log$f(x0)"),
+    "Reciprocal": ((1, 6, 13), "$one / x0"),
     # ONNX rounds halves to even, which `rint` does under C's default rounding mode.
     "Round": ((11, 22), "rint$f(x0)"),
     "Sin": ((7, 22), "sin$f(x0)"),
     "Sinh": ((9, 22), "sinh$f(x0)"),
-    "Sqrt": ((6, 13), "sqrt$f(x0)"),
+    "Sqrt": ((1, 6, 13), "sqrt$f(x0)"),
     "Tan": ((7, 22), "tan$f(x0)"),
-    "Tanh": ((6, 13), "tanh$f(x0)"),
+    "Tanh": ((1, 6, 13), "tanh$f(x0)"),
 }
 
 # Abs, Neg and Sign serve the integer families as well, where the sign has to be read off a
 # comparison rather than from libm.
 _SIGN_VERSIONS = (9, 13)
-_ABS_VERSIONS = _NEG_VERSIONS = (6, 13)
+_ABS_VERSIONS = _NEG_VERSIONS = (1, 6, 13)
 
 _FLOORED_MOD_TEMPLATE = Template("""\
 static $element $name($element left, $element right)
 {
+    /* Avoid division by zero and INT_MIN / -1, both undefined in C. */
+    if (!right || right == -1) return 0;
     $element remainder = left % right;
     /* C truncates toward zero; ONNX's fmod=0 takes the divisor's sign, as numpy does. */
     if (remainder != 0 && ((remainder < 0) != (right < 0))) {
@@ -99,6 +111,20 @@ static $element $name($element left, $element right)
     }
     return remainder;
 }""")
+
+_FLOAT_MOD_TEMPLATE = Template("""\
+static $element $name($element left, $element right)
+{
+    if (!isfinite(left) || isnan(right) || right == 0) return NAN;
+    $element remainder = isinf(right) ? left : fmod$suffix(left, right);
+$adjust
+    return remainder;
+}""")
+
+_FLOAT_FLOOR_ADJUST = Template("""\
+    if (remainder == 0) return copysign$suffix(0, right);
+    if ((remainder < 0) != (right < 0)) remainder += right;""")
+
 
 # Integer exponentiation, which numpy performs exactly rather than through `pow`. The
 # squaring runs in the unsigned counterpart of the element type so that an overflow wraps —
@@ -113,12 +139,12 @@ $guard    {
         uint64_t remaining = (uint64_t)exponent;
         while (remaining > 0) {
             if (remaining & 1) {
-                accumulator = ($unsigned)(accumulator * factor);
+                accumulator = ($unsigned)((uintmax_t)accumulator * factor);
             }
-            factor = ($unsigned)(factor * factor);
+            factor = ($unsigned)((uintmax_t)factor * factor);
             remaining >>= 1;
         }
-        return ($element)accumulator;
+        return $store;
     }
 }""")
 
@@ -138,28 +164,63 @@ _UNSIGNED_COUNTERPARTS: dict[int, int] = {
 }
 
 
+def _variadic_operands(context: NodeContext) -> tuple[TensorRef, ...]:
+    if context.since_version < 8:
+        validate_legacy_math(context)
+    operands = tuple(context.require_input(i) for i in range(len(context.inputs)))
+    if context.since_version < 8 and any(
+        x.shape != context.require_output(0).shape for x in operands
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: expected equal shapes before opset 8."
+        )
+    return operands
+
+
 def _arithmetic(context: NodeContext, *, operator: str) -> NodeEmission:
+    result = context.require_output(0)
+    expression = f"x0 {operator} x1"
+    helpers: list[CFunction] = []
+    checks: tuple[str, ...] = ()
+    if result.elem_type not in FLOAT_TYPES | HALF_TYPES:
+        if operator == "/":
+            checks = ("if (!x1) return 1;",)
+            if result.elem_type not in UNSIGNED_TYPES:
+                minimum = f"INT{element_bits(result.elem_type)}_MIN"
+                expression = f"x0 == {minimum} && x1 == -1 ? x0 : x0 / x1"
+        else:
+            # Even unsigned 16-bit operands can promote to signed int on multiply.
+            expression = integer_result(
+                context, f"(uintmax_t)x0 {operator} (uintmax_t)x1", helpers
+            )
     return elementwise(
         context,
-        expression=f"x0 {operator} x1",
-        operands=(context.require_input(0), context.require_input(1)),
-        result=context.require_output(0),
+        expression=expression,
+        operands=(context.require_input(0), right_operand(context)),
+        result=result,
+        helpers=helpers,
+        checks=checks,
     )
 
 
 def _extremum(context: NodeContext, *, largest: bool) -> NodeEmission:
     """Min or Max over any number of operands, folded left as the reference folds them."""
-    operands = tuple(
-        context.require_input(index) for index in range(len(context.inputs))
-    )
+    operands = _variadic_operands(context)
     result = context.require_output(0)
     expression = "x0"
     helpers: tuple[CFunction, ...] = ()
     if len(operands) > 1:
-        helper = combiner(context, result.elem_type, largest=largest)
+        compute = (
+            TensorProto.FLOAT if result.elem_type in HALF_TYPES else result.elem_type
+        )
+        helper = combiner(context, compute, largest=largest)
         helpers = (helper,)
         for index in range(1, len(operands)):
-            expression = f"{helper.name}({expression}, x{index})"
+            # numpy's float16 extrema preserve the left zero on a tie.
+            if result.elem_type == TensorProto.FLOAT16:
+                expression = f"{helper.name}(x{index}, {expression})"
+            else:
+                expression = f"{helper.name}({expression}, x{index})"
     return elementwise(
         context,
         expression=expression,
@@ -171,9 +232,7 @@ def _extremum(context: NodeContext, *, largest: bool) -> NodeEmission:
 
 def _accumulate(context: NodeContext, *, average: bool) -> NodeEmission:
     """Sum or Mean: the operands added in order, and for Mean divided by how many there are."""
-    operands = tuple(
-        context.require_input(index) for index in range(len(context.inputs))
-    )
+    operands = _variadic_operands(context)
     result = context.require_output(0)
     total = " + ".join(f"x{index}" for index in range(len(operands)))
     expression = (
@@ -188,19 +247,33 @@ def _mod(context: NodeContext) -> NodeEmission:
     left = context.require_input(0)
     right = context.require_input(1)
     result = context.require_output(0)
-    truncated = bool(context.attribute("fmod", 0))
-    if result.elem_type in FLOAT_TYPES and not truncated:
+    truncated = context.int_attribute("fmod")
+    if truncated not in (0, 1):
+        raise CompileError(f"Node `{context.label}`: Mod requires fmod=0 or 1.")
+    floating = result.elem_type in FLOAT_TYPES | HALF_TYPES
+    if floating and not truncated and context.since_version < 28:
         raise CompileError(
             f"Node `{context.label}`: Mod on `{element_type_name(result.elem_type)}` "
             "tensors requires the `fmod` attribute to be 1, as the ONNX spec does."
         )
     helpers: tuple[CFunction, ...] = ()
-    if result.elem_type in FLOAT_TYPES:
-        expression = f"fmod{math_suffix(result.elem_type)}(x0, x1)"
-        variant = "_truncated"
+    if floating:
+        variant = "_truncated" if truncated else "_floored"
+        element = "double" if result.elem_type == TensorProto.DOUBLE else "float"
+        name = f"{context.prefix}{variant}_mod_{element}"
+        suffix = math_suffix(result.elem_type)
+        definition = _FLOAT_MOD_TEMPLATE.substitute(
+            name=name,
+            element=element,
+            suffix=suffix,
+            adjust="" if truncated else _FLOAT_FLOOR_ADJUST.substitute(suffix=suffix),
+        )
+        helpers = (CFunction(name, definition),)
+        expression = f"{name}(x0, x1)"
     elif truncated or result.elem_type in UNSIGNED_TYPES:
         # For the unsigned families both definitions agree: no remainder is ever negative.
-        expression = "x0 % x1"
+        guard = "!x1" if result.elem_type in UNSIGNED_TYPES else "!x1 || x1 == -1"
+        expression = f"({guard}) ? 0 : x0 % x1"
         variant = "_truncated"
     else:
         name = f"{context.prefix}_floored_mod_{c_type(result.elem_type)}"
@@ -227,29 +300,40 @@ def _mod(context: NodeContext) -> NodeEmission:
 def _pow(context: NodeContext) -> NodeEmission:
     """Pow, whose exponent carries an element type of its own from opset 12 on."""
     base = context.require_input(0)
-    exponent = context.require_input(1)
+    exponent = right_operand(context)
     result = context.require_output(0)
-    helpers: tuple[CFunction, ...] = ()
+    helpers: list[CFunction] = []
+    checks: tuple[str, ...] = ()
     if result.elem_type in FLOAT_TYPES and exponent.elem_type == result.elem_type:
         expression = f"pow{math_suffix(result.elem_type)}(x0, x1)"
-    elif result.elem_type in FLOAT_TYPES or exponent.elem_type in FLOAT_TYPES:
+    elif result.elem_type in FLOAT_TYPES:
         # numpy promotes a mixed pair to float64 and casts the result back to the base's
         # type, so the double-precision call is what has to be matched here.
         expression = f"({c_type(result.elem_type)})pow((double)x0, (double)x1)"
+    elif exponent.elem_type in FLOAT_TYPES:
+        checks = (
+            "const double value = trunc(pow((double)x0, (double)x1));",
+            f"if (!({integer_range(result.elem_type, 'value')})) return 1;",
+        )
+        expression = f"({c_type(result.elem_type)})value"
     else:
-        helper = _integer_pow(context, result.elem_type, exponent.elem_type)
-        helpers = (helper,)
+        store = integer_result(context, "accumulator", helpers)
+        helper = _integer_pow(context, result.elem_type, exponent.elem_type, store)
+        helpers.append(helper)
         expression = f"{helper.name}(x0, x1)"
     return elementwise(
         context,
         expression=expression,
         operands=(base, exponent),
+        checks=checks,
         result=result,
         helpers=helpers,
     )
 
 
-def _integer_pow(context: NodeContext, elem_type: int, exponent_type: int) -> CFunction:
+def _integer_pow(
+    context: NodeContext, elem_type: int, exponent_type: int, store: str
+) -> CFunction:
     name = f"{context.prefix}_integer_pow_{c_type(elem_type)}_{c_type(exponent_type)}"
     return CFunction(
         name,
@@ -258,6 +342,7 @@ def _integer_pow(context: NodeContext, elem_type: int, exponent_type: int) -> CF
             element=c_type(elem_type),
             exponent=c_type(exponent_type),
             unsigned=c_type(_UNSIGNED_COUNTERPARTS[elem_type]),
+            store=store,
             guard="" if exponent_type in UNSIGNED_TYPES else _NEGATIVE_EXPONENT_GUARD,
         ),
     )
@@ -265,11 +350,19 @@ def _integer_pow(context: NodeContext, elem_type: int, exponent_type: int) -> CF
 
 def _abs(context: NodeContext) -> NodeEmission:
     result = context.require_output(0)
-    if result.elem_type in FLOAT_TYPES:
+    if result.elem_type in FLOAT_TYPES | HALF_TYPES:
         return pointwise(context, "fabs$f(x0)")
     if result.elem_type in UNSIGNED_TYPES:
         return pointwise(context, "x0")
-    return pointwise(context, "(x0 < $zero) ? ($element)-x0 : x0")
+    minimum = f"INT{element_bits(result.elem_type)}_MIN"
+    return pointwise(context, f"x0 < 0 && x0 != {minimum} ? -x0 : x0")
+
+
+def _neg(context: NodeContext) -> NodeEmission:
+    dtype = context.require_output(0).elem_type
+    if dtype in FLOAT_TYPES | HALF_TYPES:
+        return pointwise(context, "-x0")
+    return pointwise(context, f"x0 == INT{element_bits(dtype)}_MIN ? x0 : -x0")
 
 
 def _sign(context: NodeContext) -> NodeEmission:
@@ -338,25 +431,66 @@ def _clip_from_inputs(context: NodeContext) -> NodeEmission:
     )
 
 
-def _dropout(context: NodeContext) -> NodeEmission:
-    """Dropout in inference mode: the data unchanged, and a mask of ones where asked for.
-
-    Training mode samples a mask, which no compiled artifact can reproduce, so it is a
-    compile error unless the graph proves the mode off.
-    """
-    training_mode = context.optional_input(2)
-    mode = context.constant_input(2)
-    if training_mode is not None and (mode is None or mode.any()):
+def _dropout_training(
+    context: NodeContext, mask: TensorRef | None
+) -> tuple[str, ...] | NodeEmission:
+    mode = context.optional_input(2)
+    if mode is None:
+        return ()
+    ratio = context.optional_input(1)
+    if (
+        mode.shape
+        or mode.elem_type != TensorProto.BOOL
+        or (ratio is not None and (ratio.shape or ratio.elem_type not in FLOAT_TYPES))
+    ):
         raise CompileError(
-            f"Node `{context.label}`: Dropout is supported in inference mode only, but "
-            f"`{training_mode.name}` is not a compile-time false; the training-mode mask "
-            "is drawn at random and cannot be compiled."
+            f"Node `{context.label}`: expected scalar boolean mode and floating-point ratio."
         )
+    training = context.constant_input(2)
+    if training is not None and not training.any():
+        return ()
+    fixed_ratio = context.constant_input(1)
+    if fixed_ratio is not None and not fixed_ratio.any():
+        return ()
+    if context.node.attribute:
+        return seeded_dropout(context, mode, ratio, mask)
+    if ratio is None or (training is not None and fixed_ratio is not None):
+        raise CompileError(
+            f"Node `{context.label}`: Dropout requires inference mode or zero ratio, but "
+            f"`{mode.name}` permits a random training mask."
+        )
+    # Inference ignores the ratio. In training only exactly zero (including
+    # negative zero) is deterministic. A NaN or any nonzero value is rejected.
+    return (
+        f"if ({mode.expr}[0] && {ratio.expr}[0] != 0) {{\n"
+        f"    return {context.prefix.upper()}_{INVALID_ARGUMENT_STATUS};\n}}",
+    )
+
+
+def _dropout(context: NodeContext) -> NodeEmission:
+    if context.since_version <= 6:
+        validate_legacy_math(context)
+        if context.attribute("is_test", 0) != 1:
+            raise CompileError(
+                f"Node `{context.label}`: legacy Dropout requires is_test=1."
+            )
+    source = context.require_input(0)
     result = context.require_output(0)
-    emission = copy_tensor(context.require_input(0), result)
+    verify_same_shape(context, source, result)
     mask = context.outputs[1] if len(context.outputs) > 1 else None
+    if mask is not None:
+        verify_same_shape(context, result, mask)
+        mask_type = source.elem_type if context.since_version <= 7 else TensorProto.BOOL
+        if mask.elem_type != mask_type:
+            raise CompileError(
+                f"Node `{context.label}`: invalid Dropout mask element type."
+            )
+    guard = _dropout_training(context, mask)
+    if isinstance(guard, NodeEmission):
+        return guard
+    emission = copy_tensor(source, result)
     if mask is None:
-        return emission
+        return replace(emission, statements=guard + emission.statements)
     ones = elementwise(
         context,
         expression=expand("$one", mask.elem_type),
@@ -366,7 +500,7 @@ def _dropout(context: NodeContext) -> NodeEmission:
     )
     return NodeEmission(
         functions=emission.functions + ones.functions,
-        statements=emission.statements + ones.statements,
+        statements=guard + emission.statements + ones.statements,
     )
 
 
@@ -392,7 +526,7 @@ register_kernel("", "Mean", _ACCUMULATE_VERSIONS, partial(_accumulate, average=T
 register_kernel("", "Mod", _MOD_VERSIONS, _mod)
 register_kernel("", "Pow", _POW_VERSIONS, _pow)
 register_kernel("", "Abs", _ABS_VERSIONS, _abs)
-register_kernel("", "Neg", _NEG_VERSIONS, partial(pointwise, template="-x0"))
+register_kernel("", "Neg", _NEG_VERSIONS, _neg)
 register_kernel("", "Sign", _SIGN_VERSIONS, _sign)
 register_kernel("", "Clip", _CLIP_ATTRIBUTE_VERSIONS, _clip_from_attributes)
 register_kernel("", "Clip", _CLIP_INPUT_VERSIONS, _clip_from_inputs)

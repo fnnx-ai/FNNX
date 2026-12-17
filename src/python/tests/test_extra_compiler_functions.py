@@ -9,6 +9,7 @@ what an expanded artifact must produce comes from `onnx.reference.ReferenceEvalu
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,11 +26,13 @@ from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
 from fnnx.extras.compilers.c.onnx import codegen  # noqa: E402
+from fnnx.extras.compilers.c.onnx.folding import free_names  # noqa: E402
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model  # noqa: E402
 from fnnx.extras.compilers.c.onnx.functions import (  # noqa: E402
     Expansion,
     expand_function,
     function_body,
+    function_model,
 )
 from fnnx.extras.compilers.c.onnx.kernels import KERNELS  # noqa: E402
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel, resolve_opsets  # noqa: E402
@@ -38,10 +41,6 @@ from fnnx.extras.compilers.c.onnx.loader import LoadedModel, resolve_opsets  # n
 # ONNX defines it by a function body, and that body — one `HardSigmoid` and one `Mul` — is
 # made of ops this compiler does serve.
 HARD_SWISH_OPSET = 22
-# `Bernoulli` at 22 is the other side of it: a body built on `RandomUniformLike`, which
-# draws at random and can never be compiled into a static artifact — so it stays the
-# fallback's failing case however far kernel coverage grows.
-BERNOULLI_OPSET = 22
 # `Clip`'s body is context-dependent, which is what the specialization tests need; dispatch
 # never reaches it, since a native kernel serves the op.
 CLIP_OPSET = 13
@@ -49,9 +48,8 @@ LAYER_NORM_OPSET = 17
 # `CenterCropPad` at 18 is the case for an operand's *value* reaching a body: its own
 # reads the extents it crops to out of a tensor, and no kernel serves the op.
 CENTER_CROP_PAD_OPSET = 18
-# Older than every registered `Add` kernel, and an opset at which ONNX defines no body for
-# the op — so dispatch runs out of options with kernels registered for the op all the same.
-LEGACY_ADD_OPSET = 6
+# Mod has no schema or function body before opset 10.
+PRE_MOD_OPSET = 9
 
 requires_c_compiler = pytest.mark.skipif(
     not any(shutil.which(name) for name in harness.COMPILER_CANDIDATES),
@@ -110,6 +108,7 @@ def test_a_function_defined_op_compiles_and_matches_the_reference(
     outputs = compiled.run({"x": values})
 
     expected = ReferenceEvaluator(model).run(None, {"x": values})
+    assert isinstance(expected, list)
     np.testing.assert_array_equal(outputs["y"], expected[0])
 
 
@@ -138,6 +137,7 @@ def test_a_context_dependent_body_carries_the_type_castlike_reads_off_its_operan
     outputs = compile_onnx(model, tmp_path).load().run(feeds)
 
     expected = ReferenceEvaluator(model).run(None, feeds)
+    assert isinstance(expected, list)
     np.testing.assert_array_equal(outputs["y"], expected[0])
 
 
@@ -182,21 +182,24 @@ def test_a_kernel_the_registry_cannot_vouch_for_falls_through_to_the_body(
     assert "function body of `Relu`" in str(error.value)
 
 
-def test_an_op_with_neither_a_kernel_nor_a_body_is_rejected(tmp_path):
-    """`RandomUniform` draws rather than computes, which is off the v1 supported surface."""
+def test_an_op_with_neither_a_kernel_nor_a_body_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(KERNELS, "select", lambda domain, op_type, version: None)
     model = _model(
-        helper.make_node("RandomUniform", [], ["y"], name="draw", shape=[2, 3]),
-        [],
+        helper.make_node("Mul", ["a", "b"], ["y"], name="product"),
+        [
+            _tensor("a", TensorProto.FLOAT, [2, 3]),
+            _tensor("b", TensorProto.FLOAT, [2, 3]),
+        ],
         [helper.make_empty_tensor_value_info("y")],
         opset=14,
     )
-
     with pytest.raises(CompileError) as error:
         compile_onnx(model, tmp_path)
-
     message = str(error.value)
-    assert "`draw`" in message
-    assert "`RandomUniform`" in message
+    assert "`product`" in message
+    assert "`Mul`" in message
     assert "ai.onnx" in message
     assert "14" in message
 
@@ -207,13 +210,13 @@ def test_a_version_no_kernel_and_no_body_covers_keeps_the_dispatch_guidance(tmp_
     Dispatch declines twice here — no kernel is valid at this opset and ONNX defines no
     body — and what surfaces has to be the registry's own error, not the fallback's.
     """
-    nearest = min(KERNELS.registered_versions("", "Add"))
-    assert nearest > LEGACY_ADD_OPSET
+    nearest = min(KERNELS.registered_versions("", "Mod"))
+    assert nearest > PRE_MOD_OPSET
     model = _model(
-        helper.make_node("Add", ["a", "b"], ["y"], name="adder"),
+        helper.make_node("Mod", ["a", "b"], ["y"], name="remainder"),
         [_tensor("a", TensorProto.FLOAT, [2]), _tensor("b", TensorProto.FLOAT, [2])],
-        [helper.make_empty_tensor_value_info("y")],
-        opset=LEGACY_ADD_OPSET,
+        [_tensor("y", TensorProto.FLOAT, [2])],
+        opset=PRE_MOD_OPSET,
     )
     output_dir = tmp_path / "out"
 
@@ -221,30 +224,32 @@ def test_a_version_no_kernel_and_no_body_covers_keeps_the_dispatch_guidance(tmp_
         compile_onnx(model, output_dir)
 
     message = str(error.value)
-    assert "`adder`" in message
-    assert "`Add`" in message
+    assert "`remainder`" in message
+    assert "`Mod`" in message
     assert "ai.onnx" in message
-    assert f"opset version {LEGACY_ADD_OPSET}" in message
+    assert f"opset version {PRE_MOD_OPSET}" in message
     assert f"Nearest supported version: {nearest}" in message
     assert not output_dir.exists()
 
 
-def test_an_op_whose_body_needs_a_missing_kernel_is_rejected(tmp_path):
+def test_an_op_whose_body_needs_a_missing_kernel_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The error names the model's own node and the primitive the body ran aground on."""
-    model = _model(
-        helper.make_node("Bernoulli", ["x"], ["y"], name="draw"),
-        [_tensor("x", TensorProto.FLOAT, [2, 3])],
-        [helper.make_empty_tensor_value_info("y")],
-        opset=BERNOULLI_OPSET,
+    select = KERNELS.select
+    monkeypatch.setattr(
+        KERNELS,
+        "select",
+        lambda domain, op_type, version: (
+            None if op_type == "Mul" else select(domain, op_type, version)
+        ),
     )
-
     with pytest.raises(CompileError) as error:
-        compile_onnx(model, tmp_path)
-
+        compile_onnx(_hard_swish(), tmp_path)
     message = str(error.value)
-    assert "`draw`" in message
-    assert "`Bernoulli`" in message
-    assert "`RandomUniformLike`" in message
+    assert "`swish`" in message
+    assert "`HardSwish`" in message
+    assert "`Mul`" in message
 
 
 @requires_c_compiler
@@ -274,6 +279,7 @@ def test_a_body_made_of_function_defined_ops_expands_recursively(tmp_path, monke
         kernel for kernel in result.report["kernels"] if "hardsigmoid" in kernel
     ]
     expected = ReferenceEvaluator(model).run(None, {"x": values})
+    assert isinstance(expected, list)
     np.testing.assert_array_equal(outputs["y"], expected[0])
 
 
@@ -300,6 +306,7 @@ def test_the_body_is_specialized_to_the_operands_the_node_passes():
     without = expand_function(unbounded, "", CLIP_OPSET, [float_type, None, None])
     with_bounds = expand_function(bounded, "", CLIP_OPSET, [float_type, scalar, scalar])
 
+    assert without is not None and with_bounds is not None
     assert [node.op_type for node in without.prepared.model.graph.node] == ["Identity"]
     assert without.inputs == (("input", 0),)
     assert with_bounds.inputs == (("input", 0), ("min", 1), ("max", 2))
@@ -311,6 +318,7 @@ def test_an_attribute_the_node_sets_reaches_the_body():
     node = helper.make_node("LeakyRelu", ["x"], ["y"], alpha=0.25)
 
     expansion = expand_function(node, "", 16, [_type(TensorProto.FLOAT, (2, 3))])
+    assert expansion is not None
 
     assert 0.25 in _folded_values(expansion)
 
@@ -323,6 +331,7 @@ def test_an_attribute_the_node_omits_falls_back_on_the_schema_default():
     )
 
     expansion = expand_function(node, "", 16, [_type(TensorProto.FLOAT, (2, 3))])
+    assert expansion is not None
 
     assert np.float32(default.f) in _folded_values(expansion)
 
@@ -331,9 +340,11 @@ def test_the_body_of_an_omitted_optional_output_is_not_compiled():
     """A body computes every output its op declares; the caller pays only for the ones it
     asked for. Asserted as the property pruning establishes: nothing left in the compiled
     body fails to reach an output the node wants."""
-    graph = expand_function(
+    expansion = expand_function(
         _layer_norm_node(), "", LAYER_NORM_OPSET, list(_LAYER_NORM_TYPES)
-    ).prepared.model.graph
+    )
+    assert expansion is not None
+    graph = expansion.prepared.model.graph
 
     assert [entry.name for entry in graph.output] == ["Y"]
     live = {entry.name for entry in graph.output}
@@ -349,9 +360,9 @@ def test_the_unpruned_body_does_compute_the_omitted_outputs():
     node = _layer_norm_node()
 
     body = function_body(node, "", LAYER_NORM_OPSET, list(_LAYER_NORM_TYPES))
-    compiled = expand_function(
-        node, "", LAYER_NORM_OPSET, list(_LAYER_NORM_TYPES)
-    ).prepared.model.graph
+    expansion = expand_function(node, "", LAYER_NORM_OPSET, list(_LAYER_NORM_TYPES))
+    assert expansion is not None and body is not None
+    compiled = expansion.prepared.model.graph
 
     assert list(body.output) == ["Y", "Mean", "InvStdDev"]
     assert len(compiled.node) < len(
@@ -451,4 +462,16 @@ def test_an_operand_the_graph_fixes_reaches_the_body(tmp_path):
 
     assert not KERNELS.registered_versions("", "CenterCropPad")
     expected = ReferenceEvaluator(model).run(None, feeds)
+    assert isinstance(expected, list)
     np.testing.assert_array_equal(outputs["y"], expected[0])
+
+
+def test_function_body_retains_external_captures_of_nested_branches() -> None:
+    node = helper.make_node("AffineGrid", ["values", "target"], ["result"])
+    types = [
+        helper.make_tensor_type_proto(TensorProto.FLOAT, [3, 2, 3]),
+        helper.make_tensor_type_proto(TensorProto.INT64, [4]),
+    ]
+    built = function_model(node, "", 20, types)
+    assert built is not None
+    assert not free_names(built.model.graph)

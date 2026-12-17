@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import math
 import re
+import sys
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from onnx import GraphProto, NodeProto, TensorProto, TypeProto, helper
 
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import element_type_name
-from fnnx.extras.compilers.c.onnx.emit import UniqueNames, sanitize_identifier
+from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_size, element_type_name
+from fnnx.extras.compilers.c.onnx.emit import (
+    INVALID_ARGUMENT_STATUS,
+    UniqueNames,
+    reserve_workspace,
+    sanitize_identifier,
+)
+from fnnx.extras.compilers.c.onnx.folding import free_names, outer_scope_names
 from fnnx.extras.compilers.c.onnx.frontend import PreparedModel
 from fnnx.extras.compilers.c.onnx.functions import (
     MAX_EXPANSION_DEPTH,
     Expansion,
+    expand_subgraph,
     expand_function,
 )
 from fnnx.extras.compilers.c.onnx.kernels import (
@@ -28,8 +37,18 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     TensorRef,
 )
 from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
+from fnnx.extras.compilers.c.onnx.loop import plan_loop
+from fnnx.extras.compilers.c.onnx.map_kernels import map_kernel
 from fnnx.extras.compilers.c.onnx.registry import KernelSpec
 from fnnx.extras.compilers.c.onnx.runtime_dims import RuntimeDim, ShapeTerm
+from fnnx.extras.compilers.c.onnx.scan import plan_scan
+from fnnx.extras.compilers.c.onnx.sequence_views import (
+    SequenceViewSpec,
+    insert_sequence,
+    sequence_guard,
+    transfer_sequence,
+    verify_branch_view,
+)
 from fnnx.extras.compilers.c.onnx.shapes import graph_label, static_shape, tensor_types
 
 DEFAULT_PREFIX = "fnnx_model"
@@ -51,6 +70,35 @@ class IOTensor:
     shape: tuple[int, ...]
     runtime_shape: tuple[ShapeTerm, ...] = ()
     owner: str = ""
+    length_axis: int | None = None
+    length_name: str | None = None
+    nullable: bool = False
+    sequence_axis: int | None = None
+    sequence_keepdims: bool = True
+    sequence_count: int | None = None
+    string_parts: int = 1
+    string_buffer: str | None = None
+    string_buffer_source: str | None = None
+    view: SequenceViewSpec | None = None
+    map_key: int | None = None
+
+    @property
+    def length_count(self) -> int:
+        if self.sequence_count is not None:
+            return self.sequence_count + 1
+        if self.sequence_axis is not None:
+            return self.shape[self.sequence_axis] + 1
+        return int(self.length_axis is not None)
+
+    @property
+    def storage_type(self) -> str:
+        if self.map_key is not None:
+            return "fnnx_map_view"
+        if self.view is None:
+            return c_type(self.elem_type)
+        if self.view.needs_storage:
+            return "fnnx_sequence_buffer"
+        return "fnnx_sequence_part" if self.view.parts else "fnnx_sequence_view"
 
     @property
     def elem_count(self) -> int:
@@ -59,13 +107,14 @@ class IOTensor:
 
 @dataclass(frozen=True)
 class StaticBuffer:
-    """A `static` array the implementation owns: an embedded weight, or scratch space."""
+    """A fixed-size array for an embedded weight or a workspace field."""
 
     name: str
     symbol: str
     elem_type: int
     shape: tuple[int, ...]
     tensor: TensorProto | None
+    call_local: bool = False
 
     @property
     def elem_count(self) -> int:
@@ -75,6 +124,13 @@ class StaticBuffer:
     def declared_count(self) -> int:
         """C99 has no zero-length arrays, yet a zero-element tensor still needs an address."""
         return max(1, self.elem_count)
+
+
+@dataclass(frozen=True)
+class IndexTable:
+    symbol: str
+    c_type: str
+    values: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -102,6 +158,7 @@ class NodeEntry:
     outputs: tuple[IOTensor, ...]
     body: tuple[str, ...]
     body_owners: tuple[str, ...] = ()
+    requires_rng: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +172,15 @@ class ArtifactScope:
 
     prefix: str
     symbols: UniqueNames
+
+
+@dataclass(frozen=True)
+class PinnedRange:
+    """A call or loop whose boundaries must retain the enclosing buffers."""
+
+    begin: int
+    end: int
+    symbols: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -140,6 +206,20 @@ class Program:
     nodes: tuple[NodeEntry, ...] = ()
     runtime_dims: tuple[RuntimeDim, ...] = ()
     body_owners: tuple[str, ...] = ()
+    buffer_uses: tuple[tuple[str, ...], ...] = ()
+    default_item_count: int = 0
+    index_tables: tuple[IndexTable, ...] = ()
+    inplace_pairs: tuple[tuple[str, str], ...] = ()
+    pins: tuple[PinnedRange, ...] = ()
+    storage_aliases: tuple[tuple[str, str], ...] = ()
+    requires_rng: bool = False
+
+    @property
+    def index_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for table in self.index_tables:
+            counts[table.c_type] = counts.get(table.c_type, 0) + len(table.values)
+        return counts
 
 
 def build_program(
@@ -148,6 +228,7 @@ def build_program(
     prefix: str | None = None,
     scope: ArtifactScope | None = None,
     runtime_dims: tuple[RuntimeDim, ...] = (),
+    scan_time: RuntimeDim | None = None,
 ) -> Program:
     """Plan the C code for a prepared graph.
 
@@ -157,16 +238,21 @@ def build_program(
     scope of the graph's own; a caller passing one owns reserving `runtime_dims`' parameter
     names in it, so that no tensor is emitted under a name a parameter already carries.
     """
-    return _ProgramBuilder(prepared, prefix, scope, runtime_dims).build()
+    return _ProgramBuilder(prepared, prefix, scope, runtime_dims, scan_time).build()
 
 
-def reserve_dim_parameters(
-    names: UniqueNames, runtime_dims: Sequence[RuntimeDim]
+def reserve_entry_parameters(
+    scope: ArtifactScope, runtime_dims: Sequence[RuntimeDim]
 ) -> None:
-    """Claim the entrypoint parameters the runtime dimensions take, before any tensor does."""
+    """Reserve shared ABI names before assigning tensor and pipeline identifiers."""
+    names = scope.symbols
+    reserve_workspace(names, scope.prefix)
     for dim in runtime_dims:
         taken = names.assign(dim.c_name, fallback=dim.c_name)
-        assert taken == dim.c_name
+        if taken != dim.c_name:
+            raise CompileError(
+                f"Runtime dimension `{dim.name}` collides with the workspace ABI. Choose a different prefix."
+            )
 
 
 @dataclass
@@ -176,6 +262,7 @@ class _Slot:
     expr: str
     elem_type: int
     shape: tuple[int, ...]
+    private_weight: bool = False
 
 
 def _slot_for(ref: TensorRef) -> _Slot:
@@ -193,18 +280,51 @@ def _bound(ref: TensorRef | None) -> TensorRef:
     return ref
 
 
+def _string_parts(graph: GraphProto, types: dict[str, TypeProto]) -> dict[str, int]:
+    """One view per leaf, independent of how many UTF-8 bytes that leaf carries."""
+    parts: dict[str, int] = {}
+    for node in graph.node:
+        if normalize_domain(node.domain) == "" and node.op_type == "StringConcat":
+            if len(node.input) != 2 or len(node.output) != 1:
+                raise CompileError("StringConcat requires two inputs and one output.")
+            name = node.output[0]
+            count = sum(parts.get(key, 1) for key in node.input)
+            shape = static_shape(types.get(name))
+            if shape is None or count * max(
+                1, math.prod(shape)
+            ) > sys.maxsize // element_size(TensorProto.STRING):
+                raise CompileError(
+                    f"StringConcat cannot size the view buffer for `{name}`."
+                )
+            parts[name] = count
+        elif parts and any(
+            key in parts for key in (*node.input, *outer_scope_names(node))
+        ):
+            raise CompileError(f"`{node.op_type}` cannot consume segmented strings.")
+    return parts
+
+
 @dataclass
 class _ProgramBuilder:
     prepared: PreparedModel
     requested_prefix: str | None
     requested_scope: ArtifactScope | None = None
     runtime_dims: tuple[RuntimeDim, ...] = ()
+    scan_time: RuntimeDim | None = None
 
     prefix: str = field(init=False)
     scope: ArtifactScope = field(init=False)
     types: dict[str, TypeProto] = field(init=False)
     constants: dict[str, TensorProto] = field(init=False)
+    string_parts: dict[str, int] = field(init=False)
+    buffer_sources: dict[str, str] = field(default_factory=dict, init=False)
+    string_buffers: dict[str, tuple[str, str]] = field(default_factory=dict, init=False)
+    shape_tables: dict[tuple[int, ...], str] = field(default_factory=dict, init=False)
+    default_item_count: int = field(default=0, init=False)
+    prechecks: list[str] = field(default_factory=list, init=False)
+    lengths: dict[str, str] = field(default_factory=dict, init=False)
     slots: dict[str, _Slot] = field(default_factory=dict, init=False)
+    local_buffers: set[str] = field(default_factory=set, init=False)
     depth: int = field(default=0, init=False)
     referenced: set[str] = field(default_factory=set, init=False)
     weights: list[StaticBuffer] = field(default_factory=list, init=False)
@@ -214,6 +334,10 @@ class _ProgramBuilder:
     functions: dict[str, CFunction] = field(default_factory=dict, init=False)
     statements: list[str] = field(default_factory=list, init=False)
     statement_owners: list[str] = field(default_factory=list, init=False)
+    buffer_uses: list[tuple[str, ...]] = field(default_factory=list, init=False)
+    inplace_pairs: list[tuple[str, str]] = field(default_factory=list, init=False)
+    pins: list[PinnedRange] = field(default_factory=list, init=False)
+    requires_rng: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         graph = self.prepared.model.graph
@@ -225,9 +349,10 @@ class _ProgramBuilder:
             self.scope = self.requested_scope
         else:
             self.scope = ArtifactScope(self.prefix, UniqueNames())
-            reserve_dim_parameters(self.scope.symbols, self.runtime_dims)
+            reserve_entry_parameters(self.scope, self.runtime_dims)
         self.types = tensor_types(graph)
         self.constants = _initializers(graph)
+        self.string_parts = _string_parts(graph, self.types)
 
     @property
     def graph(self) -> GraphProto:
@@ -248,7 +373,25 @@ class _ProgramBuilder:
             self.statement_owners.append(owner)
 
     def build(self) -> Program:
+        if (self.prepared.sequences or self.prepared.views) and (
+            self.requested_scope is not None or self.runtime_dims
+        ):
+            raise CompileError(
+                "Sequence outputs require a standalone fixed-shape entrypoint."
+            )
+        if self.requested_scope is not None and self.prepared.output_axes:
+            producer = next(
+                node
+                for node in self.graph.node
+                if any(name in self.prepared.output_axes for name in node.output)
+            )
+            raise CompileError(
+                f"Node `{producer.name}` (`{producer.op_type}`): pipeline connections "
+                "require fixed output lengths."
+            )
+        self._plan_string_buffers()
         inputs = self._plan_inputs()
+        self._check_extents()
         self._plan_weights()
         outputs, copies = self._plan_outputs()
         labels = self._plan_labels(outputs)
@@ -260,6 +403,16 @@ class _ProgramBuilder:
             for tensor in (*inputs, *outputs)
             if tensor.c_name not in self.referenced
         ]
+        prologue = unused
+        if self.string_buffers:
+            storage = self.string_buffers.values()
+            prologue.extend(f"size_t {required};" for _, required in storage)
+            prologue.extend(self.prechecks)
+            prologue.extend(
+                f"{param}->required = {required};" for param, required in storage
+            )
+            first, _ = next(iter(storage))
+            prologue.append(f"if (!{first}->data) return {self.prefix.upper()}_OK;")
         return Program(
             prefix=self.prefix,
             graph_name=self.graph.name,
@@ -278,11 +431,47 @@ class _ProgramBuilder:
                 buffer for buffer in self.scratch if buffer.symbol in self.referenced
             ),
             functions=tuple(self.functions.values()),
-            body=tuple(unused + self.statements),
+            body=tuple(prologue + self.statements),
             labels=labels,
             runtime_dims=self.runtime_dims,
-            body_owners=tuple([""] * len(unused) + self.statement_owners),
+            body_owners=tuple([""] * len(prologue) + self.statement_owners),
+            buffer_uses=tuple(self.buffer_uses),
+            inplace_pairs=tuple(self.inplace_pairs),
+            pins=tuple(self.pins),
+            default_item_count=self.default_item_count,
+            requires_rng=self.requires_rng,
         )
+
+    def _plan_string_buffers(self) -> None:
+        # The size query must be executable before any model output is touched.
+        for node in self.graph.node:
+            if normalize_domain(node.domain) or node.op_type != "StringNormalizer":
+                continue
+            action = next(
+                (a.s for a in node.attribute if a.name == "case_change_action"), b"NONE"
+            )
+            if action == b"NONE":
+                continue
+            if action not in (b"UPPER", b"LOWER"):
+                raise CompileError(
+                    f"Node `{node.name}`: invalid StringNormalizer case_change_action."
+                )
+            if (
+                self.requested_scope is not None
+                or len(node.input) != 1
+                or len(node.output) != 1
+                or node.input[0] not in {v.name for v in self.graph.input}
+                or node.output[0] not in {v.name for v in self.graph.output}
+                or any(
+                    node.output[0] in (*n.input, *outer_scope_names(n))
+                    for n in self.graph.node
+                )
+            ):
+                raise CompileError(
+                    f"Node `{node.name}`: StringNormalizer case changes require a direct "
+                    "graph input and a terminal graph output."
+                )
+            self.buffer_sources[node.output[0]] = node.input[0]
 
     def _plan_labels(self, outputs: tuple[IOTensor, ...]) -> tuple[LabelTable, ...]:
         """Give every class-label table a symbol and a macro, keyed to its output tensor."""
@@ -317,13 +506,67 @@ class _ProgramBuilder:
     def _plan_inputs(self) -> tuple[IOTensor, ...]:
         inputs = []
         for entry in self.graph.input:
+            if (
+                entry.type.HasField("optional_type")
+                and self.requested_scope is not None
+            ):
+                raise CompileError(
+                    "Pipeline connections require non-optional tensor inputs."
+                )
             elem_type, shape = self._tensor_type(entry.name, f"input `{entry.name}`")
             c_name = self.names.assign(entry.name, fallback="input")
             self.slots[entry.name] = _Slot(c_name, elem_type, shape)
+            view = self.prepared.views.get(entry.name)
+            if view:
+                symbol = self._storage_symbol("check", entry.name)
+                self.functions[symbol] = CFunction(symbol, sequence_guard(symbol, view))
+                status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+                self.referenced.add(c_name)
+                self._emit((f"if ({symbol}({c_name})) return {status};",), entry.name)
             inputs.append(
                 self._io_tensor(entry.name, c_name, "INPUT", elem_type, shape)
             )
         return tuple(inputs)
+
+    def _check_extents(self) -> None:
+        for name, expected in self.prepared.input_checks.items():
+            slot = self.slots[name]
+            if all(value is None for value in expected):
+                continue
+            self._mark_used(slot)
+            self.buffer_uses.append((slot.expr,))
+            status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+            comparisons = " || ".join(
+                f"{slot.expr}[{i}] != {value}"
+                for i, value in enumerate(expected)
+                if value is not None
+            )
+            self._emit((f"if ({comparisons}) {{\n    return {status};\n}}",), name)
+
+        for name, total in self.prepared.split_totals.items():
+            slot = self.slots[name]
+            count = slot.shape[0]
+            if not count:
+                continue
+            self._mark_used(slot)
+            self.buffer_uses.append((slot.expr,))
+            status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+            left = self.names.assign("remaining", fallback="remaining")
+            index = self.names.assign("part", fallback="part")
+            value = f"{slot.expr}[{index}]"
+            self._emit(
+                (
+                    f"""{{
+    uint64_t {left} = {total};
+    for (size_t {index} = 0; {index} < {count}u; ++{index}) {{
+        if ({value} < 0 || (uint64_t){value} > {left}) return {status};
+        {left} -= (uint64_t){value};
+    }}
+    if ({left} != 0) return {status};
+}}""",
+                ),
+                name,
+            )
 
     def _plan_weights(self) -> None:
         """Embed the initializers the emitted code actually reads, in graph order.
@@ -332,17 +575,36 @@ class _ProgramBuilder:
         caller fixes as initializers so that folding can read them, and the caller's own
         buffer already holds those bytes.
         """
-        referenced = {name for node in self.graph.node for name in node.input if name}
-        referenced |= {entry.name for entry in self.graph.output}
-        for initializer in self.graph.initializer:
+        referenced = Counter(
+            name for node in self.graph.node for name in node.input if name
+        )
+        for node in self.graph.node:
+            referenced.update(outer_scope_names(node))
+        referenced.update(entry.name for entry in self.graph.output)
+        uniform = self.prepared.scalar_weights
+        for initializer in (*self.graph.initializer, *uniform.values()):
             if initializer.name not in referenced or initializer.name in self.slots:
                 continue
             symbol = self._storage_symbol("w", initializer.name)
+            stored = uniform.get(initializer.name, initializer)
             shape = tuple(initializer.dims)
-            self.slots[initializer.name] = _Slot(symbol, initializer.data_type, shape)
+            if initializer.name not in self.constants:
+                _, shape = self._tensor_type(
+                    initializer.name, f"weight `{initializer.name}`"
+                )
+            self.slots[initializer.name] = _Slot(
+                symbol,
+                initializer.data_type,
+                shape,
+                private_weight=referenced[initializer.name] == 1,
+            )
             self.weights.append(
                 StaticBuffer(
-                    initializer.name, symbol, initializer.data_type, shape, initializer
+                    initializer.name,
+                    symbol,
+                    initializer.data_type,
+                    tuple(stored.dims),
+                    stored,
                 )
             )
 
@@ -406,8 +668,83 @@ class _ProgramBuilder:
                 f"Graph `{graph_label(self.graph)}`: node `{label}` uses domain "
                 f"`{display_domain(domain)}`, which the model does not import an opset for."
             )
+        if (
+            node.op_type == "ConstantOfShape"
+            and node.output
+            and node.output[0] in self.prepared.scalar_weights
+        ):
+            return
+        if (
+            domain == ""
+            and node.op_type == "Loop"
+            and node.output
+            and node.output[0] in self.prepared.sequence_loops
+        ):
+            self._emit_sequence_loop(node, label)
+            return
+        if (
+            domain == ""
+            and node.op_type == "SequenceEmpty"
+            and len(node.output) == 1
+            and node.output[0] in self.prepared.views
+        ):
+            name = node.output[0]
+            if any(out.name == name for out in self.graph.output):
+                target = _bound(self._write_ref(name)).expr
+                self.referenced.add(target)
+                status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+                self._emit(
+                    (
+                        f"if (!{target}) return {status};",
+                        f"{target}->items = NULL;",
+                        f"{target}->count = 0;",
+                        f"{target}->present = 1;",
+                    ),
+                    label,
+                )
+            return
         inputs = tuple(self._read_ref(name, label) for name in node.input)
         outputs = tuple(self._write_ref(name) for name in node.output)
+        if (
+            node.op_type in {"Optional", "SequenceConstruct"}
+            and len(node.output) == 1
+            and node.output[0] in self.prepared.views
+        ):
+            self._emit_construct(inputs, _bound(outputs[0]), label)
+            return
+        if node.input and node.input[0] in self.prepared.views:
+            if node.op_type == "OptionalHasElement":
+                self._emit_optional(node, _bound(inputs[0]), _bound(outputs[0]), label)
+                return
+            if node.op_type == "SequenceMap":
+                self._emit_map(
+                    tuple(_bound(t) for t in inputs),
+                    tuple(_bound(t) for t in outputs),
+                    label,
+                )
+                return
+            self._emit_view(node, inputs, _bound(outputs[0]), label)
+            return
+        if any(ref is not None and ref.nullable for ref in inputs):
+            if (
+                domain != ""
+                or opset_version < 15
+                or node.op_type not in {"OptionalGetElement", "OptionalHasElement"}
+                or len(inputs) != 1
+                or len(outputs) != 1
+            ):
+                raise CompileError(
+                    f"Node `{label}`: only OptionalGetElement and OptionalHasElement "
+                    "can read an optional tensor input."
+                )
+            self._emit_optional(node, _bound(inputs[0]), _bound(outputs[0]), label)
+            return
+        if domain == "" and node.op_type in {"Loop", "Scan"}:
+            self._emit_loop(node, inputs, tuple(_bound(out) for out in outputs), label)
+            return
+        if domain == "" and node.op_type == "If":
+            self._emit_if(node, _bound(inputs[0]), outputs, label)
+            return
         spec = KERNELS.select(domain, node.op_type, opset_version)
         if spec is not None:
             self._emit_kernel(spec, node, domain, opset_version, inputs, outputs, label)
@@ -415,6 +752,367 @@ class _ProgramBuilder:
             raise KERNELS.unsupported_op_error(
                 domain, node.op_type, opset_version, node_name=label
             )
+
+    def _shape_table(self, shape: tuple[int, ...]) -> str:
+        if not shape:
+            return "NULL"
+        if shape in self.shape_tables:
+            return self.shape_tables[shape]
+        symbol = self._storage_symbol("shape", "item")
+        tensor = helper.make_tensor(symbol, TensorProto.INT64, [len(shape)], shape)
+        self.weights.append(
+            StaticBuffer(symbol, symbol, TensorProto.INT64, (len(shape),), tensor)
+        )
+        self.referenced.add(symbol)
+        self.shape_tables[shape] = symbol
+        return symbol
+
+    def _emit_construct(
+        self, inputs: tuple[TensorRef | None, ...], result: TensorRef, label: str
+    ) -> None:
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        target = result.expr
+        self.referenced.add(target)
+        self._emit((f"if (!{target}) return {status};",), label)
+        if not any(inputs):
+            self._emit((f"{target}->present = 0;",), label)
+            return
+        for i, operand in enumerate(inputs):
+            item = _bound(operand)
+            if item.nullable or any(buf.symbol == item.expr for buf in self.scratch):
+                raise CompileError("A sequence cannot borrow temporary storage.")
+            self.referenced.add(item.expr)
+            dims = self._shape_table(item.shape)
+            self._emit(
+                (
+                    f"{target}[{i}].items = NULL;",
+                    f"{target}[{i}].count = 1;",
+                    f"{target}[{i}].repeat.data = {item.expr};",
+                    f"{target}[{i}].repeat.shape = {dims};",
+                    f"{target}[{i}].repeat.rank = {len(item.shape)}u;",
+                    f"{target}[{i}].present = 1;",
+                ),
+                label,
+            )
+
+    def _literal_item(self, name: str, value: TensorProto) -> str:
+        symbol = self._storage_symbol("sequence", "data")
+        shape = tuple(value.dims)
+        self.weights.append(StaticBuffer(name, symbol, value.data_type, shape, value))
+        self.referenced.add(symbol)
+        dims = self._shape_table(shape)
+        return f"{{{symbol}, {dims}, {len(shape)}u}}"
+
+    def _literal_view(self, name: str, value: TensorProto, label: str) -> TensorRef:
+        fields = self._literal_item(name, value)
+        item = self.names.assign("item", fallback="item")
+        view = self.names.assign("view", fallback="view")
+        self._emit(
+            (
+                f"const fnnx_tensor_view {item} = {fields};",
+                f"const fnnx_sequence_view {view} = {{&{item}, 1}};",
+            ),
+            label,
+        )
+        return TensorRef(name, value.data_type, (1,), f"(&{view})")
+
+    def _sequence_default(
+        self, source: TensorRef, values: tuple[TensorProto, ...], count: str, label: str
+    ) -> TensorRef:
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        self._emit((f"if (!{source.expr} && !{count}) return {status};",), label)
+        items = "NULL"
+        if values:
+            items = self.names.assign("defaults", fallback="defaults")
+            self.default_item_count += len(values)
+            self._emit(
+                (
+                    f"static const fnnx_tensor_view {items}[{len(values)}] = {{",
+                    *(f"    {self._literal_item(source.name, v)}," for v in values),
+                    "};",
+                ),
+                label,
+            )
+        initial = self.names.assign("initial", fallback="initial")
+        selected = self.names.assign("selected", fallback="selected")
+        self._emit(
+            (
+                f"const fnnx_sequence_view {initial} = {{{items}, {len(values)}u}};",
+                f"const fnnx_sequence_view* {selected} = {source.expr} ? {source.expr} : &{initial};",
+            ),
+            label,
+        )
+        return TensorRef(source.name, source.elem_type, source.shape, selected)
+
+    def _emit_sequence_loop(self, node: NodeProto, label: str) -> None:
+        loop = self.prepared.sequence_loops[node.output[0]]
+        limit = _bound(self._read_ref(node.input[0], label))
+        condition = self._read_ref(node.input[1], label)
+        guard = f"{condition.expr}[0] && " if condition else ""
+        count = self.names.assign("trip_count", fallback="count")
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        self._emit(
+            (
+                "{",
+                f"size_t {count} = 0;",
+                f"if ({guard}{limit.expr}[0] > 0) {{",
+                f"    if ((uint64_t){limit.expr}[0] > SIZE_MAX) return {status};",
+                f"    {count} = (size_t){limit.expr}[0];",
+                "}",
+            ),
+            label,
+        )
+        sources = tuple(
+            self._literal_view(name, loop.literals[name], label)
+            if name in loop.literals
+            else _bound(self._read_ref(name, label))
+            for name in loop.sources
+        )
+        for ref in sources:
+            if not self.prepared.views[ref.name].singleton:
+                self._emit(
+                    (f"if ({count} > {ref.expr}->count) return {status};",), label
+                )
+        refs = [limit, *sources]
+        if condition:
+            refs.append(condition)
+        for name, initial in zip(node.output, loop.prefixes, strict=True):
+            result = _bound(self._write_ref(name))
+            prefix = _bound(self._read_ref(initial, label)) if initial else None
+            if prefix:
+                refs.append(prefix)
+                if name in loop.defaults:
+                    prefix = self._sequence_default(
+                        prefix, loop.defaults[name], count, label
+                    )
+            refs.append(result)
+            self._emit_map_result(sources, result, count, prefix, label)
+        self._emit(("}",), label)
+        self.referenced.update(t.expr for t in refs)
+        self.buffer_uses.append(tuple(t.expr for t in refs))
+
+    def _emit_map(
+        self, inputs: tuple[TensorRef, ...], outputs: tuple[TensorRef, ...], label: str
+    ) -> None:
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        count = f"{inputs[0].expr}->count"
+        views = self.prepared.views
+        self.referenced.update(t.expr for t in (*inputs, *outputs))
+        for ref in inputs[1:]:
+            if not views[ref.name].singleton:
+                self._emit(
+                    (f"if ({ref.expr}->count != {count}) return {status};",), label
+                )
+        for out in outputs:
+            self._emit_map_result(inputs, out, count, None, label)
+
+    def _emit_map_result(
+        self,
+        inputs: tuple[TensorRef, ...],
+        out: TensorRef,
+        count: str,
+        prefix: TensorRef | None,
+        label: str,
+    ) -> None:
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        views = self.prepared.views
+        target = views[out.name]
+        action = target.action
+        assert action is not None
+        args = tuple(inputs[i] for i in action.operands)
+        specs = tuple(views[t.name] for t in args)
+        if not target.needs_storage:
+            destination = out.expr
+            self._emit((f"if (!{out.expr}) return {status};",), label)
+            if prefix:
+                self._emit(
+                    transfer_sequence(prefix.expr, out.expr, True, status), label
+                )
+                destination = f"({out.expr}+1)"
+            item = args[0].expr
+            if specs[0].singleton:
+                self._emit(
+                    (
+                        f"{destination}->items = NULL;",
+                        f"{destination}->repeat = {item}->items[0];",
+                    ),
+                    label,
+                )
+            else:
+                self._emit((f"{destination}->items = {item}->items;",), label)
+            self._emit(
+                (f"{destination}->count = {count};", f"{destination}->present = 1;"),
+                label,
+            )
+            return
+        symbol = self._storage_symbol("map", out.name)
+        self.functions[symbol] = CFunction(symbol, map_kernel(symbol, target, specs))
+        params = ", ".join(
+            (
+                out.expr,
+                count,
+                prefix.expr if prefix else "NULL",
+                *(t.expr for t in args),
+            )
+        )
+        self._emit((f"if ({symbol}({params})) return {status};",), label)
+
+    def _emit_view(
+        self,
+        node: NodeProto,
+        inputs: tuple[TensorRef | None, ...],
+        result: TensorRef,
+        label: str,
+    ) -> None:
+        source = _bound(inputs[0])
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        buffers = tuple(ref.expr for ref in (*inputs, result) if ref is not None)
+        self.referenced.update(buffers)
+        self.buffer_uses.append(buffers)
+        if node.op_type == "SequenceLength":
+            if result.shape or result.elem_type != TensorProto.INT64:
+                raise CompileError("SequenceLength must return a scalar int64.")
+            self._emit(
+                (
+                    "#if SIZE_MAX > INT64_MAX",
+                    f"if ({source.expr}->count > INT64_MAX) return {status};",
+                    "#endif",
+                    f"{result.expr}[0] = (int64_t){source.expr}->count;",
+                ),
+                label,
+            )
+            return
+        if node.op_type == "SequenceInsert":
+            item = _bound(inputs[1])
+            index = inputs[2] if len(inputs) > 2 else None
+            statements = insert_sequence(
+                source.expr,
+                result.expr,
+                item.expr,
+                len(item.shape),
+                self._shape_table(item.shape),
+                index.expr if index else None,
+                status,
+                self.names,
+            )
+        else:
+            statements = transfer_sequence(
+                source.expr,
+                result.expr,
+                node.op_type == "OptionalGetElement",
+                status,
+            )
+        self._emit(statements, label)
+
+    def _emit_optional(
+        self, node: NodeProto, source: TensorRef, result: TensorRef, label: str
+    ) -> None:
+        self.buffer_uses.append((source.expr, result.expr))
+        self.referenced.add(source.expr)
+        if node.op_type == "OptionalHasElement":
+            if result.shape or result.elem_type != TensorProto.BOOL:
+                raise CompileError(f"Node `{label}`: expected a scalar boolean.")
+            self.referenced.add(result.expr)
+            self._emit((f"{result.expr}[0] = ({source.expr} != NULL);",), label)
+            return
+        if source.elem_type != result.elem_type or source.shape != result.shape:
+            raise CompileError(f"Node `{label}`: incompatible optional tensor layout.")
+        status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+        self._emit((f"if ({source.expr} == NULL) {{ return {status}; }}",), label)
+        if result.elem_count:
+            self.referenced.add(result.expr)
+            self._emit(
+                (
+                    f"memcpy({result.expr}, {source.expr}, {result.elem_count}u * sizeof(*{result.expr}));",
+                ),
+                label,
+            )
+
+    def _emit_loop(
+        self,
+        node: NodeProto,
+        inputs: tuple[TensorRef | None, ...],
+        outputs: tuple[TensorRef, ...],
+        label: str,
+    ) -> None:
+        if self.depth >= MAX_EXPANSION_DEPTH:
+            raise CompileError(f"Node `{label}`: too many nested control-flow bodies.")
+        if node.op_type == "Scan":
+            graph, plan = plan_scan(
+                node,
+                self.prepared.opsets[""],
+                tuple(_bound(t) for t in (inputs[1:] if inputs[0] is None else inputs)),
+                outputs,
+                self.names,
+                self.scope.prefix,
+                constants=self.constants,
+                runtime_shapes=bool(self.runtime_dims),
+                time=self.scan_time if self.depth == 0 else None,
+            )
+        else:
+            graph = node.attribute[0].g
+            plan = plan_loop(
+                inputs, outputs, self.names, self.scope.prefix, self.constants
+            )
+        captures = tuple(
+            _bound(self._read_ref(name, label)) for name in sorted(free_names(graph))
+        )
+        for ref in plan.scratch:
+            self.scratch.append(
+                StaticBuffer(ref.name, ref.expr, ref.elem_type, ref.shape, None)
+            )
+        # Captures, states and count limits can be read again on every back edge.
+        pinned = tuple(
+            ref.expr
+            for ref in (*inputs, *outputs, *captures, *plan.scratch)
+            if ref is not None
+        )
+        self.referenced.update(plan.referenced)
+        begin = len(self.buffer_uses)
+        self.buffer_uses.append(pinned)
+        self._emit(plan.before, label)
+        try:
+            expansion = expand_subgraph(
+                graph, captures, self.prepared.opsets, self.constants, plan.arguments
+            )
+            self._emit_expansion(
+                expansion, (*plan.arguments, *captures), plan.results, label
+            )
+        except CompileError as error:
+            raise CompileError(
+                f"Node `{label}`, {node.op_type} body: {error}"
+            ) from error
+        self._emit(plan.after, label)
+        self.pins.append(PinnedRange(begin, len(self.buffer_uses), pinned))
+        self.buffer_uses.append(pinned)
+
+    def _emit_if(
+        self,
+        node: NodeProto,
+        condition: TensorRef,
+        outputs: tuple[TensorRef | None, ...],
+        label: str,
+    ) -> None:
+        if self.depth >= MAX_EXPANSION_DEPTH:
+            raise CompileError(f"Node `{label}`: too many nested control-flow bodies.")
+        self.referenced.add(condition.expr)
+        self.buffer_uses.append((condition.expr,))
+        self._emit((f"if ({condition.expr}[0]) {{",), label)
+        branches = {a.name: a.g for a in node.attribute}
+        for key in ("then_branch", "else_branch"):
+            if key == "else_branch":
+                self._emit(("} else {",), label)
+            graph = branches[key]
+            names = sorted(free_names(graph))
+            captures = tuple(_bound(self._read_ref(name, label)) for name in names)
+            try:
+                expansion = expand_subgraph(
+                    graph, captures, self.prepared.opsets, self.constants
+                )
+                self._emit_expansion(expansion, captures, outputs, label)
+            except CompileError as error:
+                raise CompileError(f"Node `{label}`, {key}: {error}") from error
+        self._emit(("}",), label)
 
     def _emit_kernel(
         self,
@@ -435,16 +1133,40 @@ class _ProgramBuilder:
             inputs=inputs,
             outputs=outputs,
             constants=self.constants,
+            runtime_shapes=bool(self.runtime_dims),
         )
         emission = spec.generator(context)
+        self.requires_rng |= emission.requires_rng
+        self.prechecks.extend(emission.prechecks)
         for function in emission.functions:
             self._add_function(function)
         for constant in emission.constants:
             self._embed_constant(constant)
         for buffer in emission.scratch:
             self._reserve_scratch(buffer)
+        # A kernel can emit multiple statements. Its operands overlap for the entire call.
+        self.buffer_uses.append(
+            tuple(
+                ref.expr
+                for ref in (*context.inputs, *context.outputs)
+                if ref is not None
+            )
+            + tuple(work.symbol for work in emission.scratch if work.call_local)
+        )
+        # A subgraph's inputs, captures and results belong to its caller.
+        # Only temporaries created in this scope can trade storage here.
+        self.inplace_pairs.extend(
+            (source, target)
+            for source, target in emission.inplace_pairs
+            if source in self.local_buffers and target in self.local_buffers
+        )
         self._mark_emitted(context, emission.statements)
-        self._emit(emission.statements, label)
+        statements = emission.statements
+        # A C99 compound literal lives until its enclosing block ends. End
+        # shape and stride arrays at the call so the next kernel can reuse stack.
+        if any("[]){" in statement for statement in statements):
+            statements = ("{", *statements, "}")
+        self._emit(statements, label)
 
     def _expand_node(
         self,
@@ -509,32 +1231,60 @@ class _ProgramBuilder:
         caller's buffers shared: the body writes its outputs straight into them.
         """
         outer = (self.prepared, self.types, self.constants, self.slots)
+        outer_buffers = self.local_buffers
         graph = expansion.prepared.model.graph
         self.prepared = expansion.prepared
         self.types = tensor_types(graph)
         self.constants = _initializers(graph)
         self.slots = {}
+        self.local_buffers = set()
         self.depth += 1
         try:
             for name, index in expansion.inputs:
                 self.slots[name] = _slot_for(_bound(inputs[index]))
+            self._check_extents()
             self._plan_weights()
             for name, index in expansion.outputs:
-                self._bind_body_output(name, _bound(outputs[index]))
+                ref = _bound(outputs[index])
+                self._bind_body_output(name, ref, outer[0].views.get(ref.name))
             for node in graph.node:
                 self._emit_node(node)
             for name, index in expansion.outputs:
                 self._copy_body_output(name, _bound(outputs[index]), label)
         finally:
             self.prepared, self.types, self.constants, self.slots = outer
+            self.local_buffers = outer_buffers
             self.depth -= 1
 
-    def _bind_body_output(self, name: str, ref: TensorRef) -> None:
+    def _bind_body_output(
+        self, name: str, ref: TensorRef, view: SequenceViewSpec | None
+    ) -> None:
         """Point a body output at the caller's buffer, so the body writes straight into it.
 
         A name the body already binds — an input it passes through, or a constant folding
         resolved it to — keeps that binding and is copied out afterwards instead.
         """
+        branch = self.prepared.views.get(name)
+        if view or branch:
+            if not view or not branch:
+                raise CompileError("If cannot mix tensor and sequence outputs.")
+            verify_branch_view(view, branch)
+            self.slots[name] = _slot_for(ref)
+            if branch.parts < ref.shape[0]:
+                status = f"{self.scope.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
+                counter = self.names.assign("part", fallback="part")
+                self._emit(
+                    (
+                        f"if (!{ref.expr}) return {status};",
+                        f"for (size_t {counter} = {branch.parts}u; {counter} < {ref.shape[0]}u; ++{counter}) {{",
+                        f"    {ref.expr}[{counter}].count = 0;",
+                        f"    {ref.expr}[{counter}].items = NULL;",
+                        f"    {ref.expr}[{counter}].present = 1;",
+                        "}",
+                    ),
+                    name,
+                )
+            return
         declared = self._tensor_type(name, f"output `{name}`")
         if declared != (ref.elem_type, ref.shape):
             raise CompileError(
@@ -551,6 +1301,7 @@ class _ProgramBuilder:
             return
         self.referenced.add(ref.expr)
         self._mark_used(slot)
+        self.buffer_uses.append((ref.expr, slot.expr))
         self._emit(
             (f"memcpy({ref.expr}, {slot.expr}, {count}u * sizeof(*{ref.expr}));",),
             label,
@@ -577,19 +1328,48 @@ class _ProgramBuilder:
                 f"Graph `{graph_label(self.graph)}`: node `{node_label}` reads tensor "
                 f"`{name}`, which no input, initializer or preceding node defines."
             )
-        return TensorRef(name, slot.elem_type, slot.shape, slot.expr)
+        value = self.types.get(name)
+        nullable = value is not None and value.HasField("optional_type")
+        return TensorRef(
+            name,
+            slot.elem_type,
+            slot.shape,
+            slot.expr,
+            nullable=nullable,
+            string_parts=self.string_parts.get(name, 1) if self.depth == 0 else 1,
+            uniform=name in self.prepared.scalar_weights,
+            private_weight=slot.private_weight,
+            map_key=value.map_type.key_type
+            if value and value.HasField("map_type")
+            else None,
+        )
 
     def _write_ref(self, name: str) -> TensorRef | None:
         if not name:
             return None
+        parts = self.string_parts.get(name, 1) if self.depth == 0 else 1
         slot = self.slots.get(name)
         if slot is None:
             elem_type, shape = self._tensor_type(name, f"tensor `{name}`")
             symbol = self._storage_symbol("t", name)
+            self.local_buffers.add(symbol)
             slot = _Slot(symbol, elem_type, shape)
             self.slots[name] = slot
-            self.scratch.append(StaticBuffer(name, symbol, elem_type, shape, None))
-        return TensorRef(name, slot.elem_type, slot.shape, slot.expr)
+            storage_shape = (*shape, parts) if parts > 1 else shape
+            self.scratch.append(
+                StaticBuffer(name, symbol, elem_type, storage_shape, None)
+            )
+        sequence = self.prepared.sequences.get(name)
+        return TensorRef(
+            name,
+            slot.elem_type,
+            slot.shape,
+            slot.expr,
+            self.lengths.get(slot.expr),
+            sequence_width=sequence.width if sequence else None,
+            string_parts=parts,
+            string_buffer=self.string_buffers.get(name) if self.depth == 0 else None,
+        )
 
     def _add_function(self, function: CFunction) -> None:
         existing = self.functions.get(function.name)
@@ -663,6 +1443,10 @@ class _ProgramBuilder:
                 f"Kernel scratch `{buffer.symbol}` was reserved at two element types; a "
                 "scratch symbol must encode everything its storage depends on."
             )
+        if reserved is not None and reserved.call_local != buffer.call_local:
+            raise CompileError(
+                f"Kernel scratch `{buffer.symbol}` has conflicting lifetimes."
+            )
         if reserved is None and self.names.is_taken(buffer.symbol):
             # Composed from the prefix rather than handed out by `self.names`, for the
             # reason kernel names are; a tensor sanitizing to the same identifier would
@@ -679,6 +1463,7 @@ class _ProgramBuilder:
                 buffer.elem_type,
                 (buffer.elem_count,),
                 None,
+                call_local=buffer.call_local,
             )
             if reserved is None:
                 self.scratch.append(grown)
@@ -700,7 +1485,39 @@ class _ProgramBuilder:
         owner: str = "",
     ) -> IOTensor:
         macro = f"{self.prefix.upper()}_{role}_{c_name.upper()}"
-        return IOTensor(name, c_name, macro, elem_type, shape, owner=owner)
+        axis = self.prepared.output_axes.get(name) if role == "OUTPUT" else None
+        sequence = self.prepared.sequences.get(name)
+        sequence_axis = sequence.axis if sequence else None
+        if axis is not None or sequence_axis is not None:
+            self.lengths[c_name] = self.names.assign(
+                f"{c_name}_length", fallback="length"
+            )
+        string_buffer = None
+        if role == "OUTPUT" and name in self.buffer_sources:
+            string_buffer = self.names.assign(f"{c_name}_bytes", fallback="bytes_out")
+            required = self.names.assign(f"{c_name}_required", fallback="required")
+            self.string_buffers[name] = (string_buffer, required)
+        return IOTensor(
+            name,
+            c_name,
+            macro,
+            elem_type,
+            shape,
+            owner=owner,
+            length_axis=axis,
+            length_name=self.lengths.get(c_name),
+            nullable=role == "INPUT" and self.types[name].HasField("optional_type"),
+            sequence_axis=sequence_axis,
+            sequence_keepdims=sequence.keepdims if sequence else True,
+            sequence_count=sequence.vector_count if sequence else None,
+            string_parts=self.string_parts.get(name, 1),
+            string_buffer=string_buffer,
+            string_buffer_source=self.buffer_sources.get(name),
+            view=self.prepared.views.get(name),
+            map_key=self.types[name].map_type.key_type
+            if self.types[name].HasField("map_type")
+            else None,
+        )
 
     def _storage_symbol(self, kind: str, name: str) -> str:
         return self.names.assign(
@@ -708,7 +1525,14 @@ class _ProgramBuilder:
         )
 
     def _tensor_type(self, name: str, role: str) -> tuple[int, tuple[int, ...]]:
+        if name in self.prepared.views:
+            view = self.prepared.views[name]
+            return view.dtype, (view.parts or 1,)
         type_proto = self.types.get(name)
+        if type_proto is not None and type_proto.HasField("map_type"):
+            return type_proto.map_type.value_type.tensor_type.elem_type, ()
+        if type_proto is not None and type_proto.HasField("optional_type"):
+            type_proto = type_proto.optional_type.elem_type
         shape = static_shape(type_proto)
         if type_proto is None or shape is None:
             raise CompileError(

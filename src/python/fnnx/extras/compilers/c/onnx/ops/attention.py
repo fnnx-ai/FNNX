@@ -1,14 +1,5 @@
 """Attention and RotaryEmbedding: the transformer primitives, as one loop nest each.
 
-ONNX defines both as functions, and the compiler's default for a function is to inline its
-body. That was tried and does not work here: both bodies compute the shapes they reshape,
-slice and expand to through `Shape`/`Size`/`Concat`/`Where` chains written at opset 23, and
-constant folding refuses to execute a node whose (op, opset) the reference evaluator is not
-version-faithful for — which, at the opset those bodies are written in, is every one of
-them. The shape operands stay run-time values, the static-shape verifier rejects the body,
-and nothing is compiled. So these two get native kernels, which is exactly the case the
-"native kernels only where expansion proves insufficient" rule is for.
-
 An attention head is one loop nest: for each (batch item, query head, query position) a row
 of scores over the key positions, softmaxed, and read back as a weighted sum of the value
 rows. Everything that differs between two nodes is geometry rather than code — how the
@@ -21,12 +12,6 @@ The two layouts ONNX allows — `(batch, head, sequence, size)` and
 fork the kernel: the call site passes the batch, head and sequence strides of whichever it
 has, and the head size is contiguous in both.
 
-**The arithmetic is `double` whatever the tensors hold.** The reference evaluator scales `Q`
-and `K` by a numpy float64 scalar, which promotes everything from the QK product through the
-softmax to float64, and rounds back to the tensor's own type only at the very end; a kernel
-computing a float32 model in float32 would be a different operator. `softmax_precision` is
-the one place ONNX narrows that back, and it is what the softmax type is read from.
-
 `past_key`/`past_value` are never concatenated into working storage: the kernel reads a key
 position out of the past cache or out of `K` depending on where it falls. The concatenation
 ONNX calls `present_key`/`present_value` is written by a small kernel of its own, and only
@@ -36,10 +21,6 @@ RotaryEmbedding rotates `rotary_embedding_dim / 2` coordinate pairs per (batch i
 position, head) and copies the tail beyond them through unchanged. Which two lanes a pair
 is, and where the rotated pair is written back, is the whole of what `interleaved` changes,
 so that too is an argument rather than a second kernel.
-
-Where the reference evaluator and the schema prose disagree, the reference is what is
-compiled — both test suites take their expected values from it — and every place that
-happens is commented below.
 """
 
 from __future__ import annotations
@@ -53,6 +34,7 @@ from onnx import TensorProto
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
     FLOAT_TYPES,
+    HALF_TYPES,
     c_type,
     element_type_name,
 )
@@ -73,10 +55,10 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import combiner, extents, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
-# Attention arrived at opset 23 and gained `nonpad_kv_seqlen` at 24; the kernel serves both,
-# reading the operand as absent at the older one. RotaryEmbedding has had one revision.
-_ATTENTION_VERSIONS = (23, 24)
+# Revision 24 added external caches and 25 added sliding windows.
+_ATTENTION_VERSIONS = (23, 24, 25)
 _ROTARY_VERSIONS = (23,)
 
 _PAST_KEY_INPUT = 4
@@ -94,12 +76,8 @@ _OUTPUT_MODES = (0, 1, 2, 3)
 # Attention
 # --------------------------------------------------------------------------------------
 
-# The bias added to one score. `attn_mask`'s last axis is the key positions, and ONNX pads it
-# out to the total key length rather than broadcasting it, so it is addressed here while
-# every axis before it arrives as a broadcast stride. The causal offset is the strict upper
-# triangle of the columns from `past_seq` on, which is where the reference's `np.triu(..., 1)`
-# lands, and `nonpad_kv_seqlen` masks off every column at or past a batch item's own length.
-# `causal_stride` is which row of that triangle a query row reads: see `_causal_row_stride`.
+# Shift both positions by q_seq - row for an external cache. This keeps
+# negative effective query positions and full-width windows overflow-free.
 _BIAS_TEMPLATE = Template("""\
 static double $name(
     const $mask* mask,
@@ -111,8 +89,9 @@ static double $name(
     size_t row,
     size_t column,
     size_t past_seq,
-    int causal,
-    size_t causal_stride)
+    int64_t left,
+    int64_t right,
+    size_t q_seq)
 {
     double bias = 0.0;
     if (mask != NULL) {
@@ -120,11 +99,17 @@ static double $name(
             item * strides[0] + head * strides[1] + row * strides[2];
 $read
     }
-    if (causal && column >= past_seq
-        && column - past_seq > row * causal_stride) {
-        bias += -INFINITY;
+    uint64_t query = (uint64_t)past_seq + row;
+    uint64_t key = column;
+    if (nonpad != NULL) {
+        if (nonpad[item] <= 0 || column >= (uint64_t)nonpad[item]) {
+            return bias + -INFINITY;
+        }
+        query = (uint64_t)nonpad[item];
+        key += q_seq - row;
     }
-    if (nonpad != NULL && (int64_t)column >= nonpad[item]) {
+    if ((left >= 0 && query > key && query - key > (uint64_t)left)
+        || (right >= 0 && key > query && key - query > (uint64_t)right)) {
         bias += -INFINITY;
     }
     return bias;
@@ -132,17 +117,12 @@ $read
 
 # A float mask is the bias itself, and the columns past its own length are the negative
 # infinity ONNX pads it with.
-_ADDITIVE_MASK = """\
-        bias = column < mask_len ? (double)mask[base + column] : -INFINITY;"""
+_ADDITIVE_MASK = Template("""\
+        bias = column < mask_len ? (double)$value : -INFINITY;""")
 
-# A boolean mask marks the entries that take part. The reference evaluator writes the two
-# cases as different expressions — `(1 - mask) * -inf` under `is_causal`, `(1 - mask)` with
-# its ones replaced by -inf otherwise — and the first turns an entry that *does* take part
-# into `0 * -inf`, which is a NaN that then poisons its whole softmax row. That asymmetry is
-# not in the prose; it is what the oracle computes, so it is what is compiled.
 _BOOLEAN_MASK = """\
         const int taken = column < mask_len && mask[base + column] != 0;
-        bias = taken ? (causal ? (double)NAN : 0.0) : -INFINITY;"""
+        bias = taken ? 0.0 : -INFINITY;"""
 
 # One query row against every key position: the scaled dot products, the softcap, the bias,
 # the softmax, and the value rows read back through it. `scale` is already the square root
@@ -177,11 +157,12 @@ static void $name(
     size_t mask_len,
     double scale,
     double softcap,
-    int causal,
-    size_t causal_stride,
+    int64_t left,
+    int64_t right,
     int mode)
 {
     const size_t total = past_seq + kv_seq;
+    const double factor = $factor;
     size_t item, head, row, column, lane;
     for (item = 0; item < batch; ++item) {
         for (head = 0; head < q_heads; ++head) {
@@ -197,6 +178,7 @@ static void $name(
                 const $element* q_row = q_head + row * q_strides[2];
                 const size_t reported =
                     ((item * q_heads + head) * q_seq + row) * total;
+                int masked = 1;
                 $soft largest = -INFINITY;
                 $soft weight = $soft_zero;
                 for (column = 0; column < total; ++column) {
@@ -205,35 +187,46 @@ static void $name(
                         : k_head + (column - past_seq) * k_strides[2];
                     double score = 0.0;
                     for (lane = 0; lane < head_size; ++lane) {
-                        score += ((double)q_row[lane] * scale)
-                            * ((double)k_row[lane] * scale);
+                        score += ($query) * ($key);
                     }
-                    if (softcap > 0.0) {
-                        score = tanh(score / softcap) * softcap;
+$round_dot                    if (softcap > 0.0) {
+                        score = $capped;
                     }
                     if (qk_out != NULL && mode <= 1) {
-                        qk_out[reported + column] = ($element)score;
+                        qk_out[reported + column] = $stored_score;
                     }
-                    score += $bias(mask, mask_strides, mask_len, nonpad,
-                        item, head, row, column, past_seq, causal, causal_stride);
+                    const double bias = $bias(mask, mask_strides, mask_len, nonpad,
+                        item, head, row, column, past_seq, left, right, q_seq);
+                    if (bias != -INFINITY) masked = 0;
+                    score = $biased;
                     if (qk_out != NULL && mode == 2) {
-                        qk_out[reported + column] = ($element)score;
+                        qk_out[reported + column] = $stored_score;
                     }
-                    scores[column] = ($soft)score;
+                    scores[column] = ($soft)($logit);
                 }
-                /* Max-subtracted, as the reference's softmax is: a row that is entirely
-                   -inf therefore leaves `-inf - -inf`, and comes out NaN. */
                 for (column = 0; column < total; ++column) {
                     largest = $maximum(largest, scores[column]);
                 }
-                for (column = 0; column < total; ++column) {
-                    scores[column] = exp$soft_suffix(scores[column] - largest);
-                    weight += scores[column];
+                /* Decide by bias even if a masked score is NaN. */
+                if (masked || largest == -INFINITY) {
+                    if (qk_out != NULL && mode == 3) {
+                        for (column = 0; column < total; ++column) {
+                            qk_out[reported + column] = 0;
+                        }
+                    }
+                    for (lane = 0; lane < v_head_size; ++lane) {
+                        y_head[row * y_strides[2] + lane] = 0;
+                    }
+                    continue;
                 }
                 for (column = 0; column < total; ++column) {
-                    scores[column] /= weight;
+                    scores[column] = ($soft)($exponential);
+                    weight += scores[column];
+                }
+$round_sum                for (column = 0; column < total; ++column) {
+                    scores[column] = ($soft)($probability);
                     if (qk_out != NULL && mode == 3) {
-                        qk_out[reported + column] = ($element)scores[column];
+                        qk_out[reported + column] = $stored_weight;
                     }
                 }
                 for (lane = 0; lane < v_head_size; ++lane) {
@@ -243,9 +236,9 @@ static void $name(
                             ? past_v + (past_base + column) * v_head_size
                             : v_head + (column - past_seq) * v_strides[2];
                         weighted +=
-                            ($product)scores[column] * ($product)v_row[lane];
+                            ($product)scores[column] * ($product)$value;
                     }
-                    y_head[row * y_strides[2] + lane] = ($element)weighted;
+                    y_head[row * y_strides[2] + lane] = $answer;
                 }
             }
         }
@@ -347,12 +340,24 @@ class _Geometry:
 
 
 def _attention(context: NodeContext) -> NodeEmission:
+    for attr in ("left_window_size", "right_window_size"):
+        size = context.attribute(attr, None)
+        if size is not None and (
+            context.since_version < 25 or not isinstance(size, int) or size < -1
+        ):
+            raise CompileError(
+                f"Node `{context.label}`: {attr} requires Attention-25 and a value >= -1."
+            )
     geometry = _geometry(context)
     element = _element_type(context)
     results = tuple(
         context.outputs[index] if index < len(context.outputs) else None
         for index in range(4)
     )
+    if any(ref is not None and ref.elem_type != element for ref in results):
+        raise CompileError(
+            f"Node `{context.label}`: `Attention` output types must match the query."
+        )
     verify_shape(context, context.require_output(0), geometry.y_shape)
     present = _present_emission(context, geometry, element, results)
     scoring = _scoring_emission(context, geometry, element, results)
@@ -420,8 +425,9 @@ def _scoring_emission(
     """The attention itself: the kernel, the row of scores it works in, and the call."""
     mask = context.optional_input(3)
     mask_type = _mask_type(context, mask, element)
-    soft = _softmax_type(context)
-    product = _product_type(soft, element)
+    precision = _softmax_type(context)
+    soft = TensorProto.FLOAT if precision in HALF_TYPES else precision
+    product = _product_type(soft if context.since_version < 25 else element, element)
     mode = _output_mode(context)
     reported = results[3]
     if reported is not None:
@@ -429,10 +435,16 @@ def _scoring_emission(
     if geometry.rows == 0:
         return NodeEmission(functions=(), statements=())
 
-    bias = _bias_function(context, mask_type)
+    conversions = Conversions(context.prefix)
+    bias = _bias_function(context, mask_type, conversions)
     largest = combiner(context, soft, largest=True)
     name = kernel_name(
-        context, c_type(element), f"soft{c_type(soft)}", f"mask{c_type(mask_type)}"
+        context,
+        element_type_name(element).lower()
+        if element in HALF_TYPES
+        else c_type(element),
+        f"soft{element_type_name(precision).lower() if precision in HALF_TYPES else c_type(soft)}",
+        f"mask{c_type(mask_type)}",
     )
     definition = _ATTENTION_TEMPLATE.substitute(
         name=name,
@@ -442,19 +454,73 @@ def _scoring_emission(
         product=c_type(product),
         soft_zero=scalar_literal(0, soft),
         product_zero=scalar_literal(0, product),
-        soft_suffix=math_suffix(soft),
         maximum=largest.name,
         bias=bias.name,
+        **_score_expressions(context, element, precision, conversions),
+        value=conversions.read(element, "v_row[lane]"),
+        stored_score=conversions.write(element, "score"),
+        stored_weight=conversions.write(element, "scores[column]"),
+        answer=conversions.write(element, "weighted"),
     )
     scratch = ScratchBuffer(
         kernel_name(context, "scores", c_type(soft)), soft, geometry.total_seq
     )
     arguments = _scoring_arguments(context, geometry, mask, reported, scratch, mode)
     return NodeEmission(
-        functions=(bias, largest, CFunction(name, definition)),
+        functions=(*conversions.helpers, bias, largest, CFunction(name, definition)),
         statements=(call_kernel(name, arguments),),
         scratch=(scratch,),
     )
+
+
+def _score_expressions(
+    context: NodeContext, element: int, precision: int, conversions: Conversions
+) -> dict[str, str]:
+    # The Attention-25 function casts the scale to Q's dtype, rounds each
+    # primitive there and casts probabilities back before contracting with V.
+    def rounded(value: str) -> str:
+        if context.since_version < 25:
+            return value
+        return conversions.rounded(element, value)
+
+    def scaled(operand: str) -> str:
+        value = conversions.read(element, operand)
+        return rounded(f"(double){value} * factor")
+
+    dot = rounded("score")
+    capped = "tanh(score / softcap) * softcap"
+    biased = "score + bias"
+    if context.since_version >= 25 and element != TensorProto.DOUBLE:
+        # The float softcap attribute promotes reduced inputs through bias addition.
+        capped = "tanhf((float)score / (float)softcap) * (float)softcap"
+        biased = f"softcap > 0.0 ? (float)(score + bias) : {rounded(biased)}"
+    shift = "scores[column] - largest"
+    probability = "scores[column] / weight"
+    logit = "score"
+    exponential = f"exp{math_suffix(precision)}({shift})"
+    round_sum = ""
+    if precision in HALF_TYPES:
+        logit = conversions.rounded(precision, logit)
+        shift = conversions.rounded(precision, shift)
+        exponential = conversions.rounded(precision, f"exp({shift})")
+        total = conversions.rounded(precision, "weight")
+        condition = (
+            "if (weight <= 65504.0f) " if precision == TensorProto.FLOAT16 else ""
+        )
+        round_sum = f"                {condition}weight = (float){total};\n"
+        probability = conversions.rounded(precision, probability)
+    return {
+        "factor": rounded("scale"),
+        "logit": logit,
+        "exponential": exponential,
+        "round_sum": round_sum,
+        "query": scaled("q_row[lane]"),
+        "key": scaled("k_row[lane]"),
+        "round_dot": "" if dot == "score" else f"                    score = {dot};\n",
+        "capped": capped,
+        "biased": biased,
+        "probability": probability if precision == element else rounded(probability),
+    }
 
 
 def _scoring_arguments(
@@ -469,7 +535,10 @@ def _scoring_arguments(
         index: context.optional_input(index)
         for index in (_PAST_KEY_INPUT, _PAST_VALUE_INPUT, _NONPAD_INPUT)
     }
-    causal = int(context.int_attribute("is_causal") != 0)
+    left = int(context.attribute("left_window_size", -1))
+    right = int(context.attribute("right_window_size", -1))
+    if context.int_attribute("is_causal"):
+        right = 0
     return [
         context.require_output(0).expr,
         "NULL" if reported is None else reported.expr,
@@ -507,15 +576,29 @@ def _scoring_arguments(
         f"{0 if mask is None else mask.shape[-1]}u",
         scalar_literal(_scale(context, geometry.head_size), TensorProto.DOUBLE),
         scalar_literal(context.float_attribute("softcap"), TensorProto.DOUBLE),
-        str(causal),
-        f"{_causal_row_stride(context, mask, causal)}u",
+        scalar_literal(left, TensorProto.INT64),
+        scalar_literal(right, TensorProto.INT64),
         str(mode),
     ]
 
 
-def _bias_function(context: NodeContext, mask_type: int) -> CFunction:
-    name = kernel_name(context, "bias", c_type(mask_type))
-    read = _BOOLEAN_MASK if mask_type == TensorProto.BOOL else _ADDITIVE_MASK
+def _bias_function(
+    context: NodeContext, mask_type: int, conversions: Conversions
+) -> CFunction:
+    name = kernel_name(
+        context,
+        "bias",
+        element_type_name(mask_type).lower()
+        if mask_type in HALF_TYPES
+        else c_type(mask_type),
+    )
+    read = (
+        _BOOLEAN_MASK
+        if mask_type == TensorProto.BOOL
+        else _ADDITIVE_MASK.substitute(
+            value=conversions.read(mask_type, "mask[base + column]")
+        )
+    )
     return CFunction(
         name,
         _BIAS_TEMPLATE.substitute(name=name, mask=c_type(mask_type), read=read),
@@ -584,6 +667,10 @@ def _head_count(context: NodeContext, name: str, inferred: int | None) -> int:
     is no telling which of them it meant.
     """
     declared = context.attribute(name, None)
+    if context.since_version >= 25 and inferred is not None and declared is not None:
+        raise CompileError(
+            f"Node `{context.label}`: {name} is only valid for 3-D Attention-25 inputs."
+        )
     if inferred is None:
         if declared is None:
             raise CompileError(
@@ -687,7 +774,17 @@ def _past_length(
 
 def _verify_nonpad(context: NodeContext, batch: int) -> None:
     nonpad = context.optional_input(_NONPAD_INPUT)
-    if nonpad is not None and nonpad.shape != (batch,):
+    if nonpad is None:
+        return
+    if nonpad.elem_type != TensorProto.INT64 or context.since_version < 24:
+        raise CompileError(
+            f"Node `{context.label}`: nonpad_kv_seqlen requires int64 and Attention-24."
+        )
+    if context.optional_input(_PAST_KEY_INPUT) is not None or any(context.outputs[1:3]):
+        raise CompileError(
+            f"Node `{context.label}`: nonpad_kv_seqlen cannot accompany cache tensors."
+        )
+    if nonpad.shape != (batch,):
         raise CompileError(
             f"Node `{context.label}`: `Attention` reads `{nonpad.name}` as one key length "
             f"per batch item — a tensor of shape [{batch}] — but it has shape "
@@ -740,23 +837,21 @@ def _mask_type(context: NodeContext, mask: TensorRef | None, element: int) -> in
 
 
 def _softmax_type(context: NodeContext) -> int:
-    """The element type the softmax runs in.
-
-    `double` by default, and not the tensors' own type: the reference evaluator's scaling of
-    `Q` and `K` is by a numpy float64 scalar, so everything the softmax reads has already
-    been promoted to float64 whatever the model holds. `softmax_precision` is what narrows
-    it back.
-    """
+    """Keep earlier revisions' double accumulator, using input precision from 25."""
     declared = context.attribute("softmax_precision", None)
     if declared is None:
-        return TensorProto.DOUBLE
+        return (
+            context.require_input(0).elem_type
+            if context.since_version >= 25
+            else TensorProto.DOUBLE
+        )
     precision = int(declared)
-    if precision not in FLOAT_TYPES:
+    allowed = FLOAT_TYPES | HALF_TYPES if context.since_version >= 25 else FLOAT_TYPES
+    if precision not in allowed:
         raise CompileError(
             f"Node `{context.label}`: `Attention` states a `softmax_precision` of "
-            f"`{element_type_name(precision)}`, but ONNX defines the attribute as the "
-            "floating-point precision the softmax runs in, and this compiler computes in "
-            f"{' and '.join(sorted(element_type_name(t) for t in FLOAT_TYPES))}."
+            f"`{element_type_name(precision)}`, but this compiler computes softmax in "
+            f"{' and '.join(sorted(element_type_name(t) for t in allowed))}."
         )
     return precision
 
@@ -829,31 +924,6 @@ def _mask_strides(
     # `broadcast_strides` reads the strides off the shape it is given, which is the mask
     # without its key axis; the real ones carry that axis' extent as a factor.
     return tuple(stride * mask.shape[-1] for stride in stretched)
-
-
-def _causal_row_stride(
-    context: NodeContext, mask: TensorRef | None, causal: int
-) -> int:
-    """Whether the causal triangle advances with the query row, or one row serves them all.
-
-    The reference evaluator adds the triangle *into the mask* — `np.triu` over the extents it
-    reads off `attn_mask.shape[-2:]` — and only then broadcasts the sum onto the scores. So a
-    mask carrying one row on the query axis, which is the `(batch, 1, 1, total)` padding mask
-    a decoder passes alongside `is_causal`, gets the triangle's first row and masks every
-    query position alike rather than by its own place in the sequence. The schema's prose
-    describes the other reading; the oracle both suites compare against computes this one.
-    """
-    if not causal or mask is None:
-        return 1
-    if len(mask.shape) < 2:
-        raise CompileError(
-            f"Node `{context.label}`: `Attention` reads `{mask.name}` of shape "
-            f"{list(mask.shape)} under `is_causal`, where the reference evaluator takes the "
-            "triangle's extent from the mask's own query axis — a mask of rank 1 has none, "
-            "and the reference refuses such a node outright, so nothing vouches for what "
-            "this one would compute."
-        )
-    return 0 if mask.shape[-2] == 1 else 1
 
 
 # --------------------------------------------------------------------------------------

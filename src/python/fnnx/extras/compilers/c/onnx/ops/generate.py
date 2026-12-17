@@ -7,10 +7,8 @@ coordinate along the time axis is mapped to another coordinate, per row, by a le
 caller supplies. None of them needs an index into a buffer, only the loop that produces the
 coordinates, so each is one kernel over the result's own shape.
 
-`ConstantOfShape` and `Range` belong to the same family and need no kernel at all. Both read
-their entire result — its shape included — out of their operands, so the compiler accepts
-them only where the graph fixes those operands, and where it does the folding pass resolves
-them into an initializer before dispatch is ever reached.
+Constant ranges fold into initializers. A runtime Range must match a statically declared
+output length before it can populate that buffer.
 """
 
 from __future__ import annotations
@@ -18,8 +16,16 @@ from __future__ import annotations
 import math
 from string import Template
 
+from onnx import TensorProto
+
 from fnnx.extras.compilers.c.errors import CompileError
-from fnnx.extras.compilers.c.onnx.dtypes import FLOAT_TYPES, UNSIGNED_TYPES, c_type
+from fnnx.extras.compilers.c.onnx.dtypes import (
+    FLOAT_TYPES,
+    HALF_TYPES,
+    UNSIGNED_TYPES,
+    c_type,
+    numpy_dtype_name,
+)
 from fnnx.extras.compilers.c.onnx.kernels import (
     CFunction,
     NodeContext,
@@ -34,14 +40,14 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import expand, math_suffix
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
+from fnnx.extras.compilers.c.onnx.ops.shape_checks import axis_extent
 
-# OneHot-11 only clarified how a negative axis is counted; EyeLike-22 and Trilu's single
-# revision widened nothing this compiler compiles differently. ReverseSequence has one
-# revision of its own.
-_ONE_HOT_VERSIONS = (9, 11)
+# OneHot-11 introduced negative indices. Revision 28 adds bfloat16 values.
+_ONE_HOT_VERSIONS = (9, 11, 28)
 _EYE_LIKE_VERSIONS = (9, 22)
 _TRILU_VERSIONS = (14,)
-_REVERSE_SEQUENCE_VERSIONS = (10,)
+_REVERSE_SEQUENCE_VERSIONS = (10, 28)
 
 _ONE_HOT_TEMPLATE = Template("""\
 static void $name(
@@ -56,24 +62,12 @@ static void $name(
     for (before = 0; before < outer; ++before) {
         for (position = 0; position < depth; ++position) {
             for (after = 0; after < inner; ++after) {
-                const $index folded =
-                    $fold(indices[before * inner + after], ($index)depth);
+                const size_t folded = $fold($read, depth);
                 out[(before * depth + position) * inner + after] =
-                    (folded == ($index)position) ? values[1] : values[0];
+                    (folded == position) ? values[1] : values[0];
             }
         }
     }
-}""")
-
-# ONNX folds an index into the range the depth allows, which is what the reference evaluator
-# computes with numpy's `mod`: the result takes the sign of the depth, where C's `%` takes
-# the sign of the index. An index of a floating-point type folds the same way and then
-# matches no position unless it is a whole number, exactly as comparing the two would.
-_FOLD_TEMPLATE = Template("""\
-static $element $name($element value, $element depth)
-{
-    const $element folded = $modulo;
-    return $adjust;
 }""")
 
 _EYE_LIKE_TEMPLATE = Template("""\
@@ -123,7 +117,7 @@ static int $name(
     size_t row, step;
     for (row = 0; row < batch; ++row) {
         const int64_t length = lengths[row];
-        if (length < 1 || (size_t)length > time) {
+        if (length < $minimum || (uint64_t)length > time) {
             return 1;
         }
         for (step = 0; step < time; ++step) {
@@ -139,18 +133,137 @@ static int $name(
 }""")
 
 
+# Range-11 casts the distance and stride to float32 before computing the
+# loop count. Accept exact integer progressions where both ways to count agree.
+_LEGACY_INTEGER_GUARD = """\
+    if (distance > 16777216u || step > 16777216u ||
+        ceilf((float)distance / (float)step) != (double)count) return 1;
+"""
+_LEGACY_FLOAT_GUARD = """\
+    if (fabs(start) > 0x1p24 || fabs(limit) > 0x1p24 || fabs(delta) > 0x1p24 ||
+        trunc(start) != start || trunc(limit) != limit || trunc(delta) != delta ||
+        fabs(distance) > 0x1p24 ||
+        ceilf((float)distance / (float)delta) != (double)count) return 1;
+"""
+
+
+_INTEGER_RANGE = Template("""\
+static int $name(
+    $type* out, $type start, $type limit, $type delta, size_t count)
+{
+    size_t i;
+    uint64_t distance, step;
+    if (delta == 0) return 1;
+    if (delta > 0 ? start >= limit : start <= limit) return count != 0;
+    /* Unsigned differences cover the entire span of int64, including INT64_MIN. */
+    distance = delta > 0 ? (uint64_t)limit - (uint64_t)start
+                         : (uint64_t)start - (uint64_t)limit;
+    step = delta > 0 ? (uint64_t)delta : 0u - (uint64_t)delta;
+${guard}    if (distance / step + (distance % step != 0) != count) return 1;
+    for (i = 0; i < count; ++i) {
+        out[i] = start;
+        if (i + 1 < count) start += delta;
+    }
+    return 0;
+}""")
+
+
+_FLOAT_RANGE = Template("""\
+static int $name(
+    $type* out, $compute start, $compute limit, $compute delta, size_t count)
+{
+    size_t i;
+    double distance;
+    if (!isfinite(start) || !isfinite(limit) || !isfinite(delta) || delta == 0)
+        return 1;
+    if (delta > 0 ? start >= limit : start <= limit) return count != 0;
+    distance = fma(-1.0, start, limit);
+    if (!isfinite(distance) || count == 0) return 1;
+${guard}    /* Bound the quotient before division, then compare without an integer cast. */
+    if (fabs(delta) < 1.0 && fabs(distance) > fabs(delta) * ((double)count + 1.0))
+        return 1;
+    if (fabs(distance) <= fabs(delta) ? count != 1
+                                     : ceil(distance / delta) != (double)count) return 1;
+    for (i = 0; i < count; ++i) {
+        const $compute value = i == 0 ? start : fma$f(($compute)i, delta, start);
+        out[i] = $store;
+    }
+    return 0;
+}""")
+
+
+def _range(context: NodeContext) -> NodeEmission:
+    result = context.require_output(0)
+    inputs = [context.require_input(i) for i in range(3)]
+    elem_type = result.elem_type
+    label = f"Node `{context.label}`: `Range`"
+    if len(result.shape) != 1 or any(
+        ref.shape or ref.elem_type != elem_type for ref in inputs
+    ):
+        raise CompileError(
+            f"{label} requires scalar bounds and a vector of the same type."
+        )
+    conversions = Conversions(context.prefix)
+    legacy = context.since_version == 11
+    if elem_type in HALF_TYPES or elem_type in FLOAT_TYPES:
+        if legacy and result.elem_count:
+            for index in range(len(inputs)):
+                bound = context.constant_input(index)
+                if bound is None:
+                    continue
+                value = float(bound.item())
+                if not value.is_integer() or abs(value) > 2**24:
+                    raise CompileError(
+                        f"{label} at revision 11 requires exact integer bounds and stride."
+                    )
+        stash = TensorProto.FLOAT if legacy else context.int_attribute("stash_type")
+        if stash not in FLOAT_TYPES:
+            raise CompileError(f"{label} requires a float or double `stash_type`.")
+        if result.elem_count >= 2**53:
+            raise CompileError(f"{label} length exceeds exact double precision.")
+        compute = stash if elem_type in HALF_TYPES else TensorProto.DOUBLE
+        name = kernel_name(context, numpy_dtype_name(elem_type), c_type(compute))
+        definition = _FLOAT_RANGE.substitute(
+            name=name,
+            type=c_type(elem_type),
+            compute=c_type(compute),
+            guard=_LEGACY_FLOAT_GUARD if legacy else "",
+            f=math_suffix(compute),
+            store=conversions.write(elem_type, "value"),
+        )
+    elif elem_type in (TensorProto.INT16, TensorProto.INT32, TensorProto.INT64):
+        name = kernel_name(context, c_type(elem_type))
+        guard = _LEGACY_INTEGER_GUARD if legacy else ""
+        if legacy and elem_type == TensorProto.INT16:
+            guard += "    if (distance > (delta > 0 ? 32767u : 32768u)) return 1;\n"
+        definition = _INTEGER_RANGE.substitute(
+            name=name, type=c_type(elem_type), guard=guard
+        )
+    else:
+        raise CompileError(f"{label} requires a floating or signed integer type.")
+    arguments = [
+        result.expr,
+        *(conversions.read(elem_type, f"({ref.expr})[0]") for ref in inputs),
+        f"{result.elem_count}u",
+    ]
+    return NodeEmission(
+        functions=(*conversions.helpers, CFunction(name, definition)),
+        statements=(checked_call(context, name, arguments),),
+    )
+
+
 def _one_hot(context: NodeContext) -> NodeEmission:
     """OneHot: the depth axis set at the position each index names, elsewhere the off value.
 
-    `depth` decides the extent of that axis, so it has to be fixed at compile time; the two
-    values it selects between decide nothing about any shape and are read at run time.
+    A runtime depth must match the declared output extent after conversion to int64.
     """
     indices = context.require_input(0)
     values = context.require_input(2)
     result = context.require_output(0)
     rank = len(indices.shape)
     axis = normalize_axis(context, context.int_attribute("axis"), rank + 1)
-    depth = _depth(context)
+    conversions = Conversions(context.prefix)
+    depth, checks = axis_extent(context, axis, conversions)
     verify_shape(context, result, (*indices.shape[:axis], depth, *indices.shape[axis:]))
     if values.elem_count != 2:
         raise CompileError(
@@ -158,12 +271,16 @@ def _one_hot(context: NodeContext) -> NodeEmission:
             f"`{values.name}`, which holds {values.elem_count}; ONNX defines it as two."
         )
     if result.elem_count == 0:
-        return NodeEmission(functions=(), statements=())
+        return NodeEmission(functions=tuple(conversions.helpers), statements=checks)
 
     fold = _fold(context, indices.elem_type)
-    name = kernel_name(context, c_type(result.elem_type), c_type(indices.elem_type))
+    read = conversions.read(indices.elem_type, "indices[before * inner + after]")
+    name = kernel_name(
+        context, c_type(result.elem_type), numpy_dtype_name(indices.elem_type)
+    )
     return NodeEmission(
         functions=(
+            *conversions.helpers,
             fold,
             CFunction(
                 name,
@@ -172,10 +289,12 @@ def _one_hot(context: NodeContext) -> NodeEmission:
                     element=c_type(result.elem_type),
                     index=c_type(indices.elem_type),
                     fold=fold.name,
+                    read=read,
                 ),
             ),
         ),
-        statements=(
+        statements=checks
+        + (
             call_kernel(
                 name,
                 [
@@ -191,41 +310,31 @@ def _one_hot(context: NodeContext) -> NodeEmission:
     )
 
 
-def _depth(context: NodeContext) -> int:
-    operand = context.require_input(1)
-    fixed = context.constant_input(1)
-    if fixed is None or fixed.size != 1:
-        raise CompileError(
-            f"Node `{context.label}`: `OneHot` takes its depth from `{operand.name}`, "
-            f"which holds {'no single value' if fixed is not None else 'no value'} known "
-            "at compile time; the shape of the result then depends on input data, which "
-            "the C compiler cannot compile."
-        )
-    return int(fixed.reshape(-1)[0])
-
-
 def _fold(context: NodeContext, elem_type: int) -> CFunction:
-    """An index folded into `[0, depth)`, at whatever type the indices are given in."""
-    element = c_type(elem_type)
-    modulo = (
-        f"fmod{math_suffix(elem_type)}(value, depth)"
-        if elem_type in FLOAT_TYPES
-        else "value % depth"
-    )
-    # An unsigned index is already inside the range, and comparing one against zero is a
-    # diagnostic the artifact's `-Werror` build turns into a failure.
-    adjust = (
-        "folded"
-        if elem_type in UNSIGNED_TYPES
-        else "(folded < 0) ? folded + depth : folded"
-    )
+    """Map valid negative indices once. Depth is the unmatched sentinel."""
+    floating = elem_type in FLOAT_TYPES | HALF_TYPES
+    element = "double" if floating else c_type(elem_type)
     name = f"{context.prefix}_onehot_fold_{element}"
-    return CFunction(
-        name,
-        _FOLD_TEMPLATE.substitute(
-            name=name, element=element, modulo=modulo, adjust=adjust
-        ),
-    )
+    lines = [f"static size_t {name}({element} value, size_t depth)", "{"]
+    if floating:
+        # Cast to int64 only where defined. Truncate before testing the sign
+        # so indices between -1 and 0 select class zero in every revision.
+        lines += [
+            "    if (!isfinite(value) || value < -0x1p63 || value >= 0x1p63) return depth;",
+            "    value = trunc(value);",
+        ]
+    if elem_type not in UNSIGNED_TYPES:
+        if context.since_version >= 11:
+            lines += [
+                "    if (value < 0) {",
+                "        const uint64_t distance = 0u - (uint64_t)(int64_t)value;",
+                "        return distance <= depth ? depth - (size_t)distance : depth;",
+                "    }",
+            ]
+        else:
+            lines.append("    if (value < 0) return depth;")
+    lines += ["    return (uint64_t)value < depth ? (size_t)value : depth;", "}"]
+    return CFunction(name, "\n".join(lines))
 
 
 def _eye_like(context: NodeContext) -> NodeEmission:
@@ -376,7 +485,9 @@ def _reverse_sequence(context: NodeContext) -> NodeEmission:
             CFunction(
                 name,
                 _REVERSE_SEQUENCE_TEMPLATE.substitute(
-                    name=name, element=c_type(result.elem_type)
+                    name=name,
+                    element=c_type(result.elem_type),
+                    minimum=0 if context.since_version >= 28 else 1,
                 ),
             ),
         ),
@@ -399,6 +510,7 @@ def _reverse_sequence(context: NodeContext) -> NodeEmission:
     )
 
 
+register_kernel("", "Range", (11, 27), _range)
 register_kernel("", "OneHot", _ONE_HOT_VERSIONS, _one_hot)
 register_kernel("", "EyeLike", _EYE_LIKE_VERSIONS, _eye_like)
 register_kernel("", "Trilu", _TRILU_VERSIONS, _trilu)

@@ -5,10 +5,6 @@ encoder's categories and a label encoder's key/value pairs arrive as *attributes
 as operands, so each one is emitted as `static const` data the shared kernel reads through a
 pointer — which keeps one kernel per (op, element types) however many nodes run it, and keeps
 the tables in the artifact's reported footprint rather than on the stack.
-
-Every one of these ops is at revision 1 of its schema and has been since ONNX-ML opset 1,
-except `LabelEncoder`, whose revision 4 is the only one the reference evaluator implements
-faithfully — the older two are left to the standard unsupported-version error.
 """
 
 from __future__ import annotations
@@ -18,7 +14,7 @@ from collections.abc import Sequence
 from string import Template
 
 import numpy as np
-from onnx import TensorProto
+from onnx import TensorProto, defs
 from onnx.numpy_helper import to_array
 
 from fnnx.extras.compilers.c.errors import CompileError
@@ -45,9 +41,10 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import Scalar, pointwise
+from fnnx.extras.compilers.c.onnx.ops.logic import string_equal
 
 _INITIAL_VERSIONS = (1,)
-_LABEL_ENCODER_VERSIONS = (4,)
+_LABEL_ENCODER_VERSIONS = (1, 2, 4)
 
 # What `Normalizer`'s reference implementation divides by when a row's norm underflows to
 # zero, so that an all-zero row comes out as itself rather than as NaN. It is not in the
@@ -147,7 +144,7 @@ static $status $name(
         const $element value = in[index];
         ptrdiff_t chosen = -1;
         for (category = 0; category < category_count; ++category) {
-            if (value == categories[category]) {
+            if ($match) {
                 chosen = (ptrdiff_t)category;
             }
         }
@@ -162,7 +159,7 @@ _LABEL_ENCODER_TEMPLATE = Template("""\
 static void $name(
     $result* out,
     const $element* in,
-    const $element* keys,
+    const $key* keys,
     const $result* values,
     size_t count,
     size_t pair_count,
@@ -170,7 +167,7 @@ static void $name(
 {
     size_t index, pair;
     for (index = 0; index < count; ++index) {
-        const $element value = in[index];
+        $read
         $result mapped = fallback;
         for (pair = 0; pair < pair_count; ++pair) {
             if ($match) {
@@ -411,12 +408,12 @@ def _one_hot_encoder(context: NodeContext) -> NodeEmission:
     the failure the op's schema prescribes, reported through the status enum.
     """
     source = context.require_input(0)
-    categories = [int(value) for value in context.attribute("cats_int64s", [])]
+    strings = source.elem_type == TensorProto.STRING
+    attribute = "cats_strings" if strings else "cats_int64s"
+    categories = context.attribute(attribute, [])
     if not categories:
         raise CompileError(
-            f"Node `{context.label}`: OneHotEncoder sets no `cats_int64s`; a numeric input "
-            "is encoded against the integer category list, `cats_strings` being reachable "
-            "only from the string input this compiler does not support."
+            f"Node `{context.label}`: OneHotEncoder sets no `{attribute}`."
         )
     result = _float_result(context, (*source.shape, len(categories)))
 
@@ -428,13 +425,16 @@ def _one_hot_encoder(context: NodeContext) -> NodeEmission:
         name=name,
         element=c_type(source.elem_type),
         status="void" if zeros else "int",
+        match=string_equal("value", "categories[category]")
+        if strings
+        else "value == categories[category]",
         missing="" if zeros else _ONE_HOT_MISS,
         result="" if zeros else "    return 0;\n",
     )
     data, symbol = constant_data(
         context,
         "categories",
-        np.array(categories).astype(numpy_dtype_name(source.elem_type)),
+        np.array(categories, dtype=numpy_dtype_name(source.elem_type)),
     )
     arguments = [
         result.expr,
@@ -455,32 +455,40 @@ def _one_hot_encoder(context: NodeContext) -> NodeEmission:
     )
 
 
-def _label_encoder(context: NodeContext) -> NodeEmission:
-    """Each element looked up in the key list and replaced by the value beside it.
-
-    A repeated key takes its last occurrence, as the op's schema states in as many words —
-    which is why the loop runs to the end rather than stopping at the first hit. The same
-    paragraph makes a NaN key match any NaN input, so a floating-point key list tests for
-    that as well as for equality.
-    """
+def _lookup(context: NodeContext) -> NodeEmission:
+    """Each element looked up in the key list and replaced by its mapped value."""
     source = context.require_input(0)
     result = context.require_output(0)
     verify_shape(context, result, source.shape)
-    keys, values, fallback = _label_pairs(context, source, result)
-
-    floating = source.elem_type in FLOAT_TYPES
-    match = (
-        "value == keys[pair] || (isnan((double)value) && isnan((double)keys[pair]))"
-        if floating
-        else "value == keys[pair]"
+    keys, values, fallback = (
+        _category_pairs(context, source, result)
+        if context.node.op_type == "CategoryMapper"
+        else _label_pairs(context, source, result)
     )
-    name = kernel_name(context, c_type(source.elem_type), c_type(result.elem_type))
+    element = c_type(source.elem_type)
+    key = element
+    read = f"const {element} value = in[index];"
+
+    match = "value == keys[pair]"
+    if source.elem_type == TensorProto.STRING:
+        match = string_equal("value", "keys[pair]")
+    elif context.since_version == 2 and source.elem_type == TensorProto.FLOAT:
+        key = "uint32_t"
+        read = "uint32_t value; memcpy(&value, &in[index], sizeof(value));"
+    elif source.elem_type in FLOAT_TYPES:
+        match += " || (isnan((double)value) && isnan((double)keys[pair]))"
+    name = kernel_name(context, key, c_type(result.elem_type))
     definition = _LABEL_ENCODER_TEMPLATE.substitute(
+        key=key,
+        read=read,
         name=name,
-        element=c_type(source.elem_type),
+        element=element,
         result=c_type(result.elem_type),
         match=match,
     )
+    # All returned string views, including a miss, must outlive the call.
+    if isinstance(fallback, bytes):
+        values = np.append(values, np.array([fallback], dtype=object))
     key_data, key_symbol = constant_data(context, "keys", keys)
     value_data, value_symbol = constant_data(context, "values", values)
     call = call_kernel(
@@ -492,7 +500,9 @@ def _label_encoder(context: NodeContext) -> NodeEmission:
             value_symbol,
             f"{result.elem_count}u",
             f"{len(keys)}u",
-            scalar_literal(fallback, result.elem_type),
+            f"{value_symbol}[{len(keys)}u]"
+            if isinstance(fallback, bytes)
+            else scalar_literal(fallback, result.elem_type),
         ],
     )
     return NodeEmission(
@@ -621,23 +631,123 @@ def _vectorizer_layout(
     return layouts[0][0], tuple(count for _, count in layouts)
 
 
+def _mapping_attributes(context: NodeContext) -> set[str]:
+    label = f"Node `{context.label}`: {context.node.op_type}-{context.since_version}"
+    if len(context.inputs) != 1 or len(context.outputs) != 1:
+        raise CompileError(f"{label} requires one input and one output.")
+    schema = defs.get_schema(context.node.op_type, context.since_version, ML_DOMAIN)
+    names: set[str] = set()
+    for attr in context.node.attribute:
+        declared = schema.attributes.get(attr.name)
+        if declared is None or attr.name in names or attr.type != declared.type:
+            raise CompileError(
+                f"{label} has an invalid or repeated attribute `{attr.name}`."
+            )
+        names.add(attr.name)
+    return names
+
+
+def _category_pairs(
+    context: NodeContext, source: TensorRef, result: TensorRef
+) -> tuple[np.ndarray, np.ndarray, int | bytes]:
+    names = _mapping_attributes(context)
+    to_strings = source.elem_type == TensorProto.INT64
+    default = "default_string" if to_strings else "default_int64"
+    if (
+        source.elem_type not in (TensorProto.INT64, TensorProto.STRING)
+        or result.elem_type != (TensorProto.STRING if to_strings else TensorProto.INT64)
+        or names != {"cats_int64s", "cats_strings", default}
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: CategoryMapper requires both category lists, "
+            "opposite STRING and INT64 types, and exactly the output type's default."
+        )
+    integers = np.array(context.attribute("cats_int64s", []), dtype=np.int64)
+    strings = np.array(context.attribute("cats_strings", []), dtype=object)
+    if len(integers) != len(strings):
+        raise CompileError(
+            f"Node `{context.label}`: CategoryMapper category list lengths differ."
+        )
+    if to_strings:
+        return integers, strings, context.attribute(default, b"")
+    return strings, integers, context.int_attribute(default)
+
+
+def _check_legacy_labels(
+    context: NodeContext, source: TensorRef, result: TensorRef
+) -> None:
+    names = _mapping_attributes(context)
+    label = f"Node `{context.label}`: LabelEncoder-{context.since_version}"
+    if context.since_version == 1:
+        if (
+            source.elem_type != TensorProto.STRING
+            or result.elem_type != TensorProto.INT64
+            or names != {"classes_strings", "default_int64"}
+        ):
+            raise CompileError(
+                f"{label} requires string classes and an explicit int64 default."
+            )
+    else:
+        suffixes: dict[int, str] = {
+            TensorProto.FLOAT: "floats",
+            TensorProto.INT64: "int64s",
+            TensorProto.STRING: "strings",
+        }
+        if source.elem_type not in suffixes or result.elem_type not in (
+            TensorProto.FLOAT,
+            TensorProto.INT64,
+        ):
+            raise CompileError(f"{label} cannot serve these key or value types.")
+        key = f"keys_{suffixes[source.elem_type]}"
+        value = f"values_{suffixes[result.elem_type]}"
+        default = (
+            "default_float"
+            if result.elem_type == TensorProto.FLOAT
+            else "default_int64"
+        )
+        if names not in ({key, value}, {key, value, default}):
+            raise CompileError(
+                f"{label} needs one key and one value list matching its tensors."
+            )
+
+
 def _label_pairs(
     context: NodeContext, source: TensorRef, result: TensorRef
 ) -> tuple[np.ndarray, np.ndarray, float | int]:
     """`LabelEncoder`'s key/value tables and its default, in the attribute family in force.
 
-    ONNX carries the mapping in one of three families and the schema picks whichever is set,
-    in the order the reference evaluator reads them; the pairs stop at the shorter of the two
-    lists. The string family never reaches here — ONNX's own type inference refuses a key type
-    that differs from the input's, and a string result is refused by the static verification —
-    so it is the numeric families or nothing.
+    String keys are length-delimited. The emitted numeric table and fallback have
+    the output tensor's element type.
     """
-    keys = _label_table(context, "keys", source.elem_type)
-    values = _label_table(context, "values", result.elem_type)
+    if context.since_version < 4:
+        _check_legacy_labels(context, source, result)
+    keys: np.ndarray | None
+    values: np.ndarray | None
+    if context.since_version == 1:
+        keys = np.array(context.attribute("classes_strings", ()), dtype=object)
+        values = np.arange(len(keys), dtype=np.int64)
+    else:
+        keys = _label_table(context, "keys", source.elem_type)
+        values = _label_table(context, "values", result.elem_type)
     if keys is None or values is None:
         raise CompileError(
-            f"Node `{context.label}`: LabelEncoder sets no numeric `keys_*`/`values_*` "
+            f"Node `{context.label}`: LabelEncoder sets no matching `keys_*`/`values_*` "
             f"pair to map `{element_type_name(source.elem_type)}` through."
+        )
+    if context.since_version == 2 and source.elem_type == TensorProto.FLOAT:
+        # Revision 2 explicitly compares key bits, including NaN payloads and signed zeros.
+        keys = keys.view(np.uint32)
+    if context.since_version < 4 and (
+        not len(keys) or len(set(keys.tolist())) != len(keys)
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: legacy LabelEncoder requires unique, nonempty keys."
+        )
+    if (context.since_version < 4 or source.elem_type == TensorProto.STRING) and len(
+        keys
+    ) != len(values):
+        raise CompileError(
+            f"Node `{context.label}`: LabelEncoder key and value lengths differ."
         )
     pairs = min(len(keys), len(values))
     return keys[:pairs], values[:pairs], _label_default(context, result.elem_type)
@@ -645,6 +755,14 @@ def _label_pairs(
 
 def _label_table(context: NodeContext, role: str, elem_type: int) -> np.ndarray | None:
     """The `role` list of the first attribute family the node sets, at `elem_type`."""
+    if elem_type == TensorProto.STRING:
+        strings = context.attribute(f"{role}_strings", [])
+        if strings:
+            return np.array(strings, dtype=object)
+        tensor = context.attribute(f"{role}_tensor", None)
+        if tensor is not None and tensor.data_type == TensorProto.STRING:
+            return np.array(tensor.string_data, dtype=object)
+        return None
     for family in (f"{role}_floats", f"{role}_int64s"):
         values = context.attribute(family, [])
         if values:
@@ -659,7 +777,12 @@ def _label_default(context: NodeContext, elem_type: int) -> float | int:
     """The value an element matching no key takes, from the family the values came from."""
     tensor = context.attribute("default_tensor", None)
     if tensor is not None:
-        return to_array(tensor).reshape(-1).tolist()[0]
+        data = to_array(tensor)
+        if data.size != 1 or tensor.data_type != elem_type:
+            raise CompileError(
+                f"Node `{context.label}`: LabelEncoder requires a scalar default matching its values."
+            )
+        return float(data.item()) if elem_type in FLOAT_TYPES else int(data.item())
     if context.attribute("values_floats", []):
         return context.float_attribute("default_float")
     if context.attribute("values_int64s", []):
@@ -715,7 +838,8 @@ register_kernel(ML_DOMAIN, "Normalizer", _INITIAL_VERSIONS, _normalizer)
 register_kernel(ML_DOMAIN, "Imputer", _INITIAL_VERSIONS, _imputer)
 register_kernel(ML_DOMAIN, "Binarizer", _INITIAL_VERSIONS, _binarizer)
 register_kernel(ML_DOMAIN, "OneHotEncoder", _INITIAL_VERSIONS, _one_hot_encoder)
-register_kernel(ML_DOMAIN, "LabelEncoder", _LABEL_ENCODER_VERSIONS, _label_encoder)
+register_kernel(ML_DOMAIN, "LabelEncoder", _LABEL_ENCODER_VERSIONS, _lookup)
+register_kernel(ML_DOMAIN, "CategoryMapper", _INITIAL_VERSIONS, _lookup)
 register_kernel(
     ML_DOMAIN, "ArrayFeatureExtractor", _INITIAL_VERSIONS, _array_feature_extractor
 )

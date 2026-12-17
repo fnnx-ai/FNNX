@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import unittest
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
@@ -22,7 +23,7 @@ frontend = pytest.importorskip("fnnx.extras.compilers.c.onnx.frontend")
 shapes = pytest.importorskip("fnnx.extras.compilers.c.onnx.shapes")
 verify = pytest.importorskip("fnnx.extras.compilers.c.onnx.verify")
 
-from onnx import ModelProto, TensorProto, helper  # noqa: E402
+from onnx import ModelProto, TensorProto, ValueInfoProto, helper  # noqa: E402
 from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 MODELS_DIR = Path(__file__).parent / "models"
@@ -510,15 +511,14 @@ class ConstantFoldingTest(unittest.TestCase):
         for name, want in zip(("windows", "mel"), expected):
             np.testing.assert_allclose(_initializer(prepared, name), want, rtol=1e-6)
 
-    def test_a_generated_tensor_at_an_unvouchable_revision_is_left_for_dispatch(self):
-        """Resting on folding means resting on where the evaluator is a valid oracle.
-
-        Below the revision it implements, folding declines rather than applying semantics
-        nothing can vouch for — and the node reaches dispatch, which has no kernel for it.
-        """
+    def test_an_older_float_range_is_left_for_dispatch(self) -> None:
+        """The older fill rule is unchanged, but floating Range changed at opset 27."""
         prepared = _prepare(self._generated_tensor_model(BUNDLE_OPSET))
 
-        self.assertEqual(_op_types(prepared), ["ConstantOfShape", "Range", "Add"])
+        self.assertEqual(_op_types(prepared), ["Range", "Add"])
+        np.testing.assert_array_equal(
+            _initializer(prepared, "filled"), np.full((2, 3), 1.5, dtype=np.float32)
+        )
 
     def test_nodes_reading_runtime_values_are_left_alone(self):
         original = _model(
@@ -585,8 +585,8 @@ class ConstantFoldingTest(unittest.TestCase):
             _initializer(prepared, "y"), _reference_outputs(original, {})[0]
         )
 
-    def test_subgraph_reading_a_runtime_value_keeps_the_node(self):
-        """An `If` whose branch reads a runtime tensor cannot be folded, so it is rejected."""
+    def test_subgraph_reading_a_runtime_value_keeps_the_capture(self):
+        """An `If` reading a captured runtime tensor must retain the dependency."""
         passthrough = helper.make_graph(
             [helper.make_node("Identity", ["x"], ["t"])], "then", [], [_unshaped("t")]
         )
@@ -607,9 +607,12 @@ class ConstantFoldingTest(unittest.TestCase):
             opset=MAX_OPSET,
         )
 
-        with self.assertRaises(CompileError) as ctx:
-            _prepare(original)
-        self.assertIn("branch", str(ctx.exception))
+        prepared = _prepare(original)
+        self.assertNotIn("If", _op_types(prepared))
+        self.assertEqual(prepared.model.graph.node[0].input[0], "x")
+        _assert_matches_reference(
+            self, original, prepared, {"x": np.array([3, 5], dtype=np.float32)}
+        )
 
     def test_initializers_left_unused_by_folding_are_dropped(self):
         original = _model(
@@ -640,7 +643,7 @@ class ConstantFoldingTest(unittest.TestCase):
         self.assertEqual([entry.name for entry in prepared.model.graph.value_info], [])
 
     def test_random_draws_are_never_folded(self):
-        """A draw is not a constant; baking one in would compile an unsupported op wrongly."""
+        """A draw must be sampled afresh on each invocation."""
         for op_type, model in _random_op_models().items():
             with self.subTest(op_type=op_type):
                 prepared = _prepare(model)
@@ -648,7 +651,7 @@ class ConstantFoldingTest(unittest.TestCase):
                 self.assertEqual(_op_types(prepared), [op_type])
 
     def test_a_random_draw_inside_a_branch_blocks_folding(self):
-        """Folding the enclosing `If` would bake the draw in; it is refused instead."""
+        """A fixed predicate permits inlining, but the selected draw must remain."""
         original = _model(
             [
                 helper.make_node(
@@ -666,12 +669,8 @@ class ConstantFoldingTest(unittest.TestCase):
             opset=MAX_OPSET,
         )
 
-        with self.assertRaises(CompileError) as ctx:
-            _prepare(original)
-
-        message = str(ctx.exception)
-        self.assertIn("branch", message)
-        self.assertIn("control flow", message)
+        prepared = _prepare(original)
+        self.assertEqual(_op_types(prepared), ["RandomNormal", "Identity"])
 
     def test_a_random_op_does_not_make_preparing_non_deterministic(self):
         loaded = loader.load_model(_random_op_models()["RandomNormal"])
@@ -722,10 +721,17 @@ class EvaluatorFaithfulnessTest(unittest.TestCase):
         )
 
 
+class _AxisAttrs(TypedDict, total=False):
+    axis: int
+
+
 class StaticVerificationTest(unittest.TestCase):
     def test_data_dependent_output_shape_names_the_node_and_op(self):
         model = _model(
-            [helper.make_node("NonZero", ["x"], ["y"], name="find")],
+            [
+                helper.make_node("NonZero", ["x"], ["indices"], name="find"),
+                helper.make_node("Identity", ["indices"], ["y"]),
+            ],
             [_tensor("x", TensorProto.FLOAT, ["batch", 3])],
             [_unshaped("y", TensorProto.INT64)],
         )
@@ -764,11 +770,10 @@ class StaticVerificationTest(unittest.TestCase):
     def test_every_operand_a_view_takes_its_shape_from_is_checked(self):
         """Each of these ops reads a shape, an axis list or a repeat count as data.
 
-        Whichever operand carries it, the result's shape is a function of its *values*, so a
-        model that computes one at run time is rejected by name rather than compiled for
-        whatever the operand happened to hold.
+        Keep one singleton axis so Expand can change an extent. A view with
+        no fixed output shape must still be rejected by name.
         """
-        cases = (
+        cases: tuple[tuple[str, list[str], _AxisAttrs], ...] = (
             ("Reshape", ["x", "p"], {}),
             ("Expand", ["x", "p"], {}),
             ("Tile", ["x", "p"], {}),
@@ -786,7 +791,7 @@ class StaticVerificationTest(unittest.TestCase):
                         )
                     ],
                     [
-                        _tensor("x", TensorProto.FLOAT, [2, 3]),
+                        _tensor("x", TensorProto.FLOAT, [1, 3]),
                         _tensor("p", TensorProto.INT64, [2]),
                     ],
                     [_unshaped("y")],
@@ -808,7 +813,9 @@ class StaticVerificationTest(unittest.TestCase):
         function of input data — and a buffer the compiler cannot size.
         """
         float_result = {"y": TensorProto.FLOAT}
-        cases = (
+        cases: tuple[
+            tuple[str, list[str], dict[str, TensorProto.DataType], _AxisAttrs], ...
+        ] = (
             ("ConstantOfShape", ["p"], float_result, {}),
             ("Range", ["s", "s", "s"], {"y": TensorProto.INT64}, {}),
             ("OneHot", ["i", "s", "v"], float_result, {}),
@@ -851,28 +858,36 @@ class StaticVerificationTest(unittest.TestCase):
 
         A window is `size` samples and nothing else, a mel matrix is its bin counts, a
         short-time transform is one frame per step of `frame_step` each `frame_length`
-        long, and a `dft_length` is the extent of the axis it transforms — so an operand
-        nothing fixes leaves a buffer the compiler cannot size. Each is declared with the
-        result shape it would have had, since ONNX's own inference stops at the same
-        operands and would otherwise report an unknown shape instead.
+        long, and a `dft_length` is the extent of the axis it transforms. Runtime
+        transform parameters require a fixed output shape to check against.
         """
-        cases = (
-            ("HannWindow", ["n"], [_tensor("y", TensorProto.FLOAT, [8])], {}),
-            ("HammingWindow", ["n"], [_tensor("y", TensorProto.FLOAT, [8])], {}),
-            ("BlackmanWindow", ["n"], [_tensor("y", TensorProto.FLOAT, [8])], {}),
+        cases: tuple[tuple[str, list[str], list[ValueInfoProto], _AxisAttrs], ...] = (
+            ("HannWindow", ["n"], [_tensor("y", TensorProto.FLOAT, ["samples"])], {}),
+            (
+                "HammingWindow",
+                ["n"],
+                [_tensor("y", TensorProto.FLOAT, ["samples"])],
+                {},
+            ),
+            (
+                "BlackmanWindow",
+                ["n"],
+                [_tensor("y", TensorProto.FLOAT, ["samples"])],
+                {},
+            ),
             (
                 "MelWeightMatrix",
                 ["n", "n", "n", "f", "f"],
-                [_tensor("y", TensorProto.FLOAT, [5, 8])],
+                [_tensor("y", TensorProto.FLOAT, [None, 8])],
                 {},
             ),
             (
                 "STFT",
                 ["signal", "s", "", "s"],
-                [_tensor("y", TensorProto.FLOAT, [1, 3, 5, 2])],
+                [_unshaped("y")],
                 {},
             ),
-            ("DFT", ["signal", "s"], [_tensor("y", TensorProto.FLOAT, [1, 16, 2])], {}),
+            ("DFT", ["signal", "s"], [_unshaped("y")], {}),
         )
         for op_type, inputs, outputs, attributes in cases:
             with self.subTest(op_type=op_type):
@@ -1097,8 +1112,7 @@ class StaticVerificationTest(unittest.TestCase):
 
     def test_unsupported_element_types_name_the_tensor_and_type(self):
         for elem_type in (
-            TensorProto.FLOAT16,
-            TensorProto.BFLOAT16,
+            TensorProto.COMPLEX128,
             TensorProto.STRING,
             TensorProto.COMPLEX64,
         ):
@@ -1125,7 +1139,7 @@ class StaticVerificationTest(unittest.TestCase):
             [_tensor("x", TensorProto.FLOAT, [2, 2])],
             [_unshaped("y")],
             initializer=[
-                onnx.numpy_helper.from_array(np.ones((2, 2), dtype=np.float16), "w")
+                onnx.numpy_helper.from_array(np.full((2, 2), "1", dtype=object), "w")
             ],
         )
 
@@ -1134,7 +1148,7 @@ class StaticVerificationTest(unittest.TestCase):
 
         message = str(ctx.exception)
         self.assertIn("initializer `w`", message)
-        self.assertIn("FLOAT16", message)
+        self.assertIn("STRING", message)
 
     def test_non_tensor_io_is_rejected(self):
         sequence = helper.make_value_info(
@@ -1173,7 +1187,7 @@ class StaticVerificationTest(unittest.TestCase):
             _prepare(model)
         self.assertIn("sparse", str(ctx.exception))
 
-    def test_control_flow_that_survives_folding_is_rejected(self):
+    def test_control_flow_with_incompatible_output_shapes_is_rejected(self):
         model = _model(
             [
                 helper.make_node(
@@ -1182,7 +1196,7 @@ class StaticVerificationTest(unittest.TestCase):
                     ["y"],
                     name="branch",
                     then_branch=_constant_branch("then", [1.0]),
-                    else_branch=_constant_branch("else", [2.0]),
+                    else_branch=_constant_branch("else", [2.0, 3.0]),
                 )
             ],
             [_tensor("cond", TensorProto.BOOL, [])],
@@ -1243,6 +1257,10 @@ class ShapeInferenceGapTest(unittest.TestCase):
         prepared = _prepare(model)
 
         self.assertEqual(_output_shape(prepared, "y"), (2, 3, 2, 2))
+        self.assertEqual(
+            list(prepared.model.graph.node[0].attribute[0].ints), [0, 2, 3]
+        )
+        self.assertEqual(len(model.graph.node[0].attribute), 0)
 
     def test_group_normalization_gives_its_result_the_shape_of_its_operand(self):
         """Inference stops inside GroupNormalization's body, which reshapes through shapes
@@ -1388,10 +1406,10 @@ class ElementTypeTest(unittest.TestCase):
             self.assertEqual(dtypes.c_type(elem_type), c_type)
 
     def test_unsupported_type_raises_and_names_the_type(self):
-        self.assertFalse(dtypes.is_supported(TensorProto.FLOAT16))
+        self.assertFalse(dtypes.is_supported(TensorProto.COMPLEX128))
         with self.assertRaises(CompileError) as ctx:
-            dtypes.c_type(TensorProto.FLOAT16)
-        self.assertIn("FLOAT16", str(ctx.exception))
+            dtypes.c_type(TensorProto.COMPLEX128)
+        self.assertIn("COMPLEX128", str(ctx.exception))
 
 
 if __name__ == "__main__":

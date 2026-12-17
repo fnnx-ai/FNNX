@@ -50,6 +50,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     TensorRef,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     call_kernel,
     checked_call,
@@ -58,10 +59,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import math_suffix
 
-# SoftmaxCrossEntropyLoss-12 differs from 13 only in the type constraints it allows; nothing
-# vouches for the older revision, whose backend tests the corpus does not carry, so only the
-# current one is served and an older import gets the standard unsupported-version error.
-_VERSIONS = (13,)
+_VERSIONS = (12, 13)
 
 _REDUCTIONS = ("none", "mean", "sum")
 
@@ -183,6 +181,8 @@ _FINISH_SUM = """\
 
 
 def _softmax_cross_entropy_loss(context: NodeContext) -> NodeEmission:
+    if context.since_version == 12:
+        validate_legacy_math(context)
     scores = context.require_input(0)
     labels = context.require_input(1)
     result = context.require_output(0)

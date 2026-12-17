@@ -54,9 +54,12 @@ def _relu_model(
 
 
 def _nonzero_model(path: Path) -> Path:
-    """`NonZero`'s output shape depends on the data, so this can never compile."""
+    """A variable-length intermediate cannot feed a static Identity."""
     graph = helper.make_graph(
-        [helper.make_node("NonZero", ["x"], ["y"], name="find")],
+        [
+            helper.make_node("NonZero", ["x"], ["indices"], name="find"),
+            helper.make_node("Identity", ["indices"], ["y"]),
+        ],
         "dynamic",
         [helper.make_tensor_value_info("x", TensorProto.FLOAT, [4])],
         [helper.make_tensor_value_info("y", TensorProto.INT64, [1, "n"])],
@@ -178,7 +181,11 @@ def test_the_summary_reports_footprint_kernels_opsets_and_bindings(tmp_path, cap
     )
     assert fields["dimensions"] == "batch=2"
     assert fields["kernels"] == str(len(report["kernels"]))
-    assert fields["static memory"] == (
+    assert fields["workspace (host)"] == (
+        f"{report['workspace']['host_bytes']} bytes including arena, "
+        f"alignment {report['workspace']['host_alignment']}"
+    )
+    assert fields["buffer payload"] == (
         f"{memory['static_bytes']} bytes "
         f"(weights {memory['weights_bytes']}, arena {memory['arena_bytes']})"
     )

@@ -29,7 +29,8 @@ kernels = pytest.importorskip("fnnx.extras.compilers.c.onnx.kernels")
 
 from fnnx.extras.compilers.c import compile_bundle  # noqa: E402
 from fnnx.runtime import Runtime  # noqa: E402
-from onnx import TensorProto, helper  # noqa: E402
+from numpy.typing import NDArray  # noqa: E402
+from onnx import ModelProto, TensorProto, helper  # noqa: E402
 from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 OPSET = 21
@@ -84,10 +85,10 @@ class _Node:
     opset: int = OPSET
 
 
-def _affine_model(weight: np.ndarray, bias: float, *, name: str):
+def _affine_model(weight: NDArray[Any], bias: float, *, name: str) -> ModelProto:
     """`y = x * weight + bias` over a symbolic batch, with weights of its own."""
     width = int(weight.size)
-    return helper.make_model(
+    return helper.make_model_gen_version(
         helper.make_graph(
             [
                 helper.make_node("Mul", ["x", "w"], ["scaled"], name="mul"),
@@ -111,7 +112,7 @@ def _difference_model(name: str):
     Subtraction rather than addition so that the two operands are not interchangeable: a
     join wired to its inputs in the wrong order has to show up in the result.
     """
-    return helper.make_model(
+    return helper.make_model_gen_version(
         helper.make_graph(
             [helper.make_node("Sub", ["a", "b"], ["y"], name="sub")],
             name,
@@ -341,6 +342,7 @@ def test_a_node_entrypoint_computes_what_the_node_computes(tmp_path):
     outputs = compiled.run_node("linreg", feeds)
 
     expected = ReferenceEvaluator(model).run(None, feeds)
+    assert isinstance(expected, list)
     _assert_matches(outputs, {"variable": expected[0]})
 
 
@@ -505,7 +507,7 @@ DET_OPSET = 22
 
 def _determinant_model(order: int, *, name: str):
     """`Det`, whose kernel works on scratch storage its call sites share."""
-    return helper.make_model(
+    return helper.make_model_gen_version(
         helper.make_graph(
             [helper.make_node("Det", ["x"], ["y"], name="det")],
             name,
@@ -553,7 +555,7 @@ def test_kernel_scratch_two_nodes_share_is_sized_for_the_larger(tmp_path):
     result = compile_bundle(bundle, tmp_path / "out")
 
     scratch = re.findall(
-        r"static float \w+_work\[(\d+)\];", result.header_path.read_text()
+        r"    float \w+_work\[(\d+)\];", result.header_path.read_text()
     )
     assert scratch == ["25"]
     _assert_matches(result.load().run(feeds), _runtime_outputs(bundle, feeds))
@@ -772,13 +774,13 @@ def test_manifest_dynamic_attributes_do_not_gate_compilation(tmp_path):
         ),
         pytest.param(
             _manifest_tensor("x") | {"dtype": "Array[string]"},
-            "element type `string`.*does not support",
-            id="runtime-strings",
+            "is declared .*but the node it is wired to takes",
+            id="mismatched-string-input",
         ),
         pytest.param(
-            _manifest_tensor("x") | {"dtype": "Array[float16]"},
-            "element type `float16`.*does not support",
-            id="float16",
+            _manifest_tensor("x") | {"dtype": "Array[complex64]"},
+            "element type `complex64`.*does not support",
+            id="complex64",
         ),
     ],
 )
@@ -830,7 +832,7 @@ def test_a_dimension_written_as_minus_one_is_rejected(tmp_path):
 
 def test_a_node_spec_dtype_the_compiler_cannot_hold_is_rejected(tmp_path):
     nodes = _diamond_nodes()
-    nodes[1].input_specs = (_spec(["batch", 3], dtype="string"),)
+    nodes[1].input_specs = (_spec(["batch", 3], dtype="complex64"),)
     bundle = _write_bundle(
         tmp_path / "strings.fnnx",
         nodes,
@@ -839,7 +841,7 @@ def test_a_node_spec_dtype_the_compiler_cannot_hold_is_rejected(tmp_path):
     )
 
     with pytest.raises(
-        CompileError, match="Op instance `left` input 0 has element type `string`"
+        CompileError, match="Op instance `left` input 0 has element type `complex64`"
     ):
         compile_bundle(bundle, tmp_path / "out")
 
@@ -1140,7 +1142,10 @@ def test_a_node_the_onnx_core_rejects_names_the_op_instance(tmp_path):
     nodes = _diamond_nodes()
     nodes[1].model = helper.make_model(
         helper.make_graph(
-            [helper.make_node("NonZero", ["x"], ["y"], name="nonzero")],
+            [
+                helper.make_node("NonZero", ["x"], ["indices"], name="nonzero"),
+                helper.make_node("Identity", ["indices"], ["y"]),
+            ],
             "left",
             [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch", 3])],
             [helper.make_tensor_value_info("y", TensorProto.INT64, [2, "count"])],

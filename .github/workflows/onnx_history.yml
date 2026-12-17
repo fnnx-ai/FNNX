@@ -1,0 +1,30 @@
+name: Historical ONNX conformance
+
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install uv
+        run: pip install uv
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/fnnx/onnx
+          key: fnnx-onnx-history-${{ hashFiles('src/python/tests/conformance/releases.json') }}
+          restore-keys: fnnx-onnx-history-
+      - name: Replay pinned ONNX releases
+        run: uv run src/python/tests/run_onnx_history.py --jobs 2 --output onnx-history
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: onnx-history
+          path: onnx-history/*.csv

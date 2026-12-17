@@ -1,25 +1,17 @@
-"""Compiling one artifact for a whole family of shapes, not for a single one.
+"""Compile bounded dimensions and verify every binding against its static program.
 
-A runtime dimension is compiled by compiling the model *repeatedly*, at a spread of values
-for that dimension, and reading the family off the results: a tensor axis that is the same
-at every value is a constant, one that is the dimension's value times a fixed factor is that
-multiple, and anything else is a shape the artifact cannot be one piece of code for. The
-same reading turns the compile-time literals in the emitted call sites into expressions over
-the dimension's entrypoint parameter, so kernels loop to the size a call actually asks for
-while every buffer stays sized for the maximum.
-
-Probing rather than symbolic inference is deliberate: the frontend that derives the shapes,
-and the kernels that turn them into code, stay exactly the ones a fixed-shape compilation
-uses — there is no second, symbolic implementation of either that could disagree with it.
-What the probes do not agree on is rejected, never guessed at, so the artifact is either
-correct across the whole family or refused at compile time.
+A few builds determine candidate axis expressions. Each combination in the declared
+range must agree on shapes, storage and constants, and the emitted calls must fit
+exactly. A singleton axis can select a different kernel, so it has its own code path.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from itertools import product
+from textwrap import indent
 
 from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.codegen import (
@@ -46,7 +38,7 @@ _INT_MAX = 2**31 - 1
 
 # Below this maximum, a dimension has fewer than three sizes above 1 to read the emitted
 # code at, which is too few to check an affine reading against a size it was not derived
-# from; `_liftable_probes` then has to read the dimension at 1 as well.
+# from; the general code path includes size 1 as well.
 _SMALLEST_GENERAL_MAXIMUM = 4
 
 
@@ -56,57 +48,73 @@ def specialize(
     *,
     dim_bindings: Mapping[str, int],
 ) -> Program:
-    """Compile through `build` for every size in the runtime dimensions' ranges.
-
-    `build` compiles the model at one concrete set of dimension values, exactly as a
-    fixed-shape compilation would. The returned program is the one built at the maxima —
-    so every buffer is sized for the capacity — with its emitted code rewritten to work at
-    the value each call passes.
-    """
+    """Emit one C99 artifact after checking the complete bounded shape family."""
     probes = _probe_bindings(dims)
     programs = [_build_at(build, dim_bindings, probe, dims) for probe in probes]
-    liftable = _liftable_probes(probes, dims)
     base = programs[0]
-
     _check_signatures(programs, dims)
-    _check_definitions(programs, liftable, dims)
     nodes = tuple(
         replace(
             entry,
             inputs=_shaped(
                 entry.inputs,
-                [p.nodes[index].inputs for p in programs],
+                [p.nodes[i].inputs for p in programs],
                 probes,
                 dims,
                 entry.id,
             ),
             outputs=_shaped(
                 entry.outputs,
-                [p.nodes[index].outputs for p in programs],
+                [p.nodes[i].outputs for p in programs],
                 probes,
                 dims,
                 entry.id,
             ),
-            body=_lift_body(
-                [p.nodes[index] for p in programs], liftable, probes, dims, entry.id
-            ),
         )
-        for index, entry in enumerate(base.nodes)
+        for i, entry in enumerate(base.nodes)
     )
-    return replace(
+    plan = replace(
         base,
         inputs=_shaped(base.inputs, [p.inputs for p in programs], probes, dims, ""),
         outputs=_shaped(base.outputs, [p.outputs for p in programs], probes, dims, ""),
-        body=_lift_body(programs, liftable, probes, dims, ""),
         nodes=nodes,
         runtime_dims=tuple(dims),
-        # The probe values are how the family was explored, not bindings the artifact was
-        # compiled under; only the dimensions genuinely fixed at compile time are reported.
         dim_bindings={
             name: value
             for name, value in base.dim_bindings.items()
             if name not in {dim.name for dim in dims}
         },
+    )
+    seeds = dict(
+        zip((tuple(probe.values()) for probe in probes), programs, strict=True)
+    )
+    del programs
+
+    same_schedule = True
+    inplace = set(plan.inplace_pairs)
+
+    def checked(binding: dict[str, int]) -> Program:
+        nonlocal same_schedule
+        program = seeds.pop(tuple(binding.values()), None)
+        if program is None:
+            program = _build_at(build, dim_bindings, binding, dims)
+        try:
+            _check_binding(plan, program, binding, dims)
+            same_schedule &= (
+                program.buffer_uses == plan.buffer_uses and program.pins == plan.pins
+            )
+            inplace.intersection_update(program.inplace_pairs)
+        except CompileError as error:
+            raise CompileError(f"At {_probe_label(binding, dims)}: {error}") from error
+        return program
+
+    verified = _specialize_bodies(plan, dims, checked)
+    # A single static allocation must be safe in every runtime branch.
+    if not same_schedule:
+        return replace(verified, buffer_uses=(), inplace_pairs=(), pins=())
+    return replace(
+        verified,
+        inplace_pairs=tuple(pair for pair in plan.inplace_pairs if pair in inplace),
     )
 
 
@@ -175,32 +183,136 @@ def _probe_bindings(dims: Sequence[RuntimeDim]) -> tuple[dict[str, int], ...]:
     return tuple(distinct)
 
 
-def _liftable_probes(
-    probes: Sequence[Mapping[str, int]], dims: Sequence[RuntimeDim]
-) -> tuple[int, ...]:
-    """The probes whose emitted code is compared against each other, by index.
+def _bindings(
+    dims: Sequence[RuntimeDim],
+) -> Iterator[dict[str, int]]:
+    """Stream a Cartesian product without materializing the dimension ranges."""
+    values = {dim.name: dim.maximum for dim in dims}
+    while True:
+        yield values.copy()
+        for dim in reversed(dims):
+            lower = 2 if dim.maximum >= _SMALLEST_GENERAL_MAXIMUM else 1
+            if values[dim.name] > lower:
+                values[dim.name] -= 1
+                break
+            values[dim.name] = dim.maximum
+        else:
+            return
 
-    A dimension of 1 makes a tensor's axis vanish: an operand stops broadcasting, a
-    concatenation becomes contiguous, and kernels legitimately emit a different — faster,
-    equally correct — form for it. Comparing those forms against the general one would
-    reject a model the general form serves perfectly well, so the code is read off the
-    sizes above 1 while the *shapes* are still checked at 1 as well.
 
-    Leaving 1 out is only safe while the sizes that remain outnumber what an affine reading
-    of a literal has free parameters: two sizes determine a slope and an intercept, so a
-    quantity that is quadratic in the dimension would fit them and be lifted wrongly. A
-    dimension whose maximum is too small to spare three sizes above 1 is therefore read at
-    1 as well — its whole range then appears among the probes, which makes the reading exact
-    rather than fitted, at the price of rejecting a model whose kernels take a size-1 form.
-    """
-    return tuple(
-        index
-        for index, probe in enumerate(probes)
+@dataclass(frozen=True)
+class _Statement:
+    parts: tuple[str | _Fit, ...]
+
+    def render(
+        self,
+        dims: Sequence[RuntimeDim],
+        binding: Mapping[str, int] | None = None,
+    ) -> str:
+        # Substituting concrete values must recover the exact static call.
+        return "".join(
+            part if isinstance(part, str) else part.render(dims, binding)
+            for part in self.parts
+        )
+
+
+_Body = tuple[_Statement, ...]
+
+
+def _family_bodies(
+    dims: Sequence[RuntimeDim],
+    checked: Callable[[dict[str, int]], Program],
+    general: Sequence[_Body] = (),
+) -> tuple[Program, list[_Body]]:
+    probes = [
+        probe
+        for probe in _probe_bindings(dims)
         if all(
             probe[dim.name] > 1
             for dim in dims
             if dim.maximum >= _SMALLEST_GENERAL_MAXIMUM
         )
+    ]
+    programs = [checked(probe) for probe in probes]
+    base = programs[0]
+    bodies = [
+        _lift_body(programs, probes, dims, ""),
+        *(
+            _lift_body([p.nodes[i] for p in programs], probes, dims, node.id)
+            for i, node in enumerate(base.nodes)
+        ),
+    ]
+    seeds = dict(zip((tuple(p.values()) for p in probes), programs, strict=True))
+    del programs
+    reuse = set(range(len(general)))
+    for binding in _bindings(dims):
+        program = seeds.pop(tuple(binding.values()), None)
+        if program is None:
+            program = checked(binding)
+        entries: tuple[Program | NodeEntry, ...] = (program, *program.nodes)
+        if program.functions != base.functions:
+            raise _untrackable(
+                f"the set of kernels changes at {_probe_label(binding, dims)}", "", dims
+            )
+        for i, entry in enumerate(entries):
+            if tuple(s.render(dims, binding) for s in bodies[i]) != entry.body:
+                raise _untrackable(
+                    f"the generated calls differ at {_probe_label(binding, dims)}",
+                    entry.id if isinstance(entry, NodeEntry) else "",
+                    dims,
+                )
+            if (
+                i in reuse
+                and tuple(s.render(dims, binding) for s in general[i]) != entry.body
+            ):
+                reuse.remove(i)
+    for i in reuse:
+        bodies[i] = general[i]
+    return base, bodies
+
+
+def _specialize_bodies(
+    plan: Program,
+    dims: Sequence[RuntimeDim],
+    checked: Callable[[dict[str, int]], Program],
+) -> Program:
+    base, bodies = _family_bodies(dims, checked)
+    functions = {f.name: f for f in base.functions}
+    split = [dim for dim in dims if dim.maximum >= _SMALLEST_GENERAL_MAXIMUM]
+    branches: list[list[str]] = [[] for _ in bodies]
+    for flags in product((False, True), repeat=len(split)):
+        if not any(flags):
+            continue
+        single = {dim.name for dim, flag in zip(split, flags) if flag}
+        family = tuple(
+            replace(dim, maximum=1) if dim.name in single else dim for dim in dims
+        )
+        variant, alternatives = _family_bodies(family, checked, bodies)
+        for function in variant.functions:
+            previous = functions.setdefault(function.name, function)
+            _same(previous, function, f"kernel `{function.name}`", dims)
+        condition = " && ".join(
+            f"{dim.c_name} {'==' if flag else '>'} 1" for dim, flag in zip(split, flags)
+        )
+        for index, alternative in enumerate(alternatives):
+            if alternative != bodies[index]:
+                code = indent(
+                    "\n".join(stmt.render(family) for stmt in alternative), "    "
+                )
+                branches[index].append(
+                    f"if ({condition}) {{\n{code}\n    return {plan.prefix.upper()}_OK;\n}}"
+                )
+    merged = [
+        (*guards, *(s.render(dims) for s in body))
+        for guards, body in zip(branches, bodies, strict=True)
+    ]
+    return replace(
+        plan,
+        functions=tuple(functions.values()),
+        body=merged[0],
+        nodes=tuple(
+            replace(node, body=body) for node, body in zip(plan.nodes, merged[1:])
+        ),
     )
 
 
@@ -297,6 +409,7 @@ class _Fit:
 
     intercept: int
     slopes: tuple[int, ...]
+    suffix: str = ""
 
     def at(self, probe: Mapping[str, int], dims: Sequence[RuntimeDim]) -> int:
         return self.intercept + sum(
@@ -312,31 +425,32 @@ class _Fit:
             high += max(ends)
         return low, high
 
-    def render(self, dims: Sequence[RuntimeDim]) -> str:
-        text = ""
+    def render(
+        self, dims: Sequence[RuntimeDim], binding: Mapping[str, int] | None
+    ) -> str:
+        if binding is not None:
+            return f"{self.at(binding, dims)}{self.suffix}"
+        # Start at the minimum. Every partial sum then stays inside the
+        # verified int32 range even if slope * maximum alone would overflow.
+        low, _ = self.bounds(dims)
+        terms = [str(low)] if low else []
         for slope, dim in zip(self.slopes, dims):
-            if slope:
-                text += f" - {-slope}" if slope < 0 else f" + {slope}"
-                text += f" * {dim.c_name}"
-        if self.intercept or not text:
-            text += (
-                f" - {-self.intercept}"
-                if self.intercept < 0
-                else f" + {self.intercept}"
-            )
-        return "(" + text.removeprefix(" + ").lstrip() + ")"
+            if slope > 0:
+                terms.append(f"{slope} * ({dim.c_name} - 1)")
+            elif slope < 0:
+                terms.append(f"{-slope} * ({dim.maximum} - {dim.c_name})")
+        expression = "(" + " + ".join(terms or ["0"]) + ")"
+        return f"((uint32_t){expression})" if self.suffix else expression
 
 
 def _lift_body(
     programs: Sequence[Program | NodeEntry],
-    liftable: Sequence[int],
     probes: Sequence[Mapping[str, int]],
     dims: Sequence[RuntimeDim],
     entry: str,
-) -> tuple[str, ...]:
+) -> _Body:
     """One entrypoint's statements, with every size-dependent literal made an expression."""
-    bodies = [programs[index].body for index in liftable]
-    at = [probes[index] for index in liftable]
+    bodies = [program.body for program in programs]
     owners = programs[0].body_owners
     where = f"node entrypoint `{entry}`" if entry else "the model entrypoint"
     if len({len(body) for body in bodies}) != 1:
@@ -348,7 +462,7 @@ def _lift_body(
     return tuple(
         _lift_statement(
             [body[index] for body in bodies],
-            at,
+            probes,
             dims,
             owner=owners[index] if index < len(owners) else "",
         )
@@ -362,7 +476,7 @@ def _lift_statement(
     dims: Sequence[RuntimeDim],
     *,
     owner: str,
-) -> str:
+) -> _Statement:
     separators, tokens = zip(*(_split(variant) for variant in variants))
     if len(set(separators)) != 1:
         raise _untrackable(
@@ -382,10 +496,10 @@ def _lift_statement(
         )
         for index in range(len(tokens[0]))
     ]
-    text = pieces[0]
-    for literal, piece in zip(lifted, pieces[1:]):
-        text += literal + piece
-    return text
+    parts: list[str | _Fit] = [pieces[0]]
+    for literal, piece in zip(lifted, pieces[1:], strict=True):
+        parts.extend((literal, piece))
+    return _Statement(tuple(parts))
 
 
 def _split(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -406,7 +520,7 @@ def _lift_literal(
     *,
     owner: str,
     pasted: bool,
-) -> str:
+) -> str | _Fit:
     if len(set(literals)) == 1:
         return literals[0]
     if pasted:
@@ -432,7 +546,7 @@ def _lift_literal(
             owner,
             dims,
         )
-    return fit.render(dims)
+    return replace(fit, suffix=literals[0].lstrip("0123456789"))
 
 
 def _fit(
@@ -492,9 +606,15 @@ def _check_signatures(programs: Sequence[Program], dims: Sequence[RuntimeDim]) -
     """
     base = programs[0]
     shapes = [
-        (len(program.inputs), len(program.outputs))
+        (len(program.inputs), len(program.outputs), program.requires_rng)
         + tuple(
-            (entry.id, entry.symbol, len(entry.inputs), len(entry.outputs))
+            (
+                entry.id,
+                entry.symbol,
+                len(entry.inputs),
+                len(entry.outputs),
+                entry.requires_rng,
+            )
             for entry in program.nodes
         )
         for program in programs
@@ -507,36 +627,43 @@ def _check_signatures(programs: Sequence[Program], dims: Sequence[RuntimeDim]) -
         )
 
 
-def _check_definitions(
-    programs: Sequence[Program], liftable: Sequence[int], dims: Sequence[RuntimeDim]
+def _check_binding(
+    plan: Program,
+    actual: Program,
+    binding: Mapping[str, int],
+    dims: Sequence[RuntimeDim],
 ) -> None:
-    """Everything outside the entrypoint bodies has to be identical at every size.
+    _check_signatures((plan, actual), dims)
+    template: tuple[Program | NodeEntry, ...] = (plan, *plan.nodes)
+    concrete_entries: tuple[Program | NodeEntry, ...] = (actual, *actual.nodes)
+    for expected, observed in zip(template, concrete_entries, strict=True):
+        for tensor, concrete in zip(
+            (*expected.inputs, *expected.outputs), (*observed.inputs, *observed.outputs)
+        ):
+            shape = tuple(term.extent(binding) for term in tensor.runtime_shape)
+            if (
+                tensor.name != concrete.name
+                or tensor.c_name != concrete.c_name
+                or tensor.elem_type != concrete.elem_type
+                or tensor.length_name != concrete.length_name
+                or tensor.length_axis != concrete.length_axis
+                or tensor.nullable != concrete.nullable
+                or tensor.map_key != concrete.map_key
+                or concrete.shape != shape
+            ):
+                raise _untrackable(
+                    f"the signature of tensor `{tensor.name}` differs from its static build",
+                    tensor.owner,
+                    dims,
+                )
 
-    Weights and constant tables are the compile-time values the graph fixes, and a value
-    that moves with a dimension is a computation folded away that the artifact would have to
-    do at run time. Those are read at *every* probe, size 1 included: nothing about a folded
-    value is a form the emitter chose, and size 1 is where a clamped or degenerate fold most
-    often parts company with the rest of the range — exactly the probe the code comparison
-    leaves out. Which kernels get emitted, in contrast, *is* such a form, so it is read
-    where the code is, alongside the buffers those kernels ask for.
-    """
-    base = programs[0]
-    for other in programs[1:]:
-        # Tensor by tensor first, so that the one that moved can be named — it is the only
-        # thread back to the computation the fold took out of the graph.
-        for one, another in zip(base.weights, other.weights):
-            _same(one, another, f"the constant `{one.name}` it embeds", dims)
-        _same(base.weights, other.weights, "the constant data it embeds", dims)
-        _same(
-            base.labels,
-            other.labels,
-            "the set of class-label tables it publishes",
-            dims,
-        )
-    for index in liftable[1:]:
-        other = programs[index]
-        _same(base.functions, other.functions, "the set of kernels it emits", dims)
-        _check_capacity(base.scratch, other.scratch, dims)
+    for one, another in zip(plan.weights, actual.weights):
+        _same(one, another, f"the constant `{one.name}` it embeds", dims)
+    _same(plan.weights, actual.weights, "the constant data it embeds", dims)
+    _same(
+        plan.labels, actual.labels, "the set of class-label tables it publishes", dims
+    )
+    _check_capacity(plan.scratch, actual.scratch, dims)
 
 
 def _same(
@@ -552,20 +679,24 @@ def _check_capacity(
     dims: Sequence[RuntimeDim],
 ) -> None:
     """The buffers planned at the maxima have to hold every smaller size as well."""
-    sized = {buffer.symbol: buffer.declared_count for buffer in base}
+    sized = {buffer.symbol: buffer for buffer in base}
     for buffer in other:
         capacity = sized.get(buffer.symbol)
-        if capacity is None:
+        if (
+            capacity is None
+            or capacity.elem_type != buffer.elem_type
+            or capacity.call_local != buffer.call_local
+        ):
             raise _untrackable(
                 f"the buffer `{buffer.symbol}` it reserves depends on the dimension's "
                 "value",
                 "",
                 dims,
             )
-        if capacity < buffer.declared_count:
+        if capacity.declared_count < buffer.declared_count:
             raise _untrackable(
                 f"the buffer `{buffer.symbol}` needs {buffer.declared_count} elements at "
-                f"a smaller size than the {capacity} it is given at the maximum",
+                f"a smaller size than the {capacity.declared_count} it is given at the maximum",
                 "",
                 dims,
             )
@@ -580,7 +711,7 @@ def _untrackable(detail: str, owner: str, dims: Sequence[RuntimeDim]) -> Compile
     named = ", ".join(f"`{dim.name}`" for dim in dims)
     where = f"Node `{owner}`: " if owner else ""
     # With such a maximum, size 1 is one of the sizes the emitted code is read at (see
-    # `_liftable_probes`), and a kernel emits a different — still correct — form there,
+    # the singleton split), and a kernel emits a different — still correct — form there,
     # which is a failure of the schedule rather than of the model.
     hint = (
         f" A maximum below {_SMALLEST_GENERAL_MAXIMUM} leaves too few sizes above 1 to "
