@@ -605,9 +605,7 @@ def _legacy_conv(context: NodeContext) -> NodeEmission:
         seen.add(attr.name)
     if any(pad < 0 for pad in context.attribute("pads", ())):
         raise CompileError(f"{label} requires nonnegative `pads`.")
-    if "output_shape" in seen and (context.since_version == 1 or "pads" in seen):
-        # ConvTranspose-1 puts odd padding on the opposite end for explicit
-        # output shapes. Explicit pads with an output shape are ignored by ONNX.
+    if "output_shape" in seen and "pads" in seen:
         raise CompileError(f"{label} cannot serve this use of `output_shape`.")
 
     rank = len(context.require_input(0).shape) - 2
@@ -858,6 +856,18 @@ def _transpose_pads(
         extent * stride for extent, stride in zip(input_shape, strides)
     )
     totals = [span - extent for span, extent in zip(reach, output_shape)]
+    if requested is not None and context.since_version == 1:
+        # Revision 1 reverses the side receiving odd padding in its equations.
+        # Only symmetric cropping or a valid trailing extension is unambiguous.
+        for total, extra, step, dilation in zip(
+            totals, output_padding, strides, dilations, strict=True
+        ):
+            if (total > 0 and total % 2) or (
+                total < 0 and extra - total >= max(step, dilation)
+            ):
+                raise CompileError(
+                    f"Node `{context.label}`: ConvTranspose-1 cannot resolve `output_shape` unambiguously."
+                )
     if requested is not None:
         totals = [max(total, 0) for total in totals]
     begins = tuple(

@@ -161,3 +161,42 @@ def test_legacy_convolution_declines_duplicate_or_wrongly_typed_attributes(
     model.graph.node[0].attribute.append(helper.make_attribute("strides", value))
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("opset", [1, 6, 10])
+@pytest.mark.parametrize("output_width,extra", [(8, 0), (10, 0), (11, 0), (11, 1)])
+def test_original_transpose_symmetric_clip_or_extension(
+    tmp_path: Path, opset: int, output_width: int, extra: int
+) -> None:
+    x = np.arange(1, 6, dtype=np.float32)
+    w = np.array([2, -3], dtype=np.float32)
+    model = _model(
+        "ConvTranspose",
+        opset,
+        (1, 1, 5),
+        (1, 1, 2),
+        strides=[2],
+        output_padding=[extra],
+        output_shape=[output_width],
+    )
+    actual = (
+        compile_onnx(model, tmp_path).load().run(x=x[None, None], w=w[None, None])["y"]
+    )
+    expanded = np.zeros(9, np.float32)
+    expanded[::2] = x
+    values = np.convolve(expanded, w)
+    expected = (
+        values[1:-1] if output_width == 8 else np.pad(values, (0, output_width - 10))
+    )
+    np.testing.assert_array_equal(actual, expected[None, None])
+
+
+@pytest.mark.parametrize("output_shape", [[9], [12], [1, 1, 10]])
+def test_original_transpose_rejects_ambiguous_clip_extension_or_rank(
+    tmp_path: Path, output_shape: list[int]
+) -> None:
+    model = _model(
+        "ConvTranspose", 8, (1, 1, 5), (1, 1, 2), strides=[2], output_shape=output_shape
+    )
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
