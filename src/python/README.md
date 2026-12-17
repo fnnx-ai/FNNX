@@ -198,3 +198,5 @@ uv run python -m fnnx.extras.compilers.c model.fnnx \
 Use `--dim NAME=VALUE` to fix a symbolic dimension. Symbolic dimensions without a binding default to `1`.
 
 Use `--runtime-dim NAME=MAX` to set a per-call dimension with a fixed maximum. The compiler rejects operations and types it cannot emit.
+
+See [ONNX opset compatibility](ONNX_OPSETS.md) for supported imports, operator lists, static memory limits and reproducible checks.
