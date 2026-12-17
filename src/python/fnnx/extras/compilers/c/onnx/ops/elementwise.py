@@ -26,7 +26,6 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     copy_tensor,
     register_kernel,
 )
-from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 from fnnx.extras.compilers.c.onnx.ops.axes import verify_same_shape
 from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     Scalar,

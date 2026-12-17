@@ -20,8 +20,10 @@ def _run(
     **attrs: int | str,
 ) -> np.ndarray:
     feeds = {f"x{i}": value for i, value in enumerate(inputs)}
+    node = helper.make_node(op, list(feeds), ["y"])
+    node.attribute.extend(helper.make_attribute(k, v) for k, v in attrs.items())
     graph = helper.make_graph(
-        [helper.make_node(op, list(feeds), ["y"], **attrs)],
+        [node],
         op,
         [
             helper.make_tensor_value_info(
@@ -39,7 +41,7 @@ def _run(
 def test_old_integer_product(tmp_path: Path, version: int) -> None:
     a = np.array([[2, 4], [6, 8]], dtype=np.uint8)
     b = np.array([[5, -2], [3, 10]], dtype=np.int8)
-    inputs = [
+    inputs: list[np.ndarray] = [
         a,
         np.array(0.5, np.float32),
         np.array(1, np.uint8),
@@ -81,7 +83,11 @@ def test_legacy_scatter(tmp_path: Path, op: str, version: int) -> None:
     x = np.array([3, -2, 4], np.float32)
     indices = np.array([-1, 0], np.int64)
     updates = np.array([11, 20], np.float32)
-    inputs = [x, indices if op == "ScatterElements" else indices[:, None], updates]
+    inputs: list[np.ndarray] = [
+        x,
+        indices if op == "ScatterElements" else indices[:, None],
+        updates,
+    ]
     if version < 16:
         result = _run(tmp_path, op, version, inputs)
         np.testing.assert_array_equal(result, [20, -2, 11])

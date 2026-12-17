@@ -35,7 +35,6 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     constant_data,
     register_kernel,
 )
-from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     call_kernel,
     kernel_name,
