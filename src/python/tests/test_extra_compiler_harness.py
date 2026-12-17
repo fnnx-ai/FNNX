@@ -778,20 +778,19 @@ def test_kernels_dispatch_at_every_registered_revision(tmp_path, opset):
 
 
 def test_an_opset_below_the_registered_semantics_is_refused(tmp_path):
-    """Add before revision 6 carries legacy consumed-input semantics."""
     model = _model(
-        [helper.make_node("Add", ["a", "b"], ["y"], name="op")],
+        [helper.make_node("Mod", ["a", "b"], ["y"], name="op")],
         [
             _tensor("a", TensorProto.FLOAT, (2, 3)),
             _tensor("b", TensorProto.FLOAT, (2, 3)),
         ],
         [_tensor("y", TensorProto.FLOAT, (2, 3))],
-        opset=5,
+        opset=9,
     )
 
     with pytest.raises(CompileError) as error:
         compile_onnx(model, tmp_path / "out")
 
-    assert "`Add`" in str(error.value)
-    assert "Nearest supported version: 6." in str(error.value)
+    assert "`Mod`" in str(error.value)
+    assert "Nearest supported version: 10." in str(error.value)
     assert not (tmp_path / "out").exists()

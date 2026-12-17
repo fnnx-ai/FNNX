@@ -2760,9 +2760,10 @@ _PAD_VARIANTS = _typed_at(
             Variant(
                 f"attribute_{mode}",
                 ((2, 3, 4),),
-                {"pads": [1, 0, 2, 1, 2, 0], "value": 2.5, "mode": mode},
-                versions=(2,),
+                {attribute: [1, 0, 2, 1, 2, 0], "value": 2.5, "mode": mode},
+                versions=(revision,),
             )
+            for revision, attribute in ((1, "paddings"), (2, "pads"))
             for mode in _PAD_ATTRIBUTE_MODES
         ),
     ),

@@ -8,6 +8,8 @@ pytest.importorskip("onnx")
 from onnx import ModelProto, NodeProto, TensorProto, helper, numpy_helper
 
 from fnnx.extras.compilers.c import compile_onnx
+from fnnx.extras.compilers.c.onnx import kernels
+from fnnx.extras.compilers.c.onnx.registry import KernelRegistry
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model
 from fnnx.extras.compilers.c.onnx.loader import load_model
 
@@ -301,7 +303,9 @@ def test_training_normalization_uses_full_parameter_storage(tmp_path: Path) -> N
     )
 
 
-def test_unregistered_revisions_keep_full_operands() -> None:
+def test_unregistered_revisions_keep_full_operands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     model = _model(
         [helper.make_node("Add", ["x", "w"], ["y"])],
         [numpy_helper.from_array(np.ones(4, dtype=np.float32), "w")],
@@ -309,4 +313,6 @@ def test_unregistered_revisions_keep_full_operands() -> None:
         opset=5,
     )
     model.graph.output[0].type.tensor_type.shape.dim.add(dim_value=4)
+    assert "w" in prepare_model(load_model(model)).scalar_weights
+    monkeypatch.setattr(kernels, "KERNELS", KernelRegistry())
     assert not prepare_model(load_model(model)).scalar_weights

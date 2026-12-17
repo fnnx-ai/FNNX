@@ -51,9 +51,8 @@ LAYER_NORM_OPSET = 17
 # `CenterCropPad` at 18 is the case for an operand's *value* reaching a body: its own
 # reads the extents it crops to out of a tensor, and no kernel serves the op.
 CENTER_CROP_PAD_OPSET = 18
-# Older than every registered `Add` kernel, and an opset at which ONNX defines no body for
-# the op — so dispatch runs out of options with kernels registered for the op all the same.
-LEGACY_ADD_OPSET = 5
+# Mod has no schema or function body before opset 10.
+PRE_MOD_OPSET = 9
 
 requires_c_compiler = pytest.mark.skipif(
     not any(shutil.which(name) for name in harness.COMPILER_CANDIDATES),
@@ -211,13 +210,13 @@ def test_a_version_no_kernel_and_no_body_covers_keeps_the_dispatch_guidance(tmp_
     Dispatch declines twice here — no kernel is valid at this opset and ONNX defines no
     body — and what surfaces has to be the registry's own error, not the fallback's.
     """
-    nearest = min(KERNELS.registered_versions("", "Add"))
-    assert nearest > LEGACY_ADD_OPSET
+    nearest = min(KERNELS.registered_versions("", "Mod"))
+    assert nearest > PRE_MOD_OPSET
     model = _model(
-        helper.make_node("Add", ["a", "b"], ["y"], name="adder"),
+        helper.make_node("Mod", ["a", "b"], ["y"], name="remainder"),
         [_tensor("a", TensorProto.FLOAT, [2]), _tensor("b", TensorProto.FLOAT, [2])],
         [_tensor("y", TensorProto.FLOAT, [2])],
-        opset=LEGACY_ADD_OPSET,
+        opset=PRE_MOD_OPSET,
     )
     output_dir = tmp_path / "out"
 
@@ -225,10 +224,10 @@ def test_a_version_no_kernel_and_no_body_covers_keeps_the_dispatch_guidance(tmp_
         compile_onnx(model, output_dir)
 
     message = str(error.value)
-    assert "`adder`" in message
-    assert "`Add`" in message
+    assert "`remainder`" in message
+    assert "`Mod`" in message
     assert "ai.onnx" in message
-    assert f"opset version {LEGACY_ADD_OPSET}" in message
+    assert f"opset version {PRE_MOD_OPSET}" in message
     assert f"Nearest supported version: {nearest}" in message
     assert not output_dir.exists()
 
