@@ -5,10 +5,6 @@ encoder's categories and a label encoder's key/value pairs arrive as *attributes
 as operands, so each one is emitted as `static const` data the shared kernel reads through a
 pointer — which keeps one kernel per (op, element types) however many nodes run it, and keeps
 the tables in the artifact's reported footprint rather than on the stack.
-
-Every one of these ops is at revision 1 of its schema and has been since ONNX-ML opset 1,
-except `LabelEncoder`, whose revision 4 is the only one the reference evaluator implements
-faithfully — the older two are left to the standard unsupported-version error.
 """
 
 from __future__ import annotations
@@ -18,7 +14,7 @@ from collections.abc import Sequence
 from string import Template
 
 import numpy as np
-from onnx import TensorProto
+from onnx import TensorProto, defs
 from onnx.numpy_helper import to_array
 
 from fnnx.extras.compilers.c.errors import CompileError
@@ -48,7 +44,7 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import Scalar, pointwise
 from fnnx.extras.compilers.c.onnx.ops.logic import string_equal
 
 _INITIAL_VERSIONS = (1,)
-_LABEL_ENCODER_VERSIONS = (4,)
+_LABEL_ENCODER_VERSIONS = (1, 2, 4)
 
 # What `Normalizer`'s reference implementation divides by when a row's norm underflows to
 # zero, so that an all-zero row comes out as itself rather than as NaN. It is not in the
@@ -163,7 +159,7 @@ _LABEL_ENCODER_TEMPLATE = Template("""\
 static void $name(
     $result* out,
     const $element* in,
-    const $element* keys,
+    const $key* keys,
     const $result* values,
     size_t count,
     size_t pair_count,
@@ -171,7 +167,7 @@ static void $name(
 {
     size_t index, pair;
     for (index = 0; index < count; ++index) {
-        const $element value = in[index];
+        $read
         $result mapped = fallback;
         for (pair = 0; pair < pair_count; ++pair) {
             if ($match) {
@@ -460,27 +456,29 @@ def _one_hot_encoder(context: NodeContext) -> NodeEmission:
 
 
 def _label_encoder(context: NodeContext) -> NodeEmission:
-    """Each element looked up in the key list and replaced by the value beside it.
-
-    A repeated key takes its last occurrence, as the op's schema states in as many words —
-    which is why the loop runs to the end rather than stopping at the first hit. The same
-    paragraph makes a NaN key match any NaN input, so a floating-point key list tests for
-    that as well as for equality.
-    """
+    """Each element looked up in the key list and replaced by its mapped value."""
     source = context.require_input(0)
     result = context.require_output(0)
     verify_shape(context, result, source.shape)
     keys, values, fallback = _label_pairs(context, source, result)
+    element = c_type(source.elem_type)
+    key = element
+    read = f"const {element} value = in[index];"
 
     match = "value == keys[pair]"
     if source.elem_type == TensorProto.STRING:
         match = string_equal("value", "keys[pair]")
+    elif context.since_version == 2 and source.elem_type == TensorProto.FLOAT:
+        key = "uint32_t"
+        read = "uint32_t value; memcpy(&value, &in[index], sizeof(value));"
     elif source.elem_type in FLOAT_TYPES:
         match += " || (isnan((double)value) && isnan((double)keys[pair]))"
-    name = kernel_name(context, c_type(source.elem_type), c_type(result.elem_type))
+    name = kernel_name(context, key, c_type(result.elem_type))
     definition = _LABEL_ENCODER_TEMPLATE.substitute(
+        key=key,
+        read=read,
         name=name,
-        element=c_type(source.elem_type),
+        element=element,
         result=c_type(result.elem_type),
         match=match,
     )
@@ -624,6 +622,54 @@ def _vectorizer_layout(
     return layouts[0][0], tuple(count for _, count in layouts)
 
 
+def _check_legacy_labels(
+    context: NodeContext, source: TensorRef, result: TensorRef
+) -> None:
+    label = f"Node `{context.label}`: LabelEncoder-{context.since_version}"
+    if len(context.inputs) != 1 or len(context.outputs) != 1:
+        raise CompileError(f"{label} requires one input and one output.")
+    schema = defs.get_schema("LabelEncoder", context.since_version, ML_DOMAIN)
+    names: set[str] = set()
+    for attr in context.node.attribute:
+        declared = schema.attributes.get(attr.name)
+        if declared is None or attr.name in names or attr.type != declared.type:
+            raise CompileError(
+                f"{label} has an invalid or repeated attribute `{attr.name}`."
+            )
+        names.add(attr.name)
+    if context.since_version == 1:
+        if (
+            source.elem_type != TensorProto.STRING
+            or result.elem_type != TensorProto.INT64
+            or names != {"classes_strings", "default_int64"}
+        ):
+            raise CompileError(
+                f"{label} requires string classes and an explicit int64 default."
+            )
+    else:
+        suffixes: dict[int, str] = {
+            TensorProto.FLOAT: "floats",
+            TensorProto.INT64: "int64s",
+            TensorProto.STRING: "strings",
+        }
+        if source.elem_type not in suffixes or result.elem_type not in (
+            TensorProto.FLOAT,
+            TensorProto.INT64,
+        ):
+            raise CompileError(f"{label} cannot serve these key or value types.")
+        key = f"keys_{suffixes[source.elem_type]}"
+        value = f"values_{suffixes[result.elem_type]}"
+        default = (
+            "default_float"
+            if result.elem_type == TensorProto.FLOAT
+            else "default_int64"
+        )
+        if names not in ({key, value}, {key, value, default}):
+            raise CompileError(
+                f"{label} needs one key and one value list matching its tensors."
+            )
+
+
 def _label_pairs(
     context: NodeContext, source: TensorRef, result: TensorRef
 ) -> tuple[np.ndarray, np.ndarray, float | int]:
@@ -632,14 +678,33 @@ def _label_pairs(
     String keys are length-delimited. The emitted numeric table and fallback have
     the output tensor's element type.
     """
-    keys = _label_table(context, "keys", source.elem_type)
-    values = _label_table(context, "values", result.elem_type)
+    if context.since_version < 4:
+        _check_legacy_labels(context, source, result)
+    keys: np.ndarray | None
+    values: np.ndarray | None
+    if context.since_version == 1:
+        keys = np.array(context.attribute("classes_strings", ()), dtype=object)
+        values = np.arange(len(keys), dtype=np.int64)
+    else:
+        keys = _label_table(context, "keys", source.elem_type)
+        values = _label_table(context, "values", result.elem_type)
     if keys is None or values is None:
         raise CompileError(
             f"Node `{context.label}`: LabelEncoder sets no matching `keys_*`/`values_*` "
             f"pair to map `{element_type_name(source.elem_type)}` through."
         )
-    if source.elem_type == TensorProto.STRING and len(keys) != len(values):
+    if context.since_version == 2 and source.elem_type == TensorProto.FLOAT:
+        # Revision 2 explicitly compares key bits, including NaN payloads and signed zeros.
+        keys = keys.view(np.uint32)
+    if context.since_version < 4 and (
+        not len(keys) or len(set(keys.tolist())) != len(keys)
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: legacy LabelEncoder requires unique, nonempty keys."
+        )
+    if (context.since_version < 4 or source.elem_type == TensorProto.STRING) and len(
+        keys
+    ) != len(values):
         raise CompileError(
             f"Node `{context.label}`: LabelEncoder key and value lengths differ."
         )
