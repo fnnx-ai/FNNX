@@ -36,7 +36,7 @@ def _model(
     feeds: dict[str, np.ndarray],
     *,
     outputs: list[str] | None = None,
-    **attrs: int | str,
+    **attrs: int | str | list[str],
 ) -> ModelProto:
     names = (
         outputs
@@ -243,3 +243,27 @@ def test_bound_time_axis_in_legacy_layer(tmp_path: Path, op: str, version: int) 
         actual = compiled.run(data)
         for name, value in _expected(op, version, data, "reverse", False).items():
             np.testing.assert_allclose(actual[name], value, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("activation", ["Elu", "Softplus"])
+@pytest.mark.parametrize("version", [1, 7, 14, 22])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_recurrent_activation_extremes(
+    tmp_path: Path, activation: str, version: int, dtype: type[np.floating]
+) -> None:
+    if defs.onnx_opset_version() < version:
+        pytest.skip(f"ONNX opset {version} required")
+    x = np.array([-1000.0, -40.0, -1e-20, 0.0, 1000.0], dtype=dtype)
+    feeds = {
+        "X": x.reshape(1, -1, 1),
+        "W": np.ones((1, 1, 1), dtype=dtype),
+        "R": np.zeros((1, 1, 1), dtype=dtype),
+    }
+    model = _model("RNN", version, feeds, hidden_size=1, activations=[activation])
+    y = compile_onnx(model, tmp_path).load().run(feeds)["Y"][0, 0, :, 0]
+    if activation == "Softplus":
+        expected = np.logaddexp(x, 0)
+    else:
+        expected = x.copy()
+        expected[x < 0] = np.expm1(x[x < 0])
+    np.testing.assert_allclose(y, expected, rtol=2 * float(np.finfo(dtype).eps), atol=0)

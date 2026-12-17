@@ -84,7 +84,7 @@ class _Activation:
 _ACTIVATIONS: dict[str, _Activation] = {
     "Affine": _Activation("alpha * x + beta", alpha=True, beta=True),
     "Elu": _Activation(
-        "(x >= $zero) ? x : alpha * (exp$f(x) - $one)", alpha=True, schema="Elu"
+        "(x >= $zero) ? x : alpha * expm1$f(x)", alpha=True, schema="Elu"
     ),
     "HardSigmoid": _Activation(
         "fmin$f(fmax$f(alpha * x + beta, $zero), $one)",
@@ -100,7 +100,7 @@ _ACTIVATIONS: dict[str, _Activation] = {
     "Sigmoid": _Activation(
         "x > $zero ? $one / ($one + exp$f(-x)) : exp$f(x) / ($one + exp$f(x))"
     ),
-    "Softplus": _Activation("log$f($one + exp$f(x))"),
+    "Softplus": _Activation("(x > $zero ? x : $zero) + log1p$f(exp$f(-fabs$f(x)))"),
     "Softsign": _Activation("x / ($one + fabs$f(x))"),
     "Tanh": _Activation("tanh$f(x)"),
     "ThresholdedRelu": _Activation(
