@@ -3123,40 +3123,119 @@ def test_a_declared_result_the_axes_do_not_allow_is_rejected(
     assert message in str(error.value)
 
 
-@pytest.mark.parametrize(
-    ("op_type", "opset", "nearest"),
-    [("Resize", 18, 19), ("Upsample", 7, 9)],
-)
-def test_a_resize_below_its_supported_revision_names_the_nearest_version(
-    tmp_path, op_type, opset, nearest
-):
-    """Resize was revised at 19 and Upsample took its scales as an attribute up to 7.
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [1, 6, 7, 8])
+@pytest.mark.parametrize("linear", [True, False])
+def test_legacy_upsample_fractional_scale(
+    tmp_path: Path, opset: int, linear: bool
+) -> None:
+    x = np.arange(12, dtype=np.float32).reshape(1, 2, 2, 3)
+    mode = "bilinear" if opset < 7 else "linear"
+    attrs: dict[str, Any] = (
+        {"height_scale": 1.5, "width_scale": 2.5}
+        if opset < 7
+        else {"scales": [1.0, 1.0, 1.5, 2.5]}
+    )
+    node = helper.make_node(
+        "Upsample", ["x"], ["y"], mode=mode if linear else "nearest", **attrs
+    )
+    model = _model(
+        [node],
+        [_tensor("x", TensorProto.FLOAT, x.shape)],
+        [helper.make_empty_tensor_value_info("y")],
+        opset=opset,
+    )
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    rows = np.minimum(np.arange(3) / 1.5, 1)[:, None]
+    cols = np.minimum(np.arange(7) / 2.5, 2)
+    if not linear:
+        rows, cols = np.floor(rows), np.floor(cols)
+    expected = 3 * rows + cols + np.array([0, 6])[:, None, None]
+    np.testing.assert_allclose(actual, expected[None], rtol=1e-6)
 
-    Neither older revision has an oracle — the reference evaluator applies today's
-    implementation to them and the backend corpus has no test at one — so no kernel claims
-    them, and dispatch says so rather than serving the current walk under the old op's name.
-    """
-    scales = [1.0, 1.0, 2.0, 2.0]
-    if op_type == "Upsample":
-        # The revision that took its scales as an attribute rather than as an operand.
-        model = _model(
-            [helper.make_node(op_type, ["x"], ["y"], name="node", scales=scales)],
-            [_tensor("x", TensorProto.FLOAT, (1, 1, 4, 4))],
-            [helper.make_empty_tensor_value_info("y")],
-            opset=opset,
-        )
+
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [10, 11, 13, 18])
+def test_legacy_resize_nearest_defaults(tmp_path: Path, opset: int) -> None:
+    x = np.arange(32, dtype=np.float32).reshape(1, 1, 8, 4)
+    model = _resize_model(
+        x.shape,
+        scales=[1.0, 1.0, 0.75, 1.5],
+        roi=[] if opset == 11 else None,
+        opset=opset,
+    )
+    if opset == 10:
+        del model.graph.node[0].input[1]
+    result = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    if opset == 10:
+        rows = [0, 2, 3, 4, 6, 7]
+        cols = [0, 0, 1, 2, 2, 3]
     else:
-        model = _resize_model(
-            (1, 1, 4, 4), op_type=op_type, scales=scales, opset=opset, name="node"
-        )
+        rows = [0, 1, 3, 4, 5, 7]
+        cols = [0, 0, 1, 2, 2, 3]
+    expected = x[:, :, rows, :][:, :, :, cols]
+    np.testing.assert_array_equal(result, expected)
 
-    with pytest.raises(CompileError) as error:
+
+@requires_c_compiler
+def test_resize_11_tf_half_pixel_for_nn(tmp_path: Path) -> None:
+    x = np.arange(6, dtype=np.float32)
+    model = _resize_model(
+        x.shape,
+        roi=[],
+        scales=[],
+        sizes=[3],
+        opset=11,
+        coordinate_transformation_mode="tf_half_pixel_for_nn",
+    )
+    result = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(result, [1, 3, 5])
+
+
+@pytest.mark.parametrize(
+    "opset,attrs",
+    [
+        (1, {"height_scale": 2.0, "width_scale": 0.0}),
+        (1, {"height_scale": 1.0, "width_scale": 2.0, "mode": "linear"}),
+        (7, {"scales": [1.0, 1.0, 1.0, 0.5]}),
+        (7, {"scales": [1.0, 1.0, 1.0, 2.0], "mode": "bilinear"}),
+        (7, {"scales": [1.0, 1.0]}),
+    ],
+)
+def test_legacy_upsample_rejects_bad_attributes(
+    tmp_path: Path, opset: int, attrs: dict[str, Any]
+) -> None:
+    model = _model(
+        [helper.make_node("Upsample", ["x"], ["y"], **attrs)],
+        [_tensor("x", TensorProto.FLOAT, (1, 1, 2, 2))],
+        [_tensor("y", TensorProto.FLOAT, (1, 1, 2, 4))],
+        opset=opset,
+    )
+    with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
 
-    message = str(error.value)
-    assert "`node`" in message
-    assert f"opset version {opset}" in message
-    assert f"Nearest supported version: {nearest}" in message
+
+@pytest.mark.parametrize(
+    "opset,attrs",
+    [
+        (10, {"mode": "cubic"}),
+        (10, {"nearest_mode": "floor"}),
+        (11, {"axes": [0]}),
+        (13, {"antialias": 1}),
+        (13, {"coordinate_transformation_mode": "tf_half_pixel_for_nn"}),
+        (18, {"coordinate_transformation_mode": "half_pixel_symmetric"}),
+    ],
+)
+def test_legacy_resize_rejects_unavailable_options(
+    tmp_path: Path, opset: int, attrs: dict[str, Any]
+) -> None:
+    model = _resize_model(
+        (4,), scales=[1.5], roi=[] if opset == 11 else None, opset=opset, **attrs
+    )
+    if opset == 10:
+        del model.graph.node[0].input[1]
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
 
 
 # --------------------------------------------------------------------------------------

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from onnx import ModelProto, NodeProto, TensorProto
 
 from fnnx.extras.compilers.c.errors import CompileError
@@ -39,6 +41,18 @@ def normalize_pool_pads(model: ModelProto) -> None:
 
 def _spatial_shape(node: NodeProto, shape: tuple[int, ...]) -> tuple[int, ...] | None:
     attrs = {a.name: a for a in node.attribute}
+    if node.op_type == "Upsample":
+        if len(shape) != 4 or "height_scale" not in attrs or "width_scale" not in attrs:
+            return None
+        height = attrs["height_scale"].f
+        width = attrs["width_scale"].f
+        if (
+            not math.isfinite(height)
+            or not math.isfinite(width)
+            or min(height, width) < 1
+        ):
+            return None
+        return (*shape[:2], math.floor(shape[2] * height), math.floor(shape[3] * width))
     if node.op_type == "Pad":
         pads = tuple(attrs["paddings"].ints) if "paddings" in attrs else ()
         if len(pads) != 2 * len(shape):
@@ -79,7 +93,7 @@ def infer_legacy_pool_shapes(model: ModelProto) -> bool:
     opset = next(
         (o.version for o in model.opset_import if not normalize_domain(o.domain)), 0
     )
-    if opset != 1 and not 10 <= opset < 22:
+    if not 1 <= opset <= 6 and not 10 <= opset < 22:
         return False
     graph = model.graph
     types = tensor_types(graph)
@@ -90,8 +104,10 @@ def infer_legacy_pool_shapes(model: ModelProto) -> bool:
             continue
         # Older shape inference counts a ceil-mode window entirely inside the
         # trailing pad. Both evaluators drop it, as revision 22 made explicit.
-        if opset == 1:
-            if node.op_type not in {"LpPool", "GlobalLpPool", "Pad"}:
+        if opset <= 6:
+            if node.op_type != "Upsample" and (
+                opset != 1 or node.op_type not in {"LpPool", "GlobalLpPool", "Pad"}
+            ):
                 continue
         elif node.op_type not in {"AveragePool", "MaxPool", "LpPool"} or not any(
             a.name == "ceil_mode" and a.i == 1 for a in node.attribute
