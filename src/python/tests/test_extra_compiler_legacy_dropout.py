@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, helper
+from onnx import ModelProto, TensorProto, defs, helper
 
 from fnnx.extras.compilers.c import compile_onnx
 from fnnx.extras.compilers.c.errors import CompileError, HarnessError
@@ -71,7 +71,9 @@ def _training(version: int, mask: bool) -> ModelProto:
     return model
 
 
-@pytest.mark.parametrize("version", [12, 13, 22])
+@pytest.mark.parametrize(
+    "version", [v for v in [12, 13, 22] if v <= defs.onnx_opset_version()]
+)
 @pytest.mark.parametrize("mask", [True, False])
 def test_dynamic_dropout_accepts_only_deterministic_calls(
     tmp_path: Path, version: int, mask: bool
@@ -113,7 +115,7 @@ def test_fixed_training_dropout_requires_zero_ratio(
 
 @pytest.mark.parametrize("index", [1, 2])
 def test_dropout_rejects_vector_flags(tmp_path: Path, index: int) -> None:
-    model = _training(22, True)
+    model = _training(min(22, defs.onnx_opset_version()), True)
     model.graph.input[index].type.tensor_type.shape.dim.add(dim_value=2)
     with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)

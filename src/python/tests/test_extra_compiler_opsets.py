@@ -11,8 +11,8 @@ import pytest
 import test_extra_compiler_differential as sweep
 from onnx import TensorProto, defs, helper
 from test_extra_compiler_early_numeric import check_group_scale_layout
-from test_extra_compiler_opsets_early import check_early
 from test_extra_compiler_legacy_label import _encoder
+from test_extra_compiler_opsets_early import check_early
 
 from fnnx.extras.compilers.c import compile_onnx
 from fnnx.extras.compilers.c.onnx.kernels import KERNELS
@@ -27,46 +27,13 @@ ML_OPSETS = range(1, 6)
 def test_native_kernel_coverage() -> None:
     # A missing registration must not silently turn a numerical check into a
     # successful rejection or remove it from parametrization altogether.
-    for domain, minimums in (
-        (
-            "",
-            enumerate(
-                (
-                    86,
-                    86,
-                    86,
-                    86,
-                    86,
-                    86,
-                    92,
-                    93,
-                    111,
-                    125,
-                    136,
-                    141,
-                    141,
-                    142,
-                    142,
-                    143,
-                    147,
-                    153,
-                    154,
-                    160,
-                    160,
-                    160,
-                    163,
-                    164,
-                    164,
-                    166,
-                    167,
-                    167,
-                ),
-                start=1,
-            ),
-        ),
-        (ML_DOMAIN, enumerate((14, 14, 14, 14, 15), start=1)),
-    ):
-        for opset, minimum in minimums:
+    standard = (
+        (86, 86, 86, 86, 86, 86, 92, 93, 111, 125)
+        + (136, 141, 141, 142, 142, 143, 147, 153, 154, 160)
+        + (160, 160, 163, 164, 164, 166, 167, 167)
+    )
+    for domain, minimums in (("", standard), (ML_DOMAIN, (14, 14, 14, 14, 15))):
+        for opset, minimum in enumerate(minimums, start=1):
             if not domain and opset not in STANDARD_OPSETS:
                 continue
             supported = [
@@ -194,7 +161,11 @@ def test_kernel_at_model_opset(
     except defs.SchemaError:
         assert selected is None
         return
-    if schema.since_version not in KERNELS.registered_versions(domain, name):
+    if (
+        not domain
+        and opset > 28
+        and schema.since_version not in KERNELS.registered_versions(domain, name)
+    ):
         assert selected is None
         return
     assert selected is not None
@@ -208,11 +179,13 @@ def test_kernel_at_model_opset(
         _check_legacy_labels(opset, tmp_path)
         return
     case = _representative(schema, opset)
-    # Old evaluators require optional NMS operands or re2, or differ on
-    # ordering and inverse-index shapes. Use Runtime for those cases too.
+    # Old evaluators differ in NMS operands, sorting, inverse-index shapes
+    # and Lp pooling result types. RegexFullMatch may require re2.
     legacy_oracle = defs.onnx_opset_version() < 27 and name in {
         "Einsum",
         "OneHot",
+        "GlobalLpPool",
+        "LpPool",
         "NonMaxSuppression",
         "RegexFullMatch",
         "TopK",

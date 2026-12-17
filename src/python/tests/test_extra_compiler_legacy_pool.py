@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, helper, numpy_helper
+from onnx import ModelProto, TensorProto, defs, helper, numpy_helper
 
 from fnnx.extras.compilers.c import compile_onnx
 from fnnx.extras.compilers.c.errors import CompileError, HarnessError
@@ -37,7 +37,9 @@ def _pool_model(
     )
 
 
-@pytest.mark.parametrize("version", [1, 6, 7, 9, 22])
+@pytest.mark.parametrize(
+    "version", [v for v in [1, 6, 7, 9, 22] if v <= defs.onnx_opset_version()]
+)
 def test_average_pool_excludes_padding_by_default(tmp_path: Path, version: int) -> None:
     model = _pool_model("AveragePool", version, kernel_shape=[3], pads=[1, 1])
     values = np.array([[[1, 2, 3, 4]]], dtype=np.float32)
@@ -113,7 +115,9 @@ def test_average_pool_with_ceil_and_count_padding(tmp_path: Path, version: int) 
     np.testing.assert_array_equal(result["y"], [[[1, 6, 16]]])
 
 
-@pytest.mark.parametrize("version", [7, 9, 10, 11, 19, 22])
+@pytest.mark.parametrize(
+    "version", [v for v in [7, 9, 10, 11, 19, 22] if v <= defs.onnx_opset_version()]
+)
 def test_average_pool_honors_the_include_pad_flag(tmp_path: Path, version: int) -> None:
     model = _pool_model(
         "AveragePool", version, kernel_shape=[2], pads=[1, 0], count_include_pad=1
@@ -268,7 +272,9 @@ def test_legacy_pool_rejects_an_extra_input(tmp_path: Path) -> None:
         compile_onnx(model, tmp_path)
 
 
-@pytest.mark.parametrize("version", [1, 9, 21, 22])
+@pytest.mark.parametrize(
+    "version", [v for v in [1, 9, 21, 22] if v <= defs.onnx_opset_version()]
+)
 def test_global_average_pool_preserves_batch_and_channels(
     tmp_path: Path, version: int
 ) -> None:

@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip("onnx")
 
-from onnx import ModelProto, TensorProto, helper
+from onnx import ModelProto, TensorProto, defs, helper
 from onnx.defs import get_schema
 
 from fnnx.extras.compilers.c import CompileError, compile_onnx
@@ -31,9 +31,10 @@ def test_convolution_schema_compatibility(op: str) -> None:
     )
     old_types = set(first.type_constraints[0].allowed_type_strs)
     assert old_types == set(revised.type_constraints[0].allowed_type_strs)
-    assert old_types | {"tensor(bfloat16)"} == set(
-        current.type_constraints[0].allowed_type_strs
-    )
+    if current.since_version == 22:
+        assert old_types | {"tensor(bfloat16)"} == set(
+            current.type_constraints[0].allowed_type_strs
+        )
     assert (
         first.attributes["auto_pad"].description
         != revised.attributes["auto_pad"].description
@@ -59,7 +60,9 @@ def _model(
     )
 
 
-@pytest.mark.parametrize("opset", [1, 6, 10, 11, 21, 22])
+@pytest.mark.parametrize(
+    "opset", [v for v in [1, 6, 10, 11, 21, 22] if v <= defs.onnx_opset_version()]
+)
 def test_grouped_dilated_convolution_and_its_transpose(
     tmp_path: Path, opset: int
 ) -> None:
