@@ -1,4 +1,4 @@
-"""Numerical coverage of the original quantized, scatter and loss schemas."""
+"""Numerical coverage of the early numerical schemas."""
 
 from pathlib import Path
 
@@ -110,3 +110,24 @@ def test_first_softmax_cross_entropy(tmp_path: Path) -> None:
 def test_determinants_before_bfloat16(tmp_path: Path) -> None:
     x = np.array([[[0, 3], [2, 4]], [[1, 1], [2, 2]]], dtype=np.float64)
     np.testing.assert_array_equal(_run(tmp_path, "Det", 11, [x]), [-6, 0])
+
+
+def check_group_scale_layout(tmp_path: Path, version: int) -> None:
+    x = np.arange(48, dtype=np.float32).reshape(2, 4, 6)
+    count = 2 if version < 21 else 4
+    scale = np.arange(1, count + 1, dtype=np.float32)
+    bias = -0.5 * scale
+    y = _run(tmp_path, "GroupNormalization", version, [x, scale, bias], num_groups=2)
+    grouped = x.reshape(2, 2, -1)
+    centered = grouped - grouped.mean(axis=-1, keepdims=True)
+    normalized = centered / np.sqrt(grouped.var(axis=-1, keepdims=True) + 1e-5)
+    expected = normalized.reshape(2, count, -1) * scale[:, None] + bias[:, None]
+    np.testing.assert_allclose(y, expected.reshape(x.shape), atol=1e-6)
+
+
+@pytest.mark.parametrize("version,count", [(18, 4), (20, 4), (21, 2)])
+def test_wrong_group_parameters(tmp_path: Path, version: int, count: int) -> None:
+    x = np.arange(24, dtype=np.float32).reshape(1, 4, 6)
+    scale = np.ones(count, dtype=np.float32)
+    with pytest.raises(CompileError, match="shape"):
+        _run(tmp_path, "GroupNormalization", version, [x, scale, scale], num_groups=2)

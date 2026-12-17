@@ -59,9 +59,7 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
 _BATCH_VERSIONS = (1, 6, 7, 9, 14, 15)
 _LAYER_VERSIONS = (17,)
 _RMS_VERSIONS = (23,)
-# GroupNormalization-18 took `scale` and `bias` per group rather than per channel and had no
-# `stash_type`; it is a different op, so only the current revision is served.
-_GROUP_VERSIONS = (21,)
+_GROUP_VERSIONS = (18, 21)
 # The remaining families changed only their type constraints across the revisions listed.
 _INSTANCE_VERSIONS = (1, 6, 22)
 _LP_VERSIONS = (1, 22)
@@ -549,7 +547,7 @@ def _instance_normalization(context: NodeContext) -> NodeEmission:
 
 
 def _group_normalization(context: NodeContext) -> NodeEmission:
-    """Standardize each group of channels of each instance, then scale per channel.
+    """Standardize each group of channels of each instance, then apply scale and bias.
 
     The data is read as though reshaped to `[N, num_groups, group_size, ...]`, which for a
     contiguous row-major buffer is a change of coordinates and nothing more.
@@ -570,8 +568,16 @@ def _group_normalization(context: NodeContext) -> NodeEmission:
     grouping = group_axes(reshaped, tuple(range(2, len(reshaped))))
     # An element's channel is its group times the group's size plus its position within the
     # group, which is what these strides — over the reshaped axes — add up to.
-    strides = (0, size, 1) + (0,) * (rank - 2)
-    stash = _stash_element(context)
+    if context.since_version == 18:
+        if context.attribute("stash_type", None) is not None:
+            raise CompileError("GroupNormalization-18 has no stash_type.")
+        strides = (0, 1, 0) + (0,) * (rank - 2)
+        parameters = groups
+        stash = data.elem_type
+    else:
+        strides = (0, size, 1) + (0,) * (rank - 2)
+        parameters = channels
+        stash = _stash_element(context)
     return _standardize(
         context,
         data=data,
@@ -583,7 +589,7 @@ def _group_normalization(context: NodeContext) -> NodeEmission:
             "($element)(centred / factor) * scale[scale_position] + bias[bias_position]"
         ),
         operands=[
-            _Operand(name, _per_channel(context, index, channels), strides)
+            _Operand(name, _per_channel(context, index, parameters), strides)
             for name, index in (("scale", 1), ("bias", 2))
         ],
         scalars=(_Scalar("epsilon", stash, context.float_attribute("epsilon")),),
@@ -900,12 +906,18 @@ def _channel_strides(rank: int) -> tuple[int, ...]:
 
 
 def _per_channel(context: NodeContext, index: int, channels: int) -> TensorRef:
-    """An operand ONNX gives one value per channel, checked against that shape."""
+    """An operand with one value per channel or group."""
     operand = context.require_input(index)
     if operand.shape != (channels,):
+        unit = (
+            "group"
+            if context.node.op_type == "GroupNormalization"
+            and context.since_version == 18
+            else "channel"
+        )
         raise CompileError(
             f"Node `{context.label}`: `{context.node.op_type}` takes `{operand.name}` per "
-            f"channel, so ONNX gives it shape [{channels}]; this model gives it "
+            f"{unit}, so ONNX gives it shape [{channels}]; this model gives it "
             f"{list(operand.shape)}."
         )
     return operand
