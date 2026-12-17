@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fnnx"
-version = "0.1.0"
+version = "0.2.0"
 description = "A flexible format to package and deploy any ML model."
 authors = [
     { name = "Oleh Kostromin", email = "oleh@beastbyte.ai" }

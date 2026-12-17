@@ -9,7 +9,7 @@
 <p align="center">
 <a href="https://pypi.org/project/fnnx/"><img alt="PyPI" src="https://img.shields.io/pypi/v/fnnx?label=pypi%20%7C%20fnnx"></a>
 <a href="https://www.npmjs.com/package/@fnnx-ai/node"><img alt="npm" src="https://img.shields.io/npm/v/%40fnnx-ai%2Fnode?label=npm%20%7C%20%40fnnx-ai%2Fnode"></a>
-<a href="spec/"><img alt="Specification" src="https://img.shields.io/badge/spec-0.1.0-blue"></a>
+<a href="spec/"><img alt="Specification" src="https://img.shields.io/badge/spec-0.2.0-blue"></a>
 <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-green"></a>
 </p>
 
