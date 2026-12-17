@@ -958,7 +958,7 @@ _DEFORM_CONV_VARIANTS = (
 # QuantizeLinear the reference evaluator implements is revision 21, which refuses a node
 # carrying the attribute outright, so there is no oracle for it -- and the compiler refuses
 # it for that reason, which the kernel tests assert.
-_AXIS_VERSIONS = (19, 21, 23, 24, 25)
+_AXIS_VERSIONS = (13, 19, 21, 23, 24, 25)
 _BLOCKED_VERSIONS = (21, 23, 24, 25)
 
 # One scale per slice, a mix of exactly representable ones and ones that are not: a scale of
@@ -1010,7 +1010,12 @@ _QUANTIZE_VARIANTS = (
         elem_types=(TensorProto.UINT8,),
         versions=(10, 23, 24, 25),
     ),
-    Variant("per_axis", ((4, 16), (16,), (16,)), values={1: _PER_AXIS_SCALES}),
+    Variant(
+        "per_axis",
+        ((4, 16), (16,), (16,)),
+        values={1: _PER_AXIS_SCALES},
+        versions=_AXIS_VERSIONS,
+    ),
     Variant(
         "per_axis_first",
         ((16, 4), (16,), (16,)),

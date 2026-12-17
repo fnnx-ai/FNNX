@@ -35,6 +35,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     constant_data,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     call_kernel,
     kernel_name,
@@ -550,13 +551,12 @@ static void $name(
     }
 }""")
 
-# Det arrived at 11 and 22 added bfloat16. Only 22 is claimed, for the reason MatMul claims
-# only 13: it is the revision the reference evaluator is faithful for and the one both corpus
-# tests import, and nothing vouches for 11.
-_DET_VERSIONS = (22,)
+_DET_VERSIONS = (11, 22)
 
 
 def _det(context: NodeContext) -> NodeEmission:
+    if context.since_version == 11:
+        validate_legacy_math(context)
     source = context.require_input(0)
     result = context.require_output(0)
     if len(source.shape) < 2 or source.shape[-1] != source.shape[-2]:

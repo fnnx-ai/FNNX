@@ -4408,17 +4408,11 @@ def test_a_tensor_scatter_of_disagreeing_shapes_is_rejected(tmp_path, kwargs):
 
 @pytest.mark.parametrize(
     ("op_type", "opset"),
-    [("ScatterElements", 11), ("ScatterElements", 16), ("ScatterND", 13)],
+    [("ScatterElements", 10), ("ScatterND", 10)],
 )
 def test_a_scatter_below_its_supported_revision_names_the_nearest_version(
     tmp_path, op_type, opset
 ):
-    """`reduction` arrived at 16 and grew at 18, so the older revisions are a different op.
-
-    The reference evaluator applies today's implementation to all of them and the backend
-    corpus tests none of them, so nothing can vouch for one; dispatch says so rather than
-    serving the current fold under an older revision's name.
-    """
     model = _scatter_model(
         op_type,
         (3, 4),
@@ -4428,13 +4422,14 @@ def test_a_scatter_below_its_supported_revision_names_the_nearest_version(
         opset=opset,
     )
 
+    model.graph.output[0].CopyFrom(_tensor("y", TensorProto.FLOAT, (3, 4)))
     with pytest.raises(CompileError) as error:
         compile_onnx(model, tmp_path)
 
     message = str(error.value)
     assert "`node`" in message
     assert f"opset version {opset}" in message
-    assert "Nearest supported version: 18" in message
+    assert "Nearest supported version: 11" in message
 
 
 # --------------------------------------------------------------------------------------
@@ -4689,21 +4684,17 @@ def test_an_einsum_below_its_supported_revision_names_the_nearest_version(tmp_pa
 @pytest.mark.parametrize(
     ("op_type", "shapes", "opset", "nearest"),
     [
-        ("Det", ((2, 2),), 21, 22),
+        ("Det", ((2, 2),), 10, 11),
     ],
 )
 def test_a_matrix_op_below_its_supported_revision_names_the_nearest_version(
     tmp_path, op_type, shapes, opset, nearest
 ):
-    """None of these ops changed semantics at its claimed revision — but nothing vouches for
-    the older ones either: the reference evaluator applies today's implementation to them and
-    the backend corpus has no test at one, so no kernel claims them.
-    """
     names = ["x", "z"][: len(shapes)]
     model = _model(
         [helper.make_node(op_type, names, ["y"], name="node")],
         [_tensor(name, TensorProto.FLOAT, shape) for name, shape in zip(names, shapes)],
-        [helper.make_empty_tensor_value_info("y")],
+        [_tensor("y", TensorProto.FLOAT, ())],
         opset=opset,
     )
 
@@ -5911,19 +5902,19 @@ def test_a_filter_parameter_of_neither_granularity_is_rejected(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("op_type", "nearest"), [("QuantizeLinear", 10), ("DequantizeLinear", 19)]
+    ("op_type", "nearest"), [("QuantizeLinear", 10), ("DequantizeLinear", 10)]
 )
 def test_a_map_below_its_supported_revision_names_the_nearest_version(
     tmp_path, op_type, nearest
 ):
-    """Opset 13 revised both, and no oracle covers that revision: the reference evaluator
-    does not distinguish it and no corpus test imports it, so it is not claimed at all."""
     model = (
-        _quantize_model((4, 8), (), opset=13)
+        _quantize_model((4, 8), (), opset=9)
         if op_type == "QuantizeLinear"
-        else _dequantize_model((4, 8), (), opset=13)
+        else _dequantize_model((4, 8), (), opset=9)
     )
 
+    dtype = TensorProto.UINT8 if op_type == "QuantizeLinear" else TensorProto.FLOAT
+    model.graph.output[0].CopyFrom(_tensor("y", dtype, (4, 8)))
     with pytest.raises(CompileError) as error:
         compile_onnx(model, tmp_path)
 

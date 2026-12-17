@@ -52,6 +52,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     broadcast_strides,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     call_kernel,
     kernel_name,
@@ -94,15 +95,9 @@ def _type_tag(elem_type: int) -> str:
     return c_type(elem_type)
 
 
-# Revision 13 lacks a distinct evaluator implementation. Revisions 24, 25 and
-# 28 widen the grid types, with the finite float6 encodings introduced at 28.
-_QUANTIZE_VERSIONS = (10, 19, 21, 23, 24, 25, 28)
-_DEQUANTIZE_VERSIONS = (19, 21, 23, 24, 25, 28)
-
-# QLinearMatMul is claimed at 21, the revision that widened its scales to a type parameter and
-# the one the evaluator distinguishes; the integer products and QLinearConv have had one
-# revision each, the one they arrived at.
-_QLINEAR_MATMUL_VERSIONS = (21,)
+_QUANTIZE_VERSIONS = (10, 13, 19, 21, 23, 24, 25, 28)
+_DEQUANTIZE_VERSIONS = (10, 13, 19, 21, 23, 24, 25, 28)
+_QLINEAR_MATMUL_VERSIONS = (10, 21)
 _INTEGER_VERSIONS = (10,)
 
 
@@ -476,6 +471,11 @@ def _granularity(
     scale: TensorRef,
     zero_point: TensorRef | None,
 ) -> _Granularity:
+    if context.since_version < 19:
+        validate_legacy_math(context)
+    if context.since_version == 10:
+        _verify_per_tensor(context, scale, "scale")
+        _verify_per_tensor(context, zero_point, "zero point")
     block_size = int(context.attribute("block_size", 0))
     rank = len(source.shape)
     scale_strides, blocked = _grid_strides(context, source, scale, block_size)
@@ -674,6 +674,8 @@ def _matmul_integer(context: NodeContext) -> NodeEmission:
 
 
 def _qlinear_matmul(context: NodeContext) -> NodeEmission:
+    if context.since_version == 10:
+        validate_legacy_math(context)
     left = context.require_input(0)
     left_scale = context.require_input(1)
     left_zero = context.require_input(2)
@@ -754,7 +756,7 @@ def _qlinear_matmul(context: NodeContext) -> NodeEmission:
         ),
         store=(
             f"{_PRODUCT_STORE}\n                    "
-            f"{saturate.name}((double)sum * (double)factor + result_zero);"
+            f"{saturate.name}(rint((double)sum * (double)factor) + result_zero);"
         ),
     )
     call = call_kernel(

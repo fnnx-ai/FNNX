@@ -37,6 +37,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     copy_tensor,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     call_kernel,
     checked_call,
@@ -47,14 +48,8 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import combiner, extents
 
-# Only the newest revision of ScatterElements and ScatterND is claimed: it is the one the
-# reference evaluator is version-faithful for and the one every corpus test of them imports,
-# so it is the only one anything can vouch for. Both arrived at 11, took `reduction` with
-# `add` and `mul` at 16 and gained `max` and `min` at 18. TensorScatter has had a single
-# revision since it arrived at 24. A model importing an older one gets the
-# unsupported-version error.
-_SCATTER_ELEMENTS_VERSIONS = (18,)
-_SCATTER_ND_VERSIONS = (18,)
+_SCATTER_ELEMENTS_VERSIONS = (11, 13, 16, 18)
+_SCATTER_ND_VERSIONS = (11, 13, 16, 18)
 _TENSOR_SCATTER_VERSIONS = (24,)
 
 # Scatter, which ONNX deprecated in favour of ScatterElements, is that op before `reduction`
@@ -471,6 +466,8 @@ def _fold(
 
 def _reduction(context: NodeContext) -> str:
     """How the node folds an update into the result, of the values its revision defines."""
+    if context.since_version < 18 and context.node.op_type != "Scatter":
+        validate_legacy_math(context)
     allowed = ["none"]
     for version, added in _REDUCTION_VERSIONS:
         if context.since_version >= version:
