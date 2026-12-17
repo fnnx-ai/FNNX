@@ -103,8 +103,6 @@ jobs:
           else
             pnpm --filter @fnnx-ai/common publish --access public --no-git-checks
           fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish @fnnx-ai/web
         working-directory: src/js
@@ -115,8 +113,6 @@ jobs:
           else
             pnpm --filter @fnnx-ai/web publish --access public --no-git-checks
           fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       - name: Publish @fnnx-ai/node
         working-directory: src/js
@@ -127,5 +123,3 @@ jobs:
           else
             pnpm --filter @fnnx-ai/node publish --access public --no-git-checks
           fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
