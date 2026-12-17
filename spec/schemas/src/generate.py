@@ -78,6 +78,10 @@ with open(spec_py_path, "w") as f:
     f.write(f"schema = {combined_json_schema}")
 subprocess.run(["black", spec_py_path], check=True)
 
+with open("../../../src/js/packages/common/src/spec.ts", "w") as f:
+    f.write("// This file is auto generated and must not be modified manually!\n")
+    f.write(f'export const SPEC_VERSION = "{SPEC_VERSION}";\n')
+
 
 HEADER_TEXT = (
     "# ==============================================================\n"

@@ -204,8 +204,9 @@ class TestRuntimeDependencies(unittest.TestCase):
 
 
 class TestPyfuncArchive(unittest.TestCase):
-    # The digest of the archive the builder wrote before it shared code with OnnxBuilder.
-    ARCHIVE_SHA256 = "d5c5180ee87e081fa07665a7f005a159b20f8a20292820a3a032331ac62c2561"
+    # Pins the bytes the builder writes. A new spec version changes it, because the manifest
+    # states the version.
+    ARCHIVE_SHA256 = "c478967bd820cdb8530a5e8d6adbd746853cac5906baad78655cee963219e9dd"
 
     def _build(self, root: Path) -> bytes:
         source = root / "pyfunc_source.py"
@@ -258,7 +259,7 @@ class TestPyfuncArchive(unittest.TestCase):
 
         self.assertEqual(digest, self.ARCHIVE_SHA256)
 
-    def test_fields_added_in_spec_0_2_are_written_only_when_set(self) -> None:
+    def test_annotations_defaults_and_descriptions_are_written_only_when_set(self) -> None:
         annotations = {"example.org::owner:v1": "team-a"}
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "pyfunc_source.py"

@@ -26,6 +26,7 @@ export interface Var {
 
 export interface Manifest {
     variant: string;
+    spec_version?: string | null;
     name?: string | null;
     version?: string | null;
     description?: string | null;

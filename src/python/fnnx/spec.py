@@ -125,6 +125,11 @@ schema = {
         },
         "properties": {
             "variant": {"title": "Variant", "type": "string"},
+            "spec_version": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+                "title": "Spec Version",
+            },
             "name": {
                 "anyOf": [{"type": "string"}, {"type": "null"}],
                 "default": None,

@@ -110,6 +110,7 @@ The following artifact squares a float array.
 ```json
 {
     "variant": "pyfunc",
+    "spec_version": "0.2.0",
     "producer_name": "producer",
     "producer_version": "1.0.0",
     "producer_tags": [],

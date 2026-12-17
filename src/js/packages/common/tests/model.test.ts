@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import {
     ArrayDType,
@@ -16,6 +17,7 @@ import {
     UnsupportedOperationError,
     UnsupportedVariantError,
 } from "../src/index.js";
+import { SPEC_VERSION } from "../src/spec.js";
 
 class MemoryFile implements ArtifactFile {
     constructor(
@@ -1143,6 +1145,54 @@ class CallerAttributeOp extends DynamicAttributeOp {
         return super.compute(inputs, dynamicAttributes);
     }
 }
+
+describe("spec version", () => {
+    async function warningsFor(manifest: Record<string, unknown>): Promise<string[]> {
+        const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+        try {
+            const model = new Model(
+                new MemorySource(modelDocuments({ "manifest.json": { ...MANIFEST, ...manifest } })),
+                { operators: {} }
+            );
+            await model.warmup();
+            return warning.mock.calls.map(([message]) => String(message));
+        } finally {
+            warning.mockRestore();
+        }
+    }
+
+    it("matches the published schemas", () => {
+        const schemas = JSON.parse(
+            readFileSync(
+                new URL("../../../../../spec/schemas/combined.json", import.meta.url),
+                "utf8"
+            )
+        ) as { version: string };
+        expect(SPEC_VERSION).toBe(schemas.version);
+    });
+
+    it.each([0, 1, 2])(
+        "warns when part %i of the version is newer, and still loads",
+        async (index) => {
+            const parts = SPEC_VERSION.split(".").map(Number);
+            parts[index] += 10;
+            const version = parts.join(".");
+
+            const warnings = await warningsFor({ spec_version: version });
+
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toContain(version);
+            expect(warnings[0]).toContain(SPEC_VERSION);
+        }
+    );
+
+    it.each([undefined, null, SPEC_VERSION, "0.1.99", "", "next", "99", "99.0.0-rc1", 99])(
+        "says nothing about version %s",
+        async (version) => {
+            expect(await warningsFor({ spec_version: version })).toEqual([]);
+        }
+    );
+});
 
 describe("dynamic attribute defaults", () => {
     const DECLARED = [

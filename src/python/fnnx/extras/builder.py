@@ -14,6 +14,7 @@ from pathlib import PurePath
 from pydantic import BaseModel as PydanticBaseModel
 
 from fnnx import __version__ as fnnx_version
+from fnnx.artifact import SPEC_VERSION
 
 from fnnx.extras.pydantic_models.manifest import Manifest, NDJSON, JSON, Var
 from fnnx.extras.pydantic_models.op_instances import OpIO
@@ -36,8 +37,8 @@ def asjson(obj):
 
 
 def _manifest_json(manifest: Manifest) -> str:
-    # Fields added in spec 0.2.0 are left out when unset instead of written as null, so
-    # that a manifest without them stays identical to one from an earlier version.
+    # These fields are left out when unset instead of written as null, so that a manifest
+    # without them has the same entries as one from before spec 0.2.0.
     def unset(entry: PydanticBaseModel) -> set[str]:
         added = {"annotations", "default_value", "description"}
         return {name for name in added if getattr(entry, name, "") is None}
@@ -232,6 +233,7 @@ class BaseBuilder:
     def _make_manifest(self, variant: str) -> Manifest:
         return Manifest(
             variant=variant,
+            spec_version=SPEC_VERSION,
             producer_name=self._producer_name,
             producer_version=self._producer_version,
             producer_tags=self._producer_tags,

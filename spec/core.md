@@ -8,11 +8,11 @@ An FNNX artifact is a tree of files that describes itself. The files declare the
 
 [README.md](README.md) defines the three roles, and each requirement here names the role it addresses. Core divides consumers into two kinds. An inspection consumer reads the declarations only. An execution consumer also runs the computation.
 
-An artifact carries no global format-version field, and consumers MUST NOT expect one. Meaning comes from the construct names the artifact itself carries: `manifest.variant`, the operation type names in `ops.json`, the environment kind keys in `env.json`, and the dtype names. A consumer checks which of those names it implements. It never compares version numbers.
+Meaning comes from the construct names the artifact itself carries: `manifest.variant`, the operation type names in `ops.json`, the environment kind keys in `env.json`, and the dtype names. A consumer checks which of those names it implements. It does not need to compare version numbers.
 
-Core itself has no versioned name. An artifact cannot state which revision of Core it targets. A Core rule therefore never changes incompatibly. An incompatible revision is published as a new named construct, not as a change to an established rule.
+Core itself has no versioned name. A Core rule therefore never changes incompatibly. An incompatible revision is published as a new named construct, not as a change to an established rule. An artifact can state which version of this specification it was written for, but only as information, see [Specification version](#specification-version).
 
-*Note: the version in [schemas/combined.json](schemas/combined.json) identifies that schema bundle and the specification revision it came from. It is not part of an artifact. Where a schema and this document disagree, this document is normative.*
+*Note: the version in [schemas/combined.json](schemas/combined.json) identifies that schema bundle and the specification revision it came from. Where a schema and this document disagree, this document is normative.*
 
 ## Container encodings
 
@@ -83,6 +83,7 @@ Three directories are reserved. `ops_artifacts/` holds one subdirectory per oper
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `variant` | string | yes | Name of the variant that defines the artifact's execution model. |
+| `spec_version` | string or null | no | Version of this specification the artifact was written for, see [Specification version](#specification-version). |
 | `name` | string or null | no | Human-readable model name. |
 | `version` | string or null | no | Version of the model itself. Unrelated to any specification version. |
 | `description` | string or null | no | Human-readable description. |
@@ -118,6 +119,16 @@ A Var declares an out-of-band parameter of the computation.
 | `default_value` | string or null | no | Value suggested for this parameter when none is supplied, see [Default values](#default-values). |
 
 `dynamic_attributes` and `env_vars` document which parameters exist and what they mean. They do not gate execution. Attribute and environment variable values are strings. A caller MAY pass an attribute that `manifest.dynamic_attributes` does not declare, and consumers MUST pass it on. A caller MAY omit a declared attribute, and consumers MUST NOT reject the invocation for that reason. The operation instance declarations or the variant decide whether an attribute is required.
+
+### Specification version
+
+`spec_version` states the version of this specification that the artifact was written for, such as `"0.2.0"`. Producers SHOULD write it. Where it is absent or null, the version is unknown. This is always the case for artifacts written for a version before 0.2.0, which did not define the field.
+
+The field is informational. Consumers SHOULD rely on the structure of the artifact instead, that is on the names and the fields it carries. They SHOULD NOT reject an artifact or interpret it differently because of `spec_version` alone. It is also not the minimum version that a consumer has to support: an artifact written for a newer version may use nothing that is new in it.
+
+The field helps where the structure says nothing. Consumers ignore manifest fields they do not understand. A `spec_version` newer than the one a consumer knows tells it that this may have happened, and the consumer MAY warn about it.
+
+A manifest patch that relies on a newer version than the manifest states MAY update `spec_version` as well.
 
 ### Default values
 
@@ -156,6 +167,7 @@ A minimal manifest for a pipeline artifact:
 ```json
 {
     "variant": "pipeline",
+    "spec_version": "0.2.0",
     "name": "linreg_ensemble",
     "version": "1.0.0",
     "description": "Three linear regressions combined into one score.",
