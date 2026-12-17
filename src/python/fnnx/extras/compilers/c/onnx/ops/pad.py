@@ -35,15 +35,9 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents
+from fnnx.extras.compilers.c.onnx.ops.window import verify_spatial_schema
 
-# Pad-2 takes the pads as an attribute; from 11 they are an operand, 18 added the `axes`
-# operand that says which axes they apply to, and 19 the `wrap` mode. The later revisions
-# only widened the element types. Every form reads as the same per-axis pad vector, so one
-# generator serves them all, told where to read the pads from.
-#
-# Pad-1, which spells the attribute `paddings`, is deliberately left out: ONNX's own shape
-# inference derives nothing for that revision, so a node of it has no result shape to
-# compile against and no oracle to prove one against either.
+# Pad-1 spells the attribute paddings. Pad-2 renamed it and defined cropping.
 _ATTRIBUTE_VERSIONS = (2,)
 _OPERAND_VERSIONS = (11, 13, 18, 19, 21, 23, 24, 25)
 
@@ -192,6 +186,8 @@ static int $name(
 
 
 def _pad(context: NodeContext, *, attribute: str | None) -> NodeEmission:
+    if context.since_version == 1:
+        verify_spatial_schema(context)
     source = context.require_input(0)
     result = context.require_output(0)
     fill = context.optional_input(2)
@@ -327,6 +323,8 @@ def _runtime_pad(context: NodeContext, mode: str, kernel: CFunction) -> NodeEmis
 def _mode(context: NodeContext) -> str:
     value = context.attribute("mode", b"constant")
     mode = value.decode() if isinstance(value, bytes) else str(value)
+    if mode == "wrap" and context.since_version < 19:
+        raise CompileError(f"Node `{context.label}`: wrap requires Pad-19 or newer.")
     if mode == "constant" or mode in _MAPPINGS:
         return mode
     raise CompileError(
@@ -340,6 +338,8 @@ def _pads(
 ) -> tuple[list[int], list[int]]:
     """The pad before and after each axis, zero for the axes the node leaves out."""
     values = _pad_values(context, attribute)
+    if context.since_version == 1 and any(p < 0 for p in values):
+        raise CompileError(f"Node `{context.label}`: cropping requires Pad-2 or newer.")
     axes = _axes(context, rank)
     if len(values) != 2 * len(axes):
         raise CompileError(
@@ -435,5 +435,6 @@ def _verify_readable(
             )
 
 
+register_kernel("", "Pad", (1,), partial(_pad, attribute="paddings"))
 register_kernel("", "Pad", _ATTRIBUTE_VERSIONS, partial(_pad, attribute="pads"))
 register_kernel("", "Pad", _OPERAND_VERSIONS, partial(_pad, attribute=None))

@@ -5039,31 +5039,47 @@ def test_constant_of_shape_folds_at_earlier_revisions(tmp_path: Path) -> None:
     np.testing.assert_array_equal(compiled.load().run({})["y"], np.full((2, 3), 1.5))
 
 
-def test_the_pad_revision_onnx_infers_no_shape_for_names_the_nearest_version(tmp_path):
-    """Pad-1 spells its pads `paddings`, and ONNX derives no shape for a node of it.
-
-    A revision whose result the compiler can only take on the model's word is one it cannot
-    prove anything about, so dispatch refuses it by name instead of reading the attribute
-    under another spelling.
-    """
+@requires_c_compiler
+@pytest.mark.parametrize("mode", ["constant", "reflect", "edge"])
+def test_pad_one_infers_asymmetric_paddings(tmp_path: Path, mode: str) -> None:
+    x = np.arange(12, dtype=np.float32).reshape(3, 4)
+    node = helper.make_node(
+        "Pad", ["x"], ["y"], paddings=[1, 2, 2, 0], mode=mode, value=-1.5
+    )
     model = _model(
-        [
-            helper.make_node(
-                "Pad", ["x"], ["y"], name="fill", paddings=[1, 0, 1, 0], mode="constant"
-            )
-        ],
+        [node],
+        [_tensor("x", TensorProto.FLOAT, x.shape)],
+        [helper.make_empty_tensor_value_info("y")],
+        opset=1,
+    )
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    kwargs = {"constant_values": -1.5} if mode == "constant" else {}
+    np.testing.assert_array_equal(
+        actual, np.pad(x, ((1, 2), (2, 0)), mode=mode, **kwargs)
+    )
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        {"paddings": [1, 0, 1, 0], "mode": "wrap"},
+        {"pads": [1, 0, 1, 0]},
+        {"paddings": [-1, 0, 3, 0]},
+        {"paddings": [0, 1, 1]},
+        {"paddings": [0, 1, 0, 1]},
+    ],
+)
+def test_pad_one_rejects_later_options_and_conflicting_extents(
+    tmp_path: Path, attributes: dict[str, Any]
+) -> None:
+    model = _model(
+        [helper.make_node("Pad", ["x"], ["y"], name="fill", **attributes)],
         [_tensor("x", TensorProto.FLOAT, (2, 3))],
         [_tensor("y", TensorProto.FLOAT, (4, 3))],
         opset=1,
     )
-
-    with pytest.raises(CompileError) as error:
+    with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
-
-    message = str(error.value)
-    assert "`Pad`" in message
-    assert "opset version 1" in message
-    assert "Nearest supported version: 2" in message
 
 
 @requires_c_compiler

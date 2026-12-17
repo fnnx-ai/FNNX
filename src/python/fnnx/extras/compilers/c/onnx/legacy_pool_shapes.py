@@ -38,12 +38,17 @@ def normalize_pool_pads(model: ModelProto) -> None:
 
 
 def _spatial_shape(node: NodeProto, shape: tuple[int, ...]) -> tuple[int, ...] | None:
+    attrs = {a.name: a for a in node.attribute}
+    if node.op_type == "Pad":
+        pads = tuple(attrs["paddings"].ints) if "paddings" in attrs else ()
+        if len(pads) != 2 * len(shape):
+            return None
+        return tuple(n + pads[i] + pads[i + len(shape)] for i, n in enumerate(shape))
     if len(shape) < 3:
         return None
     rank = len(shape) - 2
     if node.op_type == "GlobalLpPool":
         return (*shape[:2], *((1,) * rank))
-    attrs = {a.name: a for a in node.attribute}
     window = tuple(attrs["kernel_shape"].ints) if "kernel_shape" in attrs else ()
     steps = tuple(attrs["strides"].ints) if "strides" in attrs else (1,) * rank
     dilation = tuple(attrs["dilations"].ints) if "dilations" in attrs else (1,) * rank
@@ -86,7 +91,7 @@ def infer_legacy_pool_shapes(model: ModelProto) -> bool:
         # Older shape inference counts a ceil-mode window entirely inside the
         # trailing pad. Both evaluators drop it, as revision 22 made explicit.
         if opset == 1:
-            if node.op_type not in {"LpPool", "GlobalLpPool"}:
+            if node.op_type not in {"LpPool", "GlobalLpPool", "Pad"}:
                 continue
         elif node.op_type not in {"AveragePool", "MaxPool", "LpPool"} or not any(
             a.name == "ceil_mode" and a.i == 1 for a in node.attribute
@@ -97,7 +102,7 @@ def infer_legacy_pool_shapes(model: ModelProto) -> bool:
         if source is None or shape is None:
             continue
         result = _spatial_shape(node, shape)
-        if result is None or any(n < 0 for n in result):
+        if result is None or any(n < 0 or n >= 2**63 for n in result):
             continue
         for i, name in enumerate(node.output):
             if not name:
