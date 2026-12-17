@@ -8,7 +8,7 @@ pytest.importorskip("onnx")
 from onnx import ModelProto, TensorProto, helper, numpy_helper
 
 from fnnx.extras.compilers.c import compile_onnx
-from fnnx.extras.compilers.c.errors import CompileError
+from fnnx.extras.compilers.c.errors import CompileError, HarnessError
 
 
 def _pool_model(
@@ -98,17 +98,22 @@ def test_legacy_max_pool_respects_dilation_and_ceil_mode(
 
 
 @pytest.mark.parametrize("version", [10, 11, 19])
-def test_average_pool_does_not_inherit_v1_across_schema_changes(
-    tmp_path: Path, version: int
-) -> None:
+def test_average_pool_with_ceil_and_count_padding(tmp_path: Path, version: int) -> None:
     model = _pool_model(
-        "AveragePool", version, kernel_shape=[2], pads=[1, 0], count_include_pad=1
+        "AveragePool",
+        version,
+        kernel_shape=[2],
+        pads=[1, 0],
+        count_include_pad=1,
+        strides=[2],
+        ceil_mode=1,
     )
-    with pytest.raises(CompileError, match="not supported at opset version"):
-        compile_onnx(model, tmp_path)
+    x = np.array([[[2, 4, 8, 16]]], dtype=np.float32)
+    result = compile_onnx(model, tmp_path).load().run({"x": x})
+    np.testing.assert_array_equal(result["y"], [[[1, 6, 16]]])
 
 
-@pytest.mark.parametrize("version", [7, 9, 22])
+@pytest.mark.parametrize("version", [7, 9, 10, 11, 19, 22])
 def test_average_pool_honors_the_include_pad_flag(tmp_path: Path, version: int) -> None:
     model = _pool_model(
         "AveragePool", version, kernel_shape=[2], pads=[1, 0], count_include_pad=1
@@ -126,6 +131,9 @@ def test_average_pool_honors_the_include_pad_flag(tmp_path: Path, version: int) 
         ("AveragePool", 6, "dilations", [2]),
         ("AveragePool", 7, "ceil_mode", 1),
         ("AveragePool", 9, "dilations", [2]),
+        ("AveragePool", 18, "dilations", [2]),
+        ("LpPool", 11, "ceil_mode", 1),
+        ("LpPool", 17, "dilations", [2]),
         ("MaxPool", 6, "storage_order", 0),
         ("MaxPool", 8, "dilations", [2]),
     ],
@@ -205,4 +213,147 @@ def test_global_average_pool_preserves_batch_and_channels(
 def test_global_average_pool_rejects_local_kernel(tmp_path: Path) -> None:
     model = _pool_model("GlobalAveragePool", 9, kernel_shape=[2])
     with pytest.raises(CompileError, match="kernel_shape"):
+        compile_onnx(model, tmp_path)
+
+
+def test_average_pool_dilation_uses_only_reachable_taps(tmp_path: Path) -> None:
+    model = _pool_model(
+        "AveragePool",
+        19,
+        shape=(1, 1, 6),
+        kernel_shape=[3],
+        dilations=[2],
+        pads=[1, 1],
+        strides=[2],
+        ceil_mode=1,
+        count_include_pad=1,
+    )
+    x = np.arange(1, 7, dtype=np.float32).reshape(1, 1, 6)
+    result = compile_onnx(model, tmp_path).load().run(x=x)
+    np.testing.assert_array_equal(result["y"], [[[2, 4, 5]]])
+
+
+@pytest.mark.parametrize(
+    ("version", "order"), [(1, 1.5), (2, 3), (10, 4), (11, 5), (18, 3), (21, 4)]
+)
+@pytest.mark.parametrize("op", ["GlobalLpPool", "LpPool"])
+def test_legacy_lp_orders(tmp_path: Path, version: int, order: float, op: str) -> None:
+    width = 4 if op == "GlobalLpPool" else 3
+    model = (
+        _pool_model(op, version)
+        if op == "GlobalLpPool"
+        else _pool_model(op, version, kernel_shape=[width])
+    )
+    model.graph.node[0].attribute.append(helper.make_attribute("p", order))
+    x = np.array([[[-4, 3, -2, 7]]], dtype=np.float32)
+    expected = np.linalg.norm(
+        np.lib.stride_tricks.sliding_window_view(x, width, axis=-1), ord=order, axis=-1
+    )
+    result = compile_onnx(model, tmp_path).load().run(x=x)
+    np.testing.assert_allclose(result["y"], expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("version", "order"), [(1, 0.0), (1, float("nan")), (1, 2), (2, 1.5), (18, 0)]
+)
+def test_legacy_lp_requires_versioned_positive_order(
+    tmp_path: Path, version: int, order: float
+) -> None:
+    model = _pool_model("GlobalLpPool", version)
+    model.graph.node[0].attribute.append(helper.make_attribute("p", order))
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
+
+
+def test_global_max_pool_retains_each_negative_channel(tmp_path: Path) -> None:
+    model = _pool_model("GlobalMaxPool", 1, shape=(2, 3, 4, 5))
+    x = -np.arange(1, 121, dtype=np.float32).reshape(2, 3, 4, 5)
+    result = compile_onnx(model, tmp_path).load().run(x=x)
+    np.testing.assert_array_equal(result["y"], x.max(axis=(2, 3), keepdims=True))
+
+
+@pytest.mark.parametrize("version", [9, 10, 11, 21])
+def test_max_unpool_offsets_index_into_flat_result(
+    tmp_path: Path, version: int
+) -> None:
+    v = helper.make_tensor_value_info
+    shape = (1, 2, 2)
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "MaxUnpool", ["x", "index"], ["y"], kernel_shape=[2], strides=[2]
+                )
+            ],
+            "unpool",
+            [v("x", TensorProto.FLOAT, shape), v("index", TensorProto.INT64, shape)],
+            [v("y", TensorProto.FLOAT, None)],
+        ),
+        opset_imports=[helper.make_opsetid("", version)],
+    )
+    compiled = compile_onnx(model, tmp_path).load()
+    x = np.array([[[1, 2], [-3, 4]]], np.float32)
+    indices = np.array([[[0, 3], [5, 6]]], np.int64)
+    np.testing.assert_array_equal(
+        compiled.run(x=x, index=indices)["y"], [[[1, 0, 0, 2], [0, -3, 4, 0]]]
+    )
+    indices[0, 1, 1] = 8
+    with pytest.raises(HarnessError):
+        compiled.run(x=x, index=indices)
+
+
+@pytest.mark.parametrize("version", [19, 20, 21])
+def test_deform_conv_fractional_offsets_mask_and_bias(
+    tmp_path: Path, version: int
+) -> None:
+    v = helper.make_tensor_value_info
+    x = np.arange(9, dtype=np.float32).reshape(1, 1, 3, 3)
+    feeds = {
+        "x": x,
+        "w": np.array([[[[2]]]], np.float32),
+        "offset": np.full((1, 2, 3, 3), 0.5, np.float32),
+        "bias": np.array([3], np.float32),
+        "mask": np.arange(1, 10, dtype=np.float32).reshape(x.shape),
+    }
+    model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("DeformConv", list(feeds), ["y"])],
+            "deformation",
+            [v(k, TensorProto.FLOAT, t.shape) for k, t in feeds.items()],
+            [v("y", TensorProto.FLOAT, None)],
+        ),
+        opset_imports=[helper.make_opsetid("", version)],
+    )
+    padded = np.pad(x, ((0, 0), (0, 0), (0, 1), (0, 1)))
+    samples = np.lib.stride_tricks.sliding_window_view(
+        padded, (2, 2), axis=(2, 3)
+    ).mean(axis=(-2, -1))
+    result = compile_onnx(model, tmp_path).load().run(feeds)
+    np.testing.assert_array_equal(result["y"], 2 * samples * feeds["mask"] + 3)
+    model.graph.node[0].attribute.append(
+        helper.make_attribute("auto_pad", "SAME_UPPER")
+    )
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path / "bad")
+
+
+def test_opset_one_lp_pool_derives_intermediate_shape_and_default_order(
+    tmp_path: Path,
+) -> None:
+    model = _pool_model("LpPool", 1, kernel_shape=[2], pads=[1, 0], strides=[2])
+    model.graph.node[0].output[0] = "windows"
+    model.graph.node.append(helper.make_node("GlobalLpPool", ["windows"], ["y"]))
+    x = np.array([[[3, -4, 12, 100]]], np.float32)
+    result = compile_onnx(model, tmp_path).load().run(x=x)
+    np.testing.assert_allclose(result["y"], [[[13]]], rtol=1e-6)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_ambiguous_lp_pool_same_stride_is_rejected(
+    tmp_path: Path, version: int
+) -> None:
+    model = _pool_model(
+        "LpPool", version, kernel_shape=[3], auto_pad="SAME_UPPER", strides=[2]
+    )
+    with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)

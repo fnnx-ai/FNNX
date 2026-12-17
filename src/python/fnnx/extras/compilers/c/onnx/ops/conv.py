@@ -62,6 +62,7 @@ from fnnx.extras.compilers.c.onnx.ops.window import (
     resolve_pads,
     spatial_attribute,
     spatial_extents,
+    verify_spatial_schema,
 )
 
 # The geometry every walk of a sliding window takes, in the order `Geometry.arguments` fills
@@ -892,6 +893,8 @@ class _Deformation:
 
 
 def _deform_conv(context: NodeContext) -> NodeEmission:
+    if context.since_version == 19:
+        verify_spatial_schema(context)
     source = context.require_input(0)
     weights = context.require_input(1)
     offsets = context.require_input(2)
@@ -1263,5 +1266,5 @@ register_kernel("", "Conv", _LEGACY_VERSIONS, _legacy_conv)
 register_kernel("", "ConvTranspose", _LEGACY_VERSIONS, _legacy_conv)
 register_kernel("", "Conv", _VERSIONS, _conv)
 register_kernel("", "ConvTranspose", _VERSIONS, _conv_transpose)
-register_kernel("", "DeformConv", _VERSIONS, _deform_conv)
+register_kernel("", "DeformConv", (19, 22), _deform_conv)
 register_kernel("", "Col2Im", _COL2IM_VERSIONS, _col2im)
