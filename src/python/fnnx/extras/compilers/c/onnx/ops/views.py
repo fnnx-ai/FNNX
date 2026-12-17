@@ -48,6 +48,7 @@ from fnnx.extras.compilers.c.onnx.ops.shape_checks import (
     reject_if,
     relabel_check,
 )
+from fnnx.extras.compilers.c.onnx.ops.window import verify_spatial_schema
 
 # Reshape moved `shape` to an input at 5 and gained `allowzero` at 14; Squeeze and Unsqueeze
 # moved `axes` to an input at 13; Flatten, Transpose and Concat kept their attributes
@@ -73,7 +74,8 @@ _SLICE_OPERAND_VERSIONS = (10, 11, 13)
 _TILE_VERSIONS = (6, 13)
 
 # SpaceToDepth-28 adds CRD order, the inverse of DepthToSpace in that mode.
-_BLOCK_VERSIONS = (13, 28)
+_DEPTH_TO_SPACE_VERSIONS = (1, 11, 13, 28)
+_SPACE_TO_DEPTH_VERSIONS = (1, 13, 28)
 
 _COPY_TEMPLATE = Template("""\
 static void $name(
@@ -680,6 +682,10 @@ def _block_mode(context: NodeContext) -> str:
 
 
 def _image(context: NodeContext) -> tuple[int, int, int, int]:
+    if context.since_version < 13 or (
+        context.node.op_type == "SpaceToDepth" and context.since_version < 28
+    ):
+        verify_spatial_schema(context)
     source = context.require_input(0)
     if len(source.shape) != 4:
         raise CompileError(
@@ -721,5 +727,5 @@ register_kernel(
 )
 register_kernel("", "Expand", _EXPAND_VERSIONS, _expand)
 register_kernel("", "Tile", _TILE_VERSIONS, _tile)
-register_kernel("", "DepthToSpace", _BLOCK_VERSIONS, _depth_to_space)
-register_kernel("", "SpaceToDepth", _BLOCK_VERSIONS, _space_to_depth)
+register_kernel("", "DepthToSpace", _DEPTH_TO_SPACE_VERSIONS, _depth_to_space)
+register_kernel("", "SpaceToDepth", _SPACE_TO_DEPTH_VERSIONS, _space_to_depth)

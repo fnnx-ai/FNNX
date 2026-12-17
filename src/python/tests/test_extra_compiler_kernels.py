@@ -3898,52 +3898,102 @@ def test_a_block_shuffle_without_a_blocksize_is_rejected(tmp_path):
         compile_onnx(model, tmp_path)
 
 
+@requires_c_compiler
 @pytest.mark.parametrize(
-    ("op_type", "opset", "nearest"),
+    "opset,mode", [(16, None), (16, "bicubic"), (20, "linear"), (20, "cubic")]
+)
+def test_legacy_grid_sample_uses_original_spelling(
+    tmp_path: Path, opset: int, mode: str | None
+) -> None:
+    x = np.arange(40, dtype=np.float32).reshape(1, 2, 4, 5)
+    grid = np.array([[[[0, 0], [0.4, 0]]]], dtype=np.float32)
+    model = _grid_sample_model(
+        x.shape, grid.shape, **({} if mode is None else {"mode": mode})
+    )
+    model.opset_import[0].version = opset
+    result = compile_onnx(model, tmp_path).load().run(x=x, g=grid)["y"]
+    np.testing.assert_allclose(result, [[[[9.5, 10.5]], [[29.5, 30.5]]]], rtol=1e-6)
+
+
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [10, 16])
+def test_legacy_roi_align_coordinate_origin(tmp_path: Path, opset: int) -> None:
+    x = np.arange(20, dtype=np.float32).reshape(1, 1, 4, 5)
+    model = _roi_model(
+        "RoiAlign", x.shape, 1, output_height=2, output_width=2, sampling_ratio=1
+    )
+    model.opset_import[0].version = opset
+    result = (
+        compile_onnx(model, tmp_path)
+        .load()
+        .run(
+            x=x,
+            rois=np.array([[0, 0, 4, 3]], np.float32),
+            batch_indices=np.array([0], np.int64),
+        )["y"]
+    )
+    expected = np.array([[[[4.75, 6.75], [12.25, 14.25]]]])
+    # Moving both coordinates back by half a pixel subtracts half a row and half a column.
+    np.testing.assert_array_equal(result, expected if opset == 10 else expected - 3)
+
+
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [1, 21])
+def test_legacy_max_roi_pool_includes_both_endpoints(
+    tmp_path: Path, opset: int
+) -> None:
+    x = np.arange(20, dtype=np.float32).reshape(1, 1, 4, 5)
+    model = _roi_model("MaxRoiPool", x.shape, 1, pooled_shape=[2, 2])
+    model.opset_import[0].version = opset
+    result = (
+        compile_onnx(model, tmp_path)
+        .load()
+        .run(x=x, rois=np.array([[0, 0, 0, 4, 3]], np.float32))["y"]
+    )
+    np.testing.assert_array_equal(result, [[[[7, 9], [17, 19]]]])
+
+
+@requires_c_compiler
+@pytest.mark.parametrize("opset", [1, 11])
+def test_legacy_block_shuffles_preserve_channel_order(
+    tmp_path: Path, opset: int
+) -> None:
+    image = np.arange(48, dtype=np.float32).reshape(1, 2, 4, 6)
+    packed = np.concatenate(
+        [image[:, :, i::2, j::2] for i in range(2) for j in range(2)], axis=1
+    )
+    for op, x, expected in [
+        ("DepthToSpace", packed, image),
+        ("SpaceToDepth", image, packed),
+    ]:
+        model = _block_model(op, x.shape, blocksize=2)
+        model.opset_import[0].version = opset
+        result = compile_onnx(model, tmp_path / op).load().run(x=x)["y"]
+        np.testing.assert_array_equal(result, expected)
+
+
+@pytest.mark.parametrize(
+    "opset,model",
     [
-        ("GridSample", 16, 22),
-        ("GridSample", 20, 22),
-        ("RoiAlign", 10, 22),
-        ("RoiAlign", 16, 22),
-        ("MaxRoiPool", 21, 22),
-        ("DepthToSpace", 11, 13),
-        ("SpaceToDepth", 1, 13),
+        (16, _grid_sample_model((1, 1, 4), (1, 3, 1))),
+        (16, _grid_sample_model((1, 1, 4, 5), (1, 3, 3, 2), mode="linear")),
+        (20, _grid_sample_model((1, 1, 4, 5), (1, 3, 3, 2), mode="bicubic")),
+        (
+            10,
+            _roi_model(
+                "RoiAlign", (1, 1, 4, 5), 1, coordinate_transformation_mode="half_pixel"
+            ),
+        ),
+        (1, _block_model("DepthToSpace", (1, 8, 2, 3), blocksize=2, mode="CRD")),
+        (13, _block_model("SpaceToDepth", (1, 2, 4, 6), blocksize=2, mode="CRD")),
     ],
 )
-def test_a_sampler_below_its_supported_revision_names_the_nearest_version(
-    tmp_path, op_type, opset, nearest
-):
-    """None of the older revisions has an oracle — the reference evaluator applies today's
-    implementation to them and the backend corpus tests none of them — so no kernel claims
-    them, and dispatch says so rather than serving the current walk under an older name."""
-    models = {
-        "GridSample": lambda: _grid_sample_model(
-            (1, 2, 4, 5), (1, 3, 3, 2), name="node"
-        ),
-        "RoiAlign": lambda: _roi_model(
-            "RoiAlign", (1, 2, 4, 5), 2, name="node", output_height=2, output_width=2
-        ),
-        "MaxRoiPool": lambda: _roi_model(
-            "MaxRoiPool", (1, 2, 4, 5), 2, name="node", pooled_shape=[2, 2]
-        ),
-        "DepthToSpace": lambda: _block_model(
-            "DepthToSpace", (1, 8, 2, 3), name="node", blocksize=2
-        ),
-        "SpaceToDepth": lambda: _block_model(
-            "SpaceToDepth", (1, 2, 6, 4), name="node", blocksize=2
-        ),
-    }
-    model = models[op_type]()
-    del model.opset_import[:]
-    model.opset_import.append(helper.make_opsetid("", opset))
-
-    with pytest.raises(CompileError) as error:
+def test_legacy_samplers_reject_later_options(
+    tmp_path: Path, opset: int, model: ModelProto
+) -> None:
+    model.opset_import[0].version = opset
+    with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
-
-    message = str(error.value)
-    assert "`node`" in message
-    assert f"opset version {opset}" in message
-    assert f"Nearest supported version: {nearest}" in message
 
 
 # --------------------------------------------------------------------------------------
