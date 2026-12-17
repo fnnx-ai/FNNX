@@ -11,7 +11,8 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # The pinned Playwright release does not support newer Ubuntu images.
+    runs-on: ubuntu-24.04
     if: |
       github.event_name == 'pull_request' ||
       github.event_name == 'workflow_dispatch' ||
