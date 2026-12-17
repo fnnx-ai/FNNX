@@ -400,6 +400,10 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
         # and overflow log(exp(x) + 1) even for finite inputs.
         if node.op_type in {"Celu", "Elu", "Selu", "Softplus"}:
             return True
+        # The reference evaluator can silently execute a reverse recurrence
+        # as forward, or ignore clipping and per-batch lengths.
+        if node.op_type in {"RNN", "GRU", "LSTM"}:
+            return True
         # Loop termination may depend on the body even for constant operands.
         # A tensor sequence must retain its item boundaries even when every
         # element has the same shape and numpy could stack it as one tensor.
