@@ -43,6 +43,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents, math_suffix
 from fnnx.extras.compilers.c.onnx.ops.casts import integer_range, integer_result
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # Independent outputs share one left value. Keep the reduction in index order
@@ -136,10 +137,12 @@ _FRACTIONAL_STORE = Template("""\
 
 # Numpy-style broadcasting of C arrived at opset 7; 9 and 13 widened the types, and 11 made
 # C optional, which the kernel already handles.
-_GEMM_VERSIONS = (6, 7, 9, 11, 13)
+_GEMM_VERSIONS = (1, 6, 7, 9, 11, 13)
 
 
 def _gemm(context: NodeContext) -> NodeEmission:
+    if context.since_version < 7:
+        validate_legacy_math(context)
     left = context.require_input(0)
     right = context.require_input(1)
     bias = context.optional_input(2)
@@ -159,17 +162,17 @@ def _gemm(context: NodeContext) -> NodeEmission:
     verify_shape(context, result, (rows, columns))
     left_strides = _oriented_strides(left, transpose_left)
     right_strides = _oriented_strides(right, transpose_right)
-    if context.since_version == 6 and not context.int_attribute("broadcast"):
+    if context.since_version < 7 and not context.int_attribute("broadcast"):
         if bias is None or bias.shape != (rows, columns):
             raise CompileError(
                 f"Node `{context.label}`: Gemm bias shape differs with broadcasting disabled."
             )
     bias_strides: tuple[int, ...]
-    if bias is None or beta == 0.0:
+    if bias is None or (beta == 0.0 and context.since_version >= 7):
         # The reference drops C whenever beta is zero, so `0 * inf` never reaches the sum.
         bias_expr, bias_strides = "NULL", (0, 0)
     else:
-        bias_expr = bias.expr
+        bias_expr = bias.expr if beta != 0.0 else "NULL"
         bias_strides = broadcast_strides(
             bias, (rows, columns), node_label=context.label
         )
@@ -392,6 +395,8 @@ def matrix_product(
 
 
 def _matmul(context: NodeContext) -> NodeEmission:
+    if context.since_version == 1:
+        validate_legacy_math(context)
     left = context.require_input(0)
     right = context.require_input(1)
     result = context.require_output(0)

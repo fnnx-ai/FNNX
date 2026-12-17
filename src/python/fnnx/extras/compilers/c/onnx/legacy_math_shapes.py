@@ -5,11 +5,26 @@ from collections import defaultdict
 from onnx import ModelProto, ValueInfoProto
 
 from fnnx.extras.compilers.c.onnx.loader import normalize_domain
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import LEGACY_UNARY
 from fnnx.extras.compilers.c.onnx.shapes import (
     _resolve_alias,
     static_shape,
     tensor_types,
 )
+
+
+_RECURRENT = {"RNN", "GRU", "LSTM"}
+_EARLY = LEGACY_UNARY | {
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Sum",
+    "Mean",
+    "Min",
+    "Max",
+    "Gemm",
+}
 
 
 def infer_legacy_math_shapes(model: ModelProto) -> bool:
@@ -20,12 +35,11 @@ def infer_legacy_math_shapes(model: ModelProto) -> bool:
     if not 1 <= version < 22:
         return False
     graph = model.graph
+    candidates = _RECURRENT | _EARLY if version < 6 else _RECURRENT
     nodes = [
         n
         for n in graph.node
-        if n.op_type in {"RNN", "GRU", "LSTM"}
-        and not normalize_domain(n.domain)
-        and len(n.input) >= 3
+        if n.op_type in candidates and not normalize_domain(n.domain) and n.input
     ]
     if not nodes:
         return False
@@ -37,18 +51,33 @@ def infer_legacy_math_shapes(model: ModelProto) -> bool:
     for node in nodes:
         x = types.get(node.input[0])
         source = static_shape(x)
-        r = static_shape(types.get(node.input[2]))
-        if x is None or source is None or len(source) != 3 or r is None or len(r) != 3:
+        if x is None or source is None:
             continue
-        steps, batch, _ = source
-        directions, _, hidden = r
-        if any(a.name == "layout" and a.i == 1 for a in node.attribute):
-            batch, steps, _ = source
-            y = (batch, steps, directions, hidden)
-            state = (batch, directions, hidden)
-        else:
-            y = (steps, directions, batch, hidden)
-            state = (directions, batch, hidden)
+        y = state = source
+        if node.op_type in _RECURRENT:
+            r = static_shape(types.get(node.input[2])) if len(node.input) > 2 else None
+            if len(source) != 3 or r is None or len(r) != 3:
+                continue
+            directions, _, hidden = r
+            if any(a.name == "layout" and a.i == 1 for a in node.attribute):
+                batch, steps, _ = source
+                y = (batch, steps, directions, hidden)
+                state = (batch, directions, hidden)
+            else:
+                steps, batch, _ = source
+                y = (steps, directions, batch, hidden)
+                state = (directions, batch, hidden)
+        elif node.op_type == "Gemm":
+            right = (
+                static_shape(types.get(node.input[1])) if len(node.input) > 1 else None
+            )
+            if len(source) != 2 or right is None or len(right) != 2:
+                continue
+            transposed = {a.name for a in node.attribute if a.i}
+            y = (
+                source[int("transA" in transposed)],
+                right[int("transB" not in transposed)],
+            )
         for i, name in enumerate(node.output):
             if not name:
                 continue

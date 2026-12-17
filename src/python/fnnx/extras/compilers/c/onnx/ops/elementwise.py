@@ -37,17 +37,21 @@ from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     pointwise,
 )
 from fnnx.extras.compilers.c.onnx.ops.casts import integer_range, integer_result
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import (
+    right_operand,
+    validate_legacy_math,
+)
 from fnnx.extras.compilers.c.onnx.ops.seeded import seeded_dropout
 
 # Numpy-style multidirectional broadcasting arrived at opset 7; 13 and 14 only widened the
 # type constraints.
-_ARITHMETIC_VERSIONS = (6, 7, 13, 14)
+_ARITHMETIC_VERSIONS = (1, 6, 7, 13, 14)
 _ARITHMETIC_OPERATORS = {"Add": "+", "Sub": "-", "Mul": "*", "Div": "/"}
 
 # The variadic families took equal shapes until opset 8 introduced broadcasting; the later
 # revisions widened types. Sum and Mean were never defined for the integer families.
-_EXTREMUM_VERSIONS = (6, 8, 12, 13)
-_ACCUMULATE_VERSIONS = (6, 8, 13)
+_EXTREMUM_VERSIONS = (1, 6, 8, 12, 13)
+_ACCUMULATE_VERSIONS = (1, 6, 8, 13)
 
 # Pow-7 introduced broadcasting, 12 let the exponent carry its own type, and 13 and 15 only
 # widened the type constraints.
@@ -60,14 +64,13 @@ _IDENTITY_VERSIONS = (1, 13, 14, 16, 19, 21, 23, 24, 25)
 # training_mode inputs; 13 and 22 only changed which element types are allowed. The kernel
 # takes the mask's element type from the graph, so the same code serves all of them.
 _DROPOUT_VERSIONS = (1, 6, 7, 10, 12, 13, 22)
-# Clip-6 carries its bounds as attributes and 11 moved them into optional inputs; 12 and 13
-# widened the types.
-_CLIP_ATTRIBUTE_VERSIONS = (6,)
+# Clip-1 and Clip-6 carry bounds as attributes. Revision 11 moved them into optional
+# inputs and 12 and 13 widened the types.
+_CLIP_ATTRIBUTE_VERSIONS = (1, 6)
 _CLIP_INPUT_VERSIONS = (11, 12, 13)
 
 # Ops with one operand whose result is a libm call or a short expression over it, each with
-# the schema revisions the formula covers. The legacy revision 1 of the older ones carried a
-# `consumed_inputs` attribute and is left unregistered.
+# the schema revisions the formula covers.
 _UNARY_MATH: dict[str, tuple[tuple[int, ...], str]] = {
     "Acos": ((7, 22), "acos$f(x0)"),
     "Acosh": ((9, 22), "acosh$f(x0)"),
@@ -75,27 +78,27 @@ _UNARY_MATH: dict[str, tuple[tuple[int, ...], str]] = {
     "Asinh": ((9, 22), "asinh$f(x0)"),
     "Atan": ((7, 22), "atan$f(x0)"),
     "Atanh": ((9, 22), "atanh$f(x0)"),
-    "Ceil": ((6, 13), "ceil$f(x0)"),
+    "Ceil": ((1, 6, 13), "ceil$f(x0)"),
     "Cos": ((7, 22), "cos$f(x0)"),
     "Cosh": ((9, 22), "cosh$f(x0)"),
     "Erf": ((9, 13), "erf$f(x0)"),
-    "Exp": ((6, 13), "exp$f(x0)"),
-    "Floor": ((6, 13), "floor$f(x0)"),
-    "Log": ((6, 13), "log$f(x0)"),
-    "Reciprocal": ((6, 13), "$one / x0"),
+    "Exp": ((1, 6, 13), "exp$f(x0)"),
+    "Floor": ((1, 6, 13), "floor$f(x0)"),
+    "Log": ((1, 6, 13), "log$f(x0)"),
+    "Reciprocal": ((1, 6, 13), "$one / x0"),
     # ONNX rounds halves to even, which `rint` does under C's default rounding mode.
     "Round": ((11, 22), "rint$f(x0)"),
     "Sin": ((7, 22), "sin$f(x0)"),
     "Sinh": ((9, 22), "sinh$f(x0)"),
-    "Sqrt": ((6, 13), "sqrt$f(x0)"),
+    "Sqrt": ((1, 6, 13), "sqrt$f(x0)"),
     "Tan": ((7, 22), "tan$f(x0)"),
-    "Tanh": ((6, 13), "tanh$f(x0)"),
+    "Tanh": ((1, 6, 13), "tanh$f(x0)"),
 }
 
 # Abs, Neg and Sign serve the integer families as well, where the sign has to be read off a
 # comparison rather than from libm.
 _SIGN_VERSIONS = (9, 13)
-_ABS_VERSIONS = _NEG_VERSIONS = (6, 13)
+_ABS_VERSIONS = _NEG_VERSIONS = (1, 6, 13)
 
 _FLOORED_MOD_TEMPLATE = Template("""\
 static $element $name($element left, $element right)
@@ -162,30 +165,9 @@ _UNSIGNED_COUNTERPARTS: dict[int, int] = {
 }
 
 
-def _right_operand(context: NodeContext) -> TensorRef:
-    right = context.require_input(1)
-    if context.since_version >= 7:
-        return right
-    left = context.require_input(0)
-    if left.shape != context.require_output(0).shape:
-        raise CompileError(
-            f"Node `{context.label}`: legacy broadcasting must preserve the left shape."
-        )
-    if not context.int_attribute("broadcast"):
-        if left.shape != right.shape:
-            raise CompileError(
-                f"Node `{context.label}`: unequal shapes with broadcasting disabled."
-            )
-        return right
-    # Legacy axis alignment can leave trailing dimensions to repeat over.
-    spare = len(left.shape) - len(right.shape)
-    axis = int(context.attribute("axis", spare))
-    if not 0 <= axis <= spare:
-        raise CompileError(f"Node `{context.label}`: invalid broadcast axis {axis}.")
-    return replace(right, shape=right.shape + (1,) * (spare - axis))
-
-
 def _variadic_operands(context: NodeContext) -> tuple[TensorRef, ...]:
+    if context.since_version < 8:
+        validate_legacy_math(context)
     operands = tuple(context.require_input(i) for i in range(len(context.inputs)))
     if context.since_version < 8 and any(
         x.shape != context.require_output(0).shape for x in operands
@@ -215,7 +197,7 @@ def _arithmetic(context: NodeContext, *, operator: str) -> NodeEmission:
     return elementwise(
         context,
         expression=expression,
-        operands=(context.require_input(0), _right_operand(context)),
+        operands=(context.require_input(0), right_operand(context)),
         result=result,
         helpers=helpers,
         checks=checks,
@@ -319,7 +301,7 @@ def _mod(context: NodeContext) -> NodeEmission:
 def _pow(context: NodeContext) -> NodeEmission:
     """Pow, whose exponent carries an element type of its own from opset 12 on."""
     base = context.require_input(0)
-    exponent = _right_operand(context)
+    exponent = right_operand(context)
     result = context.require_output(0)
     helpers: list[CFunction] = []
     checks: tuple[str, ...] = ()

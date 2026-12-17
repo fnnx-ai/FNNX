@@ -15,6 +15,7 @@ from string import Template
 
 from onnx import TensorProto
 
+from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.dtypes import (
     BINARY_FORMATS,
     FLOAT_TYPES,
@@ -30,6 +31,10 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     NodeEmission,
     TensorRef,
     broadcast_strides,
+)
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import (
+    LEGACY_UNARY,
+    validate_legacy_math,
 )
 from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
@@ -215,6 +220,10 @@ def pointwise(
 ) -> NodeEmission:
     """A kernel for a one-operand op, whose formula is `template` over the local `x0`."""
     result = context.require_output(0)
+    if context.since_version == 1 and context.node.op_type in LEGACY_UNARY:
+        validate_legacy_math(context)
+        if context.require_input(0).shape != result.shape:
+            raise CompileError(f"Node `{context.label}` cannot change shape.")
     return elementwise(
         context,
         expression=expand(

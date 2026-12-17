@@ -15,20 +15,19 @@ from fnnx.extras.compilers.c.onnx.kernels import (
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import elementwise, expand, pointwise
 from fnnx.extras.compilers.c.onnx.ops.casts import signed_integer
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import right_operand
 
-# Predicates over two operands, with the schema revisions each expression covers. Revision 1
-# of the older ones carried the legacy broadcast attributes and is left unregistered; the
-# revisions listed after the first only widened the type constraints. And, Or and Xor take
+# Revision 1 predicates share Add's limited right-side broadcast. And, Or and Xor take
 # boolean operands, whose emitted bytes are 0 or 1, so `!=` is exclusive-or on them.
 _BINARY_PREDICATES: dict[str, tuple[tuple[int, ...], str]] = {
-    "And": ((7,), "x0 && x1"),
-    "Equal": ((7, 11, 13, 19), "x0 == x1"),
-    "Greater": ((7, 9, 13), "x0 > x1"),
+    "And": ((1, 7), "x0 && x1"),
+    "Equal": ((1, 7, 11, 13, 19), "x0 == x1"),
+    "Greater": ((1, 7, 9, 13), "x0 > x1"),
     "GreaterOrEqual": ((12, 16), "x0 >= x1"),
-    "Less": ((7, 9, 13), "x0 < x1"),
+    "Less": ((1, 7, 9, 13), "x0 < x1"),
     "LessOrEqual": ((12, 16), "x0 <= x1"),
-    "Or": ((7,), "x0 || x1"),
-    "Xor": ((7,), "x0 != x1"),
+    "Or": ((1, 7), "x0 || x1"),
+    "Xor": ((1, 7), "x0 != x1"),
 }
 
 _NOT_VERSIONS = (1,)
@@ -71,7 +70,7 @@ def _binary(context: NodeContext, *, expression: str) -> NodeEmission:
     return elementwise(
         context,
         expression=expand(f"($element)({expression})", result.elem_type),
-        operands=(context.require_input(0), context.require_input(1)),
+        operands=(context.require_input(0), right_operand(context)),
         result=result,
     )
 
