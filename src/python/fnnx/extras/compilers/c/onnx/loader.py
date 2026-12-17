@@ -107,6 +107,10 @@ def load_model(
             f"({onnx.__version__}) supports (at most {onnx.IR_VERSION}); "
             "upgrade `onnx` to compile this model."
         )
+    if model.ir_version in (1, 2):
+        from fnnx.extras.compilers.c.onnx.legacy_pool_shapes import normalize_pool_pads
+
+        normalize_pool_pads(model)
     # IR 1 and 2 predate required imports. ONNX assigns these models opset 1.
     if model.ir_version in (1, 2) and not model.opset_import:
         model.opset_import.add(domain=STANDARD_DOMAIN, version=1)

@@ -469,17 +469,19 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
     _drop_shapeless_value_info(model.graph)
     _resolve_constant_outputs(model.graph)
     _infer_ml_types(model.graph)
+    from fnnx.extras.compilers.c.onnx.legacy_math_shapes import infer_legacy_math_shapes
+    from fnnx.extras.compilers.c.onnx.legacy_pool_shapes import infer_legacy_pool_shapes
+    from fnnx.extras.compilers.c.onnx.legacy_view_shapes import infer_legacy_view_shapes
+
+    infer_legacy_pool_shapes(model)
     inferred = _run_inference(model, strict=strict)
     opset = next(
         (o.version for o in model.opset_import if not normalize_domain(o.domain)), 0
     )
-    from fnnx.extras.compilers.c.onnx.legacy_math_shapes import infer_legacy_math_shapes
-
-    from fnnx.extras.compilers.c.onnx.legacy_pool_shapes import infer_legacy_pool_shapes
-
     while (
         infer_legacy_math_shapes(inferred)
         or infer_legacy_pool_shapes(inferred)
+        or (0 < opset < 6 and infer_legacy_view_shapes(inferred))
         or (0 < opset < 6 and _infer_initial_unary_shapes(inferred.graph))
         or (0 < opset < 10 and _infer_dropout_masks(inferred.graph))
         or _fill_underived_shapes(inferred.graph)
