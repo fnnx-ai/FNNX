@@ -9,6 +9,7 @@ what an expanded artifact must produce comes from `onnx.reference.ReferenceEvalu
 from __future__ import annotations
 
 import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -40,10 +41,6 @@ from fnnx.extras.compilers.c.onnx.loader import LoadedModel, resolve_opsets  # n
 # ONNX defines it by a function body, and that body — one `HardSigmoid` and one `Mul` — is
 # made of ops this compiler does serve.
 HARD_SWISH_OPSET = 22
-# `Bernoulli` at 22 is the other side of it: a body built on `RandomUniformLike`, which
-# draws at random and can never be compiled into a static artifact — so it stays the
-# fallback's failing case however far kernel coverage grows.
-BERNOULLI_OPSET = 22
 # `Clip`'s body is context-dependent, which is what the specialization tests need; dispatch
 # never reaches it, since a native kernel serves the op.
 CLIP_OPSET = 13
@@ -185,21 +182,24 @@ def test_a_kernel_the_registry_cannot_vouch_for_falls_through_to_the_body(
     assert "function body of `Relu`" in str(error.value)
 
 
-def test_an_op_with_neither_a_kernel_nor_a_body_is_rejected(tmp_path):
-    """`RandomUniform` draws rather than computes, which is off the v1 supported surface."""
+def test_an_op_with_neither_a_kernel_nor_a_body_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(KERNELS, "select", lambda domain, op_type, version: None)
     model = _model(
-        helper.make_node("RandomUniform", [], ["y"], name="draw", shape=[2, 3]),
-        [],
+        helper.make_node("Mul", ["a", "b"], ["y"], name="product"),
+        [
+            _tensor("a", TensorProto.FLOAT, [2, 3]),
+            _tensor("b", TensorProto.FLOAT, [2, 3]),
+        ],
         [helper.make_empty_tensor_value_info("y")],
         opset=14,
     )
-
     with pytest.raises(CompileError) as error:
         compile_onnx(model, tmp_path)
-
     message = str(error.value)
-    assert "`draw`" in message
-    assert "`RandomUniform`" in message
+    assert "`product`" in message
+    assert "`Mul`" in message
     assert "ai.onnx" in message
     assert "14" in message
 
@@ -232,22 +232,24 @@ def test_a_version_no_kernel_and_no_body_covers_keeps_the_dispatch_guidance(tmp_
     assert not output_dir.exists()
 
 
-def test_an_op_whose_body_needs_a_missing_kernel_is_rejected(tmp_path):
+def test_an_op_whose_body_needs_a_missing_kernel_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The error names the model's own node and the primitive the body ran aground on."""
-    model = _model(
-        helper.make_node("Bernoulli", ["x"], ["y"], name="draw"),
-        [_tensor("x", TensorProto.FLOAT, [2, 3])],
-        [helper.make_empty_tensor_value_info("y")],
-        opset=BERNOULLI_OPSET,
+    select = KERNELS.select
+    monkeypatch.setattr(
+        KERNELS,
+        "select",
+        lambda domain, op_type, version: (
+            None if op_type == "Mul" else select(domain, op_type, version)
+        ),
     )
-
     with pytest.raises(CompileError) as error:
-        compile_onnx(model, tmp_path)
-
+        compile_onnx(_hard_swish(), tmp_path)
     message = str(error.value)
-    assert "`draw`" in message
-    assert "`Bernoulli`" in message
-    assert "`RandomUniformLike`" in message
+    assert "`swish`" in message
+    assert "`HardSwish`" in message
+    assert "`Mul`" in message
 
 
 @requires_c_compiler

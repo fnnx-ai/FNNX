@@ -28,11 +28,11 @@ def test_native_kernel_coverage() -> None:
     # A missing registration must not silently turn a numerical check into a
     # successful rejection or remove it from parametrization altogether.
     standard = (
-        (86, 86, 86, 86, 86, 86, 92, 93, 111, 125)
-        + (136, 141, 141, 142, 142, 143, 147, 153, 154, 160)
-        + (160, 160, 163, 164, 164, 166, 167, 167)
+        (90, 90, 90, 90, 90, 90, 97, 98, 116, 130)
+        + (141, 146, 146, 147, 148, 149, 153, 159, 160, 166)
+        + (166, 166, 169, 170, 170, 172, 173, 173)
     )
-    for domain, minimums in (("", standard), (ML_DOMAIN, (14, 14, 14, 14, 15))):
+    for domain, minimums in (("", standard), (ML_DOMAIN, (17, 17, 17, 17, 18))):
         for opset, minimum in enumerate(minimums, start=1):
             if not domain and opset not in STANDARD_OPSETS:
                 continue
@@ -178,6 +178,10 @@ def test_kernel_at_model_opset(
     if domain == ML_DOMAIN and name == "LabelEncoder" and opset < 4:
         _check_legacy_labels(opset, tmp_path)
         return
+    if domain == ML_DOMAIN and name in {"DictVectorizer", "CastMap"}:
+        representative = next(case for case in sweep.MAP_CASES if case.op_type == name)
+        sweep.check_map(representative, opset, tmp_path)
+        return
     case = _representative(schema, opset)
     # Old evaluators differ in NMS operands, sorting, inverse-index shapes
     # and Lp pooling result types. RegexFullMatch may require re2.
@@ -191,7 +195,9 @@ def test_kernel_at_model_opset(
         "TopK",
         "Unique",
     }
-    if not legacy_oracle and sweep.evaluator_is_version_faithful(domain, name, opset):
+    if sweep.SWEEP[domain, name].oracle is sweep._sample_outputs or (
+        not legacy_oracle and sweep.evaluator_is_version_faithful(domain, name, opset)
+    ):
         sweep._assert_matches(case, *sweep._execute(case, tmp_path))
     else:
         _check_with_runtime(case, schema.since_version, tmp_path)

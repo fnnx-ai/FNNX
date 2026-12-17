@@ -1,9 +1,7 @@
-"""Differential sweep: every registered kernel against the ONNX reference evaluator.
+"""Differential sweep of registered kernels.
 
-The backend corpus is example-based. It does not cover every attribute combination, every
-dtype a schema allows, or the numerical edges, so this suite generates single-node models
-systematically and takes every expected value from `onnx.reference.ReferenceEvaluator` --
-the executable form of the spec. Nothing here decides what an op should compute.
+Tensor cases use the ONNX reference evaluator or an explicit alternate oracle.
+Sampling uses controlled caller draws. Map cases check packing order directly.
 
 **Oracle validity.** The evaluator carries a versioned implementation class only for the
 revisions whose semantics it distinguishes; to every other opset it silently applies the
@@ -194,8 +192,8 @@ class Sweep:
     `equivalent_model` builds what the oracle is run on instead, for an op ONNX defines as
     equal to another one and implements either nowhere or not faithfully; the expected values
     still come from the oracle, on the model ONNX's own specification says computes the same
-    thing. `oracle` replaces the reference evaluator itself, for the one op ONNX ships no
-    reference implementation for at all -- see the MaxRoiPool entry, which is the only user.
+    thing. `oracle` replaces the reference evaluator where ONNX provides no implementation
+    or controlled draws need a mathematical oracle.
     """
 
     kind: Kind
@@ -6070,7 +6068,115 @@ def _optimizer_variants(op: str) -> tuple[Variant, ...]:
     return tuple(variants)
 
 
+def _category_model_for_runtime(case: Case) -> ModelProto:
+    # Without a standard import Runtime assumes the newest installed opset,
+    # even though this graph uses only the ML domain.
+    model = _importing_standard_ops(_model(case))
+    model.ir_version = helper.find_min_ir_version_for(model.opset_import)
+    return model
+
+
+# A controlled draw makes the mapping testable without fixing a PRNG algorithm.
+_SAMPLE = 0.375
+
+
+def _sample_outputs(model: ModelProto, feeds: Mapping[str, Any]) -> list[Any]:
+    (node,) = model.graph.node
+    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    if node.op_type == "Bernoulli":
+        x = feeds["in0"]
+        return [(x > _SAMPLE).astype(x.dtype)]
+    if node.op_type == "Multinomial":
+        weights = np.exp(feeds["in0"].astype(np.float64))
+        cdf = weights.cumsum(axis=1) / weights.sum(axis=1, keepdims=True)
+        choices = (cdf <= _SAMPLE).sum(axis=1, keepdims=True, dtype=np.int64)
+        return [np.repeat(choices, attrs["sample_size"], axis=1)]
+    shape = attrs["shape"] if "shape" in attrs else feeds["in0"].shape
+    if node.op_type.startswith("RandomNormal"):
+        assert attrs["scale"] == 0
+        value = attrs["mean"]
+    else:
+        value = attrs["low"] + _SAMPLE * (attrs["high"] - attrs["low"])
+    return [np.full(shape, value, dtype=numpy_dtype_name(attrs["dtype"]))]
+
+
+def _random_sweep(distribution: str, like: bool) -> Sweep:
+    params: dict[str, Any] = (
+        {"mean": -2.5, "scale": 0.0}
+        if distribution == "Normal"
+        else {"low": -1.0, "high": 3.0}
+    )
+    shape = (4, 8)
+    if like:
+        params["dtype"] = TensorProto.FLOAT
+    else:
+        params["shape"] = shape
+    return Sweep(
+        Kind.POINTWISE,
+        (Variant("controlled", (shape,) if like else (), params),),
+        oracle=_sample_outputs,
+    )
+
+
 SWEEP: dict[tuple[str, str], Sweep] = {
+    (ML_DOMAIN, "CategoryMapper"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant(
+                "to_strings",
+                ((2, 2),),
+                {
+                    "cats_int64s": [5, -3],
+                    "cats_strings": ["red", "blue"],
+                    "default_string": "other",
+                },
+                values={0: (5, -3, 10, 5)},
+                elem_types=(TensorProto.INT64,),
+            ),
+            Variant(
+                "to_numbers",
+                ((2, 2),),
+                {
+                    "cats_int64s": [5, -3],
+                    "cats_strings": ["red", "blue"],
+                    "default_int64": 42,
+                },
+                values={0: ("blue", "red", "unknown", "blue")},
+                elem_types=(TensorProto.STRING,),
+            ),
+        ),
+        storage_types=frozenset({TensorProto.STRING}),
+        equivalent_model=_category_model_for_runtime,
+        oracle=_onnxruntime_outputs,
+    ),
+    **{
+        ("", f"Random{distribution}{suffix}"): _random_sweep(distribution, bool(suffix))
+        for distribution in ("Uniform", "Normal")
+        for suffix in ("", "Like")
+    },
+    ("", "Bernoulli"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant(
+                "threshold", ((2, 3),), values={0: (0.0, 0.25, 0.375, 0.5, 0.875, 1.0)}
+            ),
+        ),
+        oracle=_sample_outputs,
+    ),
+    ("", "Multinomial"): Sweep(
+        Kind.POINTWISE,
+        (
+            Variant(
+                "rows",
+                ((3, 4),),
+                {"sample_size": 3, "dtype": TensorProto.INT64},
+                values={
+                    0: (0.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, -2.0, 0.0, 0.0, 2.0)
+                },
+            ),
+        ),
+        oracle=_sample_outputs,
+    ),
     **{
         ("ai.onnx.preview.training", op): Sweep(
             Kind.POINTWISE, _optimizer_variants(op), type_operand=2
@@ -6767,6 +6873,104 @@ SWEEP: dict[tuple[str, str], Sweep] = {
 }
 
 
+# The tensor sweep assumes every operand has a shape. Map operands instead
+# exercise a vocabulary order or an integer packing rule, with an absent key.
+class MapCase(NamedTuple):
+    op_type: str
+    key: int
+    value: int
+    output: int
+    form: str = ""
+
+    @property
+    def id(self) -> str:
+        types = "-".join(
+            numpy_dtype_name(t) for t in (self.key, self.value, self.output)
+        )
+        return f"{self.op_type}-{types}-{self.form or 'vocabulary'}"
+
+
+MAP_CASES = (
+    *(
+        MapCase("DictVectorizer", key, value, value)
+        for key in (TensorProto.INT64, TensorProto.STRING)
+        for value in (
+            TensorProto.INT64,
+            TensorProto.STRING,
+            TensorProto.FLOAT,
+            TensorProto.DOUBLE,
+        )
+        if key != value
+    ),
+    *(
+        MapCase("CastMap", TensorProto.INT64, value, output, form)
+        for form in ("DENSE", "SPARSE")
+        for value, output in (
+            (TensorProto.FLOAT, TensorProto.FLOAT),
+            (TensorProto.FLOAT, TensorProto.INT64),
+            (TensorProto.STRING, TensorProto.STRING),
+        )
+    ),
+)
+
+
+def check_map(case: MapCase, version: int, directory: Path) -> None:
+    keys: tuple[str | int, ...] = (
+        ("b", "a", "z") if case.key == TensorProto.STRING else (3, 0, 1)
+    )
+    first, second, absent = keys
+    entries: tuple[str | int | float, ...]
+    if case.value == TensorProto.STRING:
+        entries = ("red", "blue", "")
+    elif case.value == TensorProto.INT64:
+        entries = (2**53 + 1, -3, 0)
+    else:
+        entries = (2.5, -3.25, 0.0)
+    x, y, zero = entries
+    attrs: dict[str, Any]
+    if case.op_type == "DictVectorizer":
+        vocabulary = (
+            "string_vocabulary"
+            if case.key == TensorProto.STRING
+            else "int64_vocabulary"
+        )
+        attrs = {vocabulary: [second, absent, first]}
+        expected = [y, zero, x]
+    else:
+        attrs = {
+            "map_form": case.form,
+            "cast_to": "TO_" + TensorProto.DataType.Name(case.output),
+        }
+        expected = [y, x]
+        if case.form == "SPARSE":
+            attrs["max_map"] = 5
+            expected = [y, zero, zero, x, zero]
+    spec = helper.make_map_type_proto(
+        case.key, helper.make_tensor_type_proto(case.value, [])
+    )
+    graph = helper.make_graph(
+        [helper.make_node(case.op_type, ["X"], ["Y"], domain=ML_DOMAIN, **attrs)],
+        "map",
+        [helper.make_value_info("X", spec)],
+        [helper.make_tensor_value_info("Y", case.output, [1, len(expected)])],
+    )
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid(ML_DOMAIN, version)]
+    )
+    onnx.checker.check_model(model)
+    compiled = compile_onnx(model, directory).load()
+    actual = compiled.run({"X": {first: x, second: y}})["Y"]
+    np.testing.assert_array_equal(
+        actual, np.asarray([expected], dtype=numpy_dtype_name(case.output)), strict=True
+    )
+
+
+@pytest.mark.parametrize("case", MAP_CASES, ids=lambda case: case.id)
+def test_map_kernel_matches_packing_order(case: MapCase, tmp_path: Path) -> None:
+    assert tuple(KERNELS.registered_versions(ML_DOMAIN, case.op_type)) == (1,)
+    check_map(case, 1, tmp_path)
+
+
 @dataclass(frozen=True)
 class Case:
     """One generated model: an op at one revision, one element type, one variant."""
@@ -6806,7 +7010,9 @@ class Case:
 
 
 def _faithful_revisions(domain: str, op_type: str) -> tuple[int, ...]:
-    """Registered revisions of the op the reference evaluator is a valid oracle for."""
+    """Registered revisions the selected oracle can verify."""
+    if SWEEP[domain, op_type].oracle is _sample_outputs:
+        return tuple(KERNELS.registered_versions(domain, op_type))
     return tuple(
         version
         for version in KERNELS.registered_versions(domain, op_type)
@@ -6860,7 +7066,7 @@ def _swept_element_types(schema: OpSchema, sweep: Sweep) -> tuple[int, ...]:
 
 
 def _allowed_type_strings(schema: OpSchema, operand: int) -> frozenset[str]:
-    type_str = schema.inputs[operand].type_str
+    type_str = (schema.inputs or schema.outputs)[operand].type_str
     for constraint in schema.type_constraints:
         if constraint.type_param_str == type_str:
             return frozenset(constraint.allowed_type_strs)
@@ -6908,6 +7114,8 @@ def _model(case: Case) -> ModelProto:
         names.pop()
     results = [f"out{index}" for index in range(case.variant.outputs)]
     attrs = dict(case.variant.attributes)
+    if case.op_type in {"RandomNormal", "RandomUniform"}:
+        attrs["dtype"] = case.elem_type
     if case.op_type == "Cast" and case.version < 6:
         attrs["to"] = TensorProto.DataType.Name(attrs["to"])
     node = helper.make_node(
@@ -7094,7 +7302,12 @@ def _execute(case: Case, directory: Path) -> tuple[list[Any], list[Any]]:
             if sweep.oracle is None
             else sweep.oracle(oracle, feeds)
         )
-    outputs = compile_onnx(model, directory).load().run(feeds)
+    compiled = compile_onnx(model, directory).load()
+    outputs = (
+        compiled.run(feeds, rng=lambda seed, index: _SAMPLE)
+        if sweep.oracle is _sample_outputs
+        else compiled.run(feeds)
+    )
     return [outputs[entry.name] for entry in model.graph.output], expected
 
 
@@ -7318,6 +7531,7 @@ def _elem_type(dtype: str) -> int:
 def test_every_registered_op_is_swept_here():
     """Half the acceptance rule: a kernel with no differential coverage is not implemented."""
     covered = {(case.domain, case.op_type) for case in _cases()}
+    covered.update((ML_DOMAIN, case.op_type) for case in MAP_CASES)
     missing = [
         f"`{op_type}` (domain `{display_domain(domain)}`)"
         for domain, op_type in KERNELS.registered_ops()
@@ -7489,7 +7703,7 @@ def test_the_ops_resting_on_the_sweep_alone_are_spelled_out():
 
     The second list is where the ONNX-ML preprocessing ops, the two legacy tree ensembles and
     the four support-vector and linear predictors sit, alongside `GlobalLpPool` and
-    `MaxRoiPool`: the corpus carries a node test for three of the fifteen ONNX-ML ops this
+    `MaxRoiPool`: the corpus carries a node test for three of the ONNX-ML ops this
     compiler serves and none at all for the rest, which is the thinness their own targeted
     tests make up for. `GlobalLpPool` and `MaxRoiPool` are the two ops ONNX ships neither a
     node test nor a reference implementation for, and their sweeps above are the whole of what
@@ -7498,11 +7712,22 @@ def test_the_ops_resting_on_the_sweep_alone_are_spelled_out():
     """
     exercised, ledgered_only, mentioned = _corpus_op_types()
 
-    assert set(KERNELS.registered_ops()) & ledgered_only == {("", "ImageDecoder")}
+    assert set(KERNELS.registered_ops()) & ledgered_only == {
+        ("", "ImageDecoder"),
+        ("", "Bernoulli"),
+        ("", "RandomUniformLike"),
+    }
     assert (ML_DOMAIN, "LabelEncoder") in exercised
     assert sorted(set(KERNELS.registered_ops()) - mentioned) == [
         ("", "GlobalLpPool"),
         ("", "MaxRoiPool"),
+        ("", "Multinomial"),
+        ("", "RandomNormal"),
+        ("", "RandomNormalLike"),
+        ("", "RandomUniform"),
+        (ML_DOMAIN, "CastMap"),
+        (ML_DOMAIN, "CategoryMapper"),
+        (ML_DOMAIN, "DictVectorizer"),
         (ML_DOMAIN, "FeatureVectorizer"),
         (ML_DOMAIN, "Imputer"),
         (ML_DOMAIN, "LinearClassifier"),

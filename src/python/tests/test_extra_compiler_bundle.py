@@ -774,8 +774,8 @@ def test_manifest_dynamic_attributes_do_not_gate_compilation(tmp_path):
         ),
         pytest.param(
             _manifest_tensor("x") | {"dtype": "Array[string]"},
-            "element type `string`.*does not support",
-            id="runtime-strings",
+            "is declared .*but the node it is wired to takes",
+            id="mismatched-string-input",
         ),
         pytest.param(
             _manifest_tensor("x") | {"dtype": "Array[complex64]"},
@@ -832,7 +832,7 @@ def test_a_dimension_written_as_minus_one_is_rejected(tmp_path):
 
 def test_a_node_spec_dtype_the_compiler_cannot_hold_is_rejected(tmp_path):
     nodes = _diamond_nodes()
-    nodes[1].input_specs = (_spec(["batch", 3], dtype="string"),)
+    nodes[1].input_specs = (_spec(["batch", 3], dtype="complex64"),)
     bundle = _write_bundle(
         tmp_path / "strings.fnnx",
         nodes,
@@ -841,7 +841,7 @@ def test_a_node_spec_dtype_the_compiler_cannot_hold_is_rejected(tmp_path):
     )
 
     with pytest.raises(
-        CompileError, match="Op instance `left` input 0 has element type `string`"
+        CompileError, match="Op instance `left` input 0 has element type `complex64`"
     ):
         compile_bundle(bundle, tmp_path / "out")
 

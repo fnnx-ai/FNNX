@@ -643,7 +643,7 @@ class ConstantFoldingTest(unittest.TestCase):
         self.assertEqual([entry.name for entry in prepared.model.graph.value_info], [])
 
     def test_random_draws_are_never_folded(self):
-        """A draw is not a constant; baking one in would compile an unsupported op wrongly."""
+        """A draw must be sampled afresh on each invocation."""
         for op_type, model in _random_op_models().items():
             with self.subTest(op_type=op_type):
                 prepared = _prepare(model)
@@ -651,7 +651,7 @@ class ConstantFoldingTest(unittest.TestCase):
                 self.assertEqual(_op_types(prepared), [op_type])
 
     def test_a_random_draw_inside_a_branch_blocks_folding(self):
-        """Folding the enclosing `If` would bake the draw in; it is refused instead."""
+        """A fixed predicate permits inlining, but the selected draw must remain."""
         original = _model(
             [
                 helper.make_node(
@@ -669,12 +669,8 @@ class ConstantFoldingTest(unittest.TestCase):
             opset=MAX_OPSET,
         )
 
-        with self.assertRaises(CompileError) as ctx:
-            _prepare(original)
-
-        message = str(ctx.exception)
-        self.assertIn("branch", message)
-        self.assertIn("control flow", message)
+        prepared = _prepare(original)
+        self.assertEqual(_op_types(prepared), ["RandomNormal", "Identity"])
 
     def test_a_random_op_does_not_make_preparing_non_deterministic(self):
         loaded = loader.load_model(_random_op_models()["RandomNormal"])

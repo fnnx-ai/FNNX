@@ -14,8 +14,12 @@ from fnnx.extras.compilers.c.onnx.dtypes import (
     is_supported,
     supports_storage,
 )
-from fnnx.extras.compilers.c.onnx.folding import NONDETERMINISTIC_OPS
-from fnnx.extras.compilers.c.onnx.loader import display_domain, normalize_domain
+from fnnx.extras.compilers.c.onnx.folding import outer_scope_names
+from fnnx.extras.compilers.c.onnx.loader import (
+    ML_DOMAIN,
+    display_domain,
+    normalize_domain,
+)
 from fnnx.extras.compilers.c.onnx.shapes import (
     graph_label,
     runtime_shape_operand,
@@ -52,6 +56,9 @@ def verify_static(model: ModelProto, views: Container[str] = ()) -> None:
         if entry.name in views:
             continue
         value = types.get(entry.name)
+        if value is not None and value.HasField("map_type"):
+            _verify_map_input(graph, entry.name, value)
+            continue
         if value is not None and value.HasField("optional_type"):
             if any(out.name == entry.name for out in graph.output):
                 raise CompileError(
@@ -76,6 +83,39 @@ def verify_static(model: ModelProto, views: Container[str] = ()) -> None:
                 types.get(name),
                 f"output {index} of node `{_node_label(node)}`",
             )
+
+
+def _verify_map_input(graph: GraphProto, name: str, value: TypeProto) -> None:
+    mapping = value.map_type
+    scalar = mapping.value_type
+    if (
+        mapping.key_type not in (TensorProto.INT64, TensorProto.STRING)
+        or not scalar.HasField("tensor_type")
+        or scalar.tensor_type.shape.dim
+        or scalar.tensor_type.elem_type
+        not in (
+            TensorProto.INT64,
+            TensorProto.STRING,
+            TensorProto.FLOAT,
+            TensorProto.DOUBLE,
+        )
+    ):
+        raise CompileError(
+            f"Map input `{name}` needs int64 or string keys and scalar values."
+        )
+    for node in graph.node:
+        if name in outer_scope_names(node) or (
+            name in node.input
+            and (
+                node.domain != ML_DOMAIN
+                or node.op_type not in {"CastMap", "DictVectorizer"}
+            )
+        ):
+            raise CompileError(
+                f"Map input `{name}` cannot be used by `{node.op_type}`."
+            )
+    if any(entry.name == name for entry in graph.output):
+        raise CompileError(f"Map input `{name}` cannot be a graph output.")
 
 
 def _verify_node(
@@ -125,9 +165,7 @@ def _verify_node(
             or len(node.attribute) != 2
             or set(branches) != {"then_branch", "else_branch"}
             or any(
-                branch.input
-                or len(branch.output) != len(node.output)
-                or any(n.op_type in NONDETERMINISTIC_OPS for n in branch.node)
+                branch.input or len(branch.output) != len(node.output)
                 for branch in branches.values()
             )
             or not node.output
@@ -138,7 +176,7 @@ def _verify_node(
         ):
             raise CompileError(
                 f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
-                "op `If`, which requires a single boolean and deterministic branches "
+                "op `If`, which requires a single boolean and branches "
                 "with matching fixed tensor outputs."
             )
         return
@@ -151,7 +189,6 @@ def _verify_node(
             or len(bodies) != 1
             or len(bodies[0].input) != len(inputs)
             or len(bodies[0].output) != len(node.output)
-            or any(n.op_type in NONDETERMINISTIC_OPS for n in bodies[0].node)
             or any(
                 static_shape(types.get(name)) is None
                 for name in (*inputs, *node.output)
@@ -159,7 +196,7 @@ def _verify_node(
         ):
             raise CompileError(
                 f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
-                "op `Scan`, which requires a deterministic body with fixed tensor layouts "
+                "op `Scan`, which requires a body with fixed tensor layouts "
                 "and no variable sequence lengths."
             )
         return
@@ -174,7 +211,6 @@ def _verify_node(
             or node.attribute[0].name != "body"
             or len(node.attribute[0].g.input) != len(node.input)
             or len(node.attribute[0].g.output) != len(node.output) + 1
-            or any(n.op_type in NONDETERMINISTIC_OPS for n in node.attribute[0].g.node)
             or any(
                 name not in views and static_shape(types.get(name)) is None
                 for name in node.output
@@ -182,7 +218,7 @@ def _verify_node(
         ):
             raise CompileError(
                 f"Graph `{graph_label(graph)}`: node `{_node_label(node)}` uses control flow "
-                "op `Loop`, which requires a deterministic body, fixed state shapes "
+                "op `Loop`, which requires fixed state shapes "
                 "and statically sized scan outputs."
             )
         return

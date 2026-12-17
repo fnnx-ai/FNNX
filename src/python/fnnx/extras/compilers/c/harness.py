@@ -36,6 +36,7 @@ if find_spec("numpy") is None:
 
 import numpy  # noqa: E402
 
+from fnnx.extras.compilers.c.map_view import pack_map  # noqa: E402
 from fnnx.extras.compilers.c.sequence_view import (
     SequenceBuffer,
     SequencePart,
@@ -95,6 +96,36 @@ def load_compiled(
         raise
     weakref.finalize(model, _discard, build_dir)
     return model
+
+
+_Uniform = ctypes.CFUNCTYPE(
+    ctypes.c_double, ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t
+)
+
+
+class _Rng(ctypes.Structure):
+    _fields_ = [("state", ctypes.c_void_p), ("uniform", _Uniform)]
+
+
+def _bind_rng(
+    draw: Callable[[float | None, int], float] | None, errors: list[BaseException]
+) -> _Rng:
+    if not callable(draw):
+        raise HarnessError(
+            "Sampling requires a caller-provided rng(seed, index) callback."
+        )
+
+    def uniform(
+        state: int | None, seed: ctypes._Pointer[ctypes.c_float], index: int
+    ) -> float:
+        try:
+            return float(draw(seed[0] if seed else None, index))
+        except BaseException as exc:
+            # Exceptions cannot cross the ctypes callback boundary. NaN stops the kernel.
+            errors.append(exc)
+            return math.nan
+
+    return _Rng(None, _Uniform(uniform))
 
 
 @dataclass(frozen=True)
@@ -212,6 +243,7 @@ class TensorSpec:
     sequence_axis: int | None = None
     sequence_keepdims: bool = True
     sequence_length_count: int | None = None
+    map_key: numpy.dtype | None = None
 
     @property
     def length_count(self) -> int:
@@ -308,9 +340,14 @@ class CompiledModel:
         Inputs may be passed as a mapping — tensor names need not be Python identifiers —
         or as keyword arguments, and are validated against the compiled shapes and dtypes
         before the C entrypoint is called. `dims` gives the size of each runtime dimension
-        for this call; one left out is read off the inputs that scale with it.
+        for this call. One left out is read off the inputs that scale with it.
+
+        Sampling graphs require an `rng(seed, index)` keyword callback returning
+        a uniform draw in [0, 1). The optional ONNX seed is None when absent.
+        The draw index restarts for each operator invocation. Pass a tensor
+        named `rng` in the input mapping when supplying this callback.
         """
-        return self._entry.run(_merge_inputs(inputs, named), dims or {})
+        return self._entry.run(inputs, named, dims or {})
 
     def run_node(
         self,
@@ -328,7 +365,7 @@ class CompiledModel:
                 f"The compiled artifact exposes no entrypoint for node `{node_id}`; "
                 f"it exposes: {available}."
             )
-        return entry.run(_merge_inputs(inputs, named), dims or {})
+        return entry.run(inputs, named, dims or {})
 
     @property
     def _library(self) -> ctypes.CDLL:
@@ -338,8 +375,10 @@ class CompiledModel:
         symbol = description["symbol"]
         inputs = _tensor_specs(description["inputs"])
         outputs = _tensor_specs(description["outputs"])
+        requires_rng = description.get("requires_rng", False)
         pointers = (
             len(inputs)
+            + int(requires_rng)
             + len(outputs)
             + sum(spec.length_count > 0 for spec in outputs)
             + sum(spec.string_buffer for spec in outputs)
@@ -356,7 +395,14 @@ class CompiledModel:
                 f"symbol `{symbol}`, which the compile report names as an entrypoint."
             ) from None
         return _Entrypoint(
-            label, symbol, inputs, outputs, function, self._dims, self._workspace
+            label,
+            symbol,
+            inputs,
+            outputs,
+            function,
+            self._dims,
+            self._workspace,
+            requires_rng,
         )
 
 
@@ -371,8 +417,17 @@ class _Entrypoint:
     call: Callable[..., int]
     dims: tuple[RuntimeDimSpec, ...] = ()
     workspace: _Workspace | None = None
+    requires_rng: bool = False
 
-    def run(self, values: Mapping[str, Any], dims: Mapping[str, int]) -> dict[str, Any]:
+    def run(
+        self,
+        inputs: Mapping[str, Any] | None,
+        named: dict[str, Any],
+        dims: Mapping[str, int],
+    ) -> dict[str, Any]:
+        errors: list[BaseException] = []
+        rng = _bind_rng(named.pop("rng", None), errors) if self.requires_rng else None
+        values = _merge_inputs(inputs, named)
         self._check_names(values)
         sizes = self._resolve_dims(values, dims)
         owners: list[Any] = []
@@ -394,9 +449,17 @@ class _Entrypoint:
             *[None if buffer is None else buffer.ctypes.data for buffer in buffers],
             *[ctypes.byref(length) for length in lengths.values()],
             *[ctypes.byref(item) for item in storage],
+            *((ctypes.byref(rng),) if rng is not None else ()),
             *workspace,
         )
-        status = self.call(*parameters, _copy_views=True)
+
+        def invoke() -> int:
+            status = self.call(*parameters, _copy_views=True)
+            if errors:
+                raise errors[0]
+            return status
+
+        status = invoke()
         if storage:
             if status != 0:
                 raise HarnessError(
@@ -407,12 +470,12 @@ class _Entrypoint:
                 owners.append(payload)
                 item.data = ctypes.addressof(payload)
                 item.capacity = item.required
-            status = self.call(*parameters, _copy_views=True)
+            status = invoke()
         mapped = [spec for spec in self.outputs if spec.sequence_buffer]
         if not status and mapped:
             for spec in mapped:
                 size_sequence(results[spec.name], spec.dtype, owners)
-            status = self.call(*parameters, _copy_views=True)
+            status = invoke()
         if status != 0:
             raise HarnessError(
                 f"{self.label}: `{self.symbol}` returned status {status}."
@@ -523,6 +586,8 @@ class _Entrypoint:
     ) -> numpy.ndarray | None:
         if spec.nullable and value is None:
             return None
+        if spec.map_key is not None:
+            return pack_map(value, spec.map_key, spec.dtype, owners)
         if spec.sequence_parts is not None:
             return pack_sequence(
                 spec.name,
@@ -613,6 +678,9 @@ def _tensor_specs(
         TensorSpec(
             name=description["name"],
             dtype=_numpy_dtype(description["dtype"]),
+            map_key=_numpy_dtype(description["map_key"])
+            if "map_key" in description
+            else None,
             shape=tuple(description["shape"]),
             axes=_axes(description.get("runtime_shape")),
             length_axis=description.get("length_axis"),

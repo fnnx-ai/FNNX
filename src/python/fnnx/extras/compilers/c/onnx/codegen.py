@@ -80,6 +80,7 @@ class IOTensor:
     string_buffer: str | None = None
     string_buffer_source: str | None = None
     view: SequenceViewSpec | None = None
+    map_key: int | None = None
 
     @property
     def length_count(self) -> int:
@@ -91,6 +92,8 @@ class IOTensor:
 
     @property
     def storage_type(self) -> str:
+        if self.map_key is not None:
+            return "fnnx_map_view"
         if self.view is None:
             return c_type(self.elem_type)
         if self.view.needs_storage:
@@ -155,6 +158,7 @@ class NodeEntry:
     outputs: tuple[IOTensor, ...]
     body: tuple[str, ...]
     body_owners: tuple[str, ...] = ()
+    requires_rng: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,6 +212,7 @@ class Program:
     inplace_pairs: tuple[tuple[str, str], ...] = ()
     pins: tuple[PinnedRange, ...] = ()
     storage_aliases: tuple[tuple[str, str], ...] = ()
+    requires_rng: bool = False
 
     @property
     def index_counts(self) -> dict[str, int]:
@@ -332,6 +337,7 @@ class _ProgramBuilder:
     buffer_uses: list[tuple[str, ...]] = field(default_factory=list, init=False)
     inplace_pairs: list[tuple[str, str]] = field(default_factory=list, init=False)
     pins: list[PinnedRange] = field(default_factory=list, init=False)
+    requires_rng: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         graph = self.prepared.model.graph
@@ -433,6 +439,7 @@ class _ProgramBuilder:
             inplace_pairs=tuple(self.inplace_pairs),
             pins=tuple(self.pins),
             default_item_count=self.default_item_count,
+            requires_rng=self.requires_rng,
         )
 
     def _plan_string_buffers(self) -> None:
@@ -1129,6 +1136,7 @@ class _ProgramBuilder:
             runtime_shapes=bool(self.runtime_dims),
         )
         emission = spec.generator(context)
+        self.requires_rng |= emission.requires_rng
         self.prechecks.extend(emission.prechecks)
         for function in emission.functions:
             self._add_function(function)
@@ -1331,6 +1339,9 @@ class _ProgramBuilder:
             string_parts=self.string_parts.get(name, 1) if self.depth == 0 else 1,
             uniform=name in self.prepared.scalar_weights,
             private_weight=slot.private_weight,
+            map_key=value.map_type.key_type
+            if value and value.HasField("map_type")
+            else None,
         )
 
     def _write_ref(self, name: str) -> TensorRef | None:
@@ -1503,6 +1514,9 @@ class _ProgramBuilder:
             string_buffer=string_buffer,
             string_buffer_source=self.buffer_sources.get(name),
             view=self.prepared.views.get(name),
+            map_key=self.types[name].map_type.key_type
+            if self.types[name].HasField("map_type")
+            else None,
         )
 
     def _storage_symbol(self, kind: str, name: str) -> str:
@@ -1515,6 +1529,8 @@ class _ProgramBuilder:
             view = self.prepared.views[name]
             return view.dtype, (view.parts or 1,)
         type_proto = self.types.get(name)
+        if type_proto is not None and type_proto.HasField("map_type"):
+            return type_proto.map_type.value_type.tensor_type.elem_type, ()
         if type_proto is not None and type_proto.HasField("optional_type"):
             type_proto = type_proto.optional_type.elem_type
         shape = static_shape(type_proto)

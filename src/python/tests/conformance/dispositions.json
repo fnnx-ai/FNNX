@@ -46,9 +46,7 @@
       "disposition": "native-kernel"
     },
     "Bernoulli": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a Bernoulli distribution, so its result is not a function of its inputs; folding one would bake a single draw into the artifact and compiling one would need a generator the artifact does not carry."
+      "disposition": "native-kernel"
     },
     "BitCast": {
       "disposition": "native-kernel"
@@ -103,9 +101,8 @@
       "disposition": "native-kernel"
     },
     "ConcatFromSequence": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "Internal sequences with statically known items lower to tensor concatenation, including insertion of a new axis for stacking."
     },
     "Constant": {
       "disposition": "folding-or-graph-pass",
@@ -340,9 +337,7 @@
       "disposition": "native-kernel"
     },
     "Multinomial": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws a categorical sample per row, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "Neg": {
       "disposition": "native-kernel"
@@ -402,24 +397,16 @@
       "disposition": "native-kernel"
     },
     "RandomNormal": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a normal distribution, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "RandomNormalLike": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a normal distribution, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "RandomUniform": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a uniform distribution, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "RandomUniformLike": {
-      "disposition": "unsupported",
-      "reason": "random-op",
-      "note": "Draws from a uniform distribution, so its result is not a function of its inputs."
+      "disposition": "native-kernel"
     },
     "Range": {
       "disposition": "native-kernel"
@@ -513,9 +500,8 @@
       "note": "A zero-item result or initial append-only sequence has a fixed descriptor and no payload."
     },
     "SequenceErase": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Produces a sequence, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "folding-or-graph-pass",
+      "note": "An internal sequence with known items can drop an element at a fixed valid index before lowering its consumers."
     },
     "SequenceInsert": {
       "disposition": "folding-or-graph-pass",
@@ -651,19 +637,13 @@
       "disposition": "native-kernel"
     },
     "CastMap": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a map, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "native-kernel"
     },
     "CategoryMapper": {
-      "disposition": "unsupported",
-      "reason": "runtime-strings",
-      "note": "Maps integer categories to string ones and back, so one side of it is a run-time string tensor whichever direction a node runs in."
+      "disposition": "native-kernel"
     },
     "DictVectorizer": {
-      "disposition": "unsupported",
-      "reason": "non-tensor-io",
-      "note": "Reads a map, which is not a tensor and has no buffer the entrypoint contract can hand a caller."
+      "disposition": "native-kernel"
     },
     "FeatureVectorizer": {
       "disposition": "native-kernel"

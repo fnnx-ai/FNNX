@@ -77,6 +77,8 @@ def sanitize_identifier(name: str, *, fallback: str) -> str:
         # for the implementation at file scope.
         cleaned = f"v_{cleaned}"
     if cleaned in C_KEYWORDS or cleaned in {
+        "fnnx_rng",
+        "fnnx_map_view",
         "fnnx_string_view",
         "fnnx_string_buffer",
         "fnnx_string_bytes_bound",
@@ -115,6 +117,7 @@ class UniqueNames:
 
 def reserve_workspace(names: UniqueNames, prefix: str) -> None:
     names.assign("workspace", fallback="workspace")
+    names.assign("rng", fallback="rng")
     for suffix in (
         "workspace_t",
         "workspace_bytes",

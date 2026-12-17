@@ -455,12 +455,16 @@ def _one_hot_encoder(context: NodeContext) -> NodeEmission:
     )
 
 
-def _label_encoder(context: NodeContext) -> NodeEmission:
+def _lookup(context: NodeContext) -> NodeEmission:
     """Each element looked up in the key list and replaced by its mapped value."""
     source = context.require_input(0)
     result = context.require_output(0)
     verify_shape(context, result, source.shape)
-    keys, values, fallback = _label_pairs(context, source, result)
+    keys, values, fallback = (
+        _category_pairs(context, source, result)
+        if context.node.op_type == "CategoryMapper"
+        else _label_pairs(context, source, result)
+    )
     element = c_type(source.elem_type)
     key = element
     read = f"const {element} value = in[index];"
@@ -482,6 +486,9 @@ def _label_encoder(context: NodeContext) -> NodeEmission:
         result=c_type(result.elem_type),
         match=match,
     )
+    # All returned string views, including a miss, must outlive the call.
+    if isinstance(fallback, bytes):
+        values = np.append(values, np.array([fallback], dtype=object))
     key_data, key_symbol = constant_data(context, "keys", keys)
     value_data, value_symbol = constant_data(context, "values", values)
     call = call_kernel(
@@ -493,7 +500,9 @@ def _label_encoder(context: NodeContext) -> NodeEmission:
             value_symbol,
             f"{result.elem_count}u",
             f"{len(keys)}u",
-            scalar_literal(fallback, result.elem_type),
+            f"{value_symbol}[{len(keys)}u]"
+            if isinstance(fallback, bytes)
+            else scalar_literal(fallback, result.elem_type),
         ],
     )
     return NodeEmission(
@@ -622,13 +631,11 @@ def _vectorizer_layout(
     return layouts[0][0], tuple(count for _, count in layouts)
 
 
-def _check_legacy_labels(
-    context: NodeContext, source: TensorRef, result: TensorRef
-) -> None:
-    label = f"Node `{context.label}`: LabelEncoder-{context.since_version}"
+def _mapping_attributes(context: NodeContext) -> set[str]:
+    label = f"Node `{context.label}`: {context.node.op_type}-{context.since_version}"
     if len(context.inputs) != 1 or len(context.outputs) != 1:
         raise CompileError(f"{label} requires one input and one output.")
-    schema = defs.get_schema("LabelEncoder", context.since_version, ML_DOMAIN)
+    schema = defs.get_schema(context.node.op_type, context.since_version, ML_DOMAIN)
     names: set[str] = set()
     for attr in context.node.attribute:
         declared = schema.attributes.get(attr.name)
@@ -637,6 +644,40 @@ def _check_legacy_labels(
                 f"{label} has an invalid or repeated attribute `{attr.name}`."
             )
         names.add(attr.name)
+    return names
+
+
+def _category_pairs(
+    context: NodeContext, source: TensorRef, result: TensorRef
+) -> tuple[np.ndarray, np.ndarray, int | bytes]:
+    names = _mapping_attributes(context)
+    to_strings = source.elem_type == TensorProto.INT64
+    default = "default_string" if to_strings else "default_int64"
+    if (
+        source.elem_type not in (TensorProto.INT64, TensorProto.STRING)
+        or result.elem_type != (TensorProto.STRING if to_strings else TensorProto.INT64)
+        or names != {"cats_int64s", "cats_strings", default}
+    ):
+        raise CompileError(
+            f"Node `{context.label}`: CategoryMapper requires both category lists, "
+            "opposite STRING and INT64 types, and exactly the output type's default."
+        )
+    integers = np.array(context.attribute("cats_int64s", []), dtype=np.int64)
+    strings = np.array(context.attribute("cats_strings", []), dtype=object)
+    if len(integers) != len(strings):
+        raise CompileError(
+            f"Node `{context.label}`: CategoryMapper category list lengths differ."
+        )
+    if to_strings:
+        return integers, strings, context.attribute(default, b"")
+    return strings, integers, context.int_attribute(default)
+
+
+def _check_legacy_labels(
+    context: NodeContext, source: TensorRef, result: TensorRef
+) -> None:
+    names = _mapping_attributes(context)
+    label = f"Node `{context.label}`: LabelEncoder-{context.since_version}"
     if context.since_version == 1:
         if (
             source.elem_type != TensorProto.STRING
@@ -797,7 +838,8 @@ register_kernel(ML_DOMAIN, "Normalizer", _INITIAL_VERSIONS, _normalizer)
 register_kernel(ML_DOMAIN, "Imputer", _INITIAL_VERSIONS, _imputer)
 register_kernel(ML_DOMAIN, "Binarizer", _INITIAL_VERSIONS, _binarizer)
 register_kernel(ML_DOMAIN, "OneHotEncoder", _INITIAL_VERSIONS, _one_hot_encoder)
-register_kernel(ML_DOMAIN, "LabelEncoder", _LABEL_ENCODER_VERSIONS, _label_encoder)
+register_kernel(ML_DOMAIN, "LabelEncoder", _LABEL_ENCODER_VERSIONS, _lookup)
+register_kernel(ML_DOMAIN, "CategoryMapper", _INITIAL_VERSIONS, _lookup)
 register_kernel(
     ML_DOMAIN, "ArrayFeatureExtractor", _INITIAL_VERSIONS, _array_feature_extractor
 )

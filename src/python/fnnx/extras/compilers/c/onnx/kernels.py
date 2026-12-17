@@ -36,6 +36,7 @@ class TensorRef:
     uniform: bool = False
     # The sole reader may replace this initializer with a different layout.
     private_weight: bool = False
+    map_key: int | None = None
 
     @property
     def elem_count(self) -> int:
@@ -184,6 +185,7 @@ class NodeEmission:
     prechecks: tuple[str, ...] = ()
     # Exact input/output aliases the kernel permits if the input dies at this call.
     inplace_pairs: tuple[tuple[str, str], ...] = ()
+    requires_rng: bool = False
 
 
 KernelGenerator = Callable[[NodeContext], NodeEmission]

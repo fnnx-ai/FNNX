@@ -197,3 +197,14 @@ def test_probe_refuses_empty_success_set(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="No passing cases"):
         history.report({"1.24.0": pin}, tmp_path, tmp_path, probe=True)
     assert "failures" not in pin
+
+
+def test_sampling_replay_has_independent_reproducible_streams() -> None:
+    first = replay._ReplayRng()
+    second = replay._ReplayRng()
+    draws = [first(None, i) for i in range(3)]
+    assert draws == [second(None, i) for i in range(3)]
+    seeded = [first(-2.5, i) for i in range(3)]
+    assert seeded == [first(-2.5, i) for i in range(3)]
+    assert seeded != draws
+    assert all(0 <= draw < 1 for draw in seeded)

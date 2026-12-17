@@ -1,6 +1,7 @@
 import tarfile
 import io
 from typing import Any, Type, Callable
+from fnnx.onnx_map import map_dtype, map_schema, parse_map_dtype
 from fnnx.ops.onnx import SUPPORTED_OPSET_DOMAINS
 from fnnx.variants.pyfunc import PyFunc
 import json
@@ -372,7 +373,7 @@ def _read_onnx_model(model_path: str) -> _OnnxModelInfo:
             onnx_ir_version=model.ir_version,
         ),
         inputs=[
-            _graph_value(value, onnx.TensorProto)
+            _graph_value(value, onnx.TensorProto, map_input=True)
             for value in model.graph.input
             if value.name not in initializers
         ],
@@ -430,8 +431,25 @@ def _external_data_locations(model: Any, model_dir: str) -> list[str]:
     return locations
 
 
-def _graph_value(value: Any, tensor_proto: Any) -> _GraphValue:
+def _graph_value(
+    value: Any, tensor_proto: Any, *, map_input: bool = False
+) -> _GraphValue:
     kind = value.type.WhichOneof("value")
+    if map_input and kind == "map_type":
+        mapping = value.type.map_type
+        scalar = mapping.value_type.tensor_type
+        if mapping.value_type.HasField("tensor_type") and not scalar.shape.dim:
+            names = {
+                tensor_proto.STRING: "string",
+                tensor_proto.INT64: "int64",
+                tensor_proto.FLOAT: "float32",
+                tensor_proto.DOUBLE: "float64",
+            }
+            key = names.get(mapping.key_type, "")
+            item = names.get(scalar.elem_type, "")
+            dtype = map_dtype(key, item)
+            if dtype is not None:
+                return _GraphValue(value.name, f"map({key}, {item})", dtype, [1])
     if kind != "tensor_type":
         return _GraphValue(value.name, str(kind), None, None)
     tensor_type = value.type.tensor_type
@@ -499,6 +517,18 @@ class OnnxBuilder(BaseBuilder):
         self._model_path = model_path
         self._model = _read_onnx_model(model_path)
 
+    def add_map_input(self, name: str) -> None:
+        """Bind the next graph input as one object with parallel keys and values."""
+        position = len(self._inputs)
+        if position >= len(self._model.inputs):
+            raise ValueError(f"No remaining ONNX graph input for `{name}`")
+        dtype = self._model.inputs[position].dtype
+        if dtype is None or parse_map_dtype(dtype) is None:
+            raise ValueError(
+                f"Graph input {position} is not a supported scalar ONNX map"
+            )
+        self.add_input(NDJSON(name=name, content_type="NDJSON", dtype=dtype, shape=[1]))
+
     def add_input(self, input_spec: NDJSON | JSON) -> None:
         if isinstance(input_spec, NDJSON) and input_spec.name in (
             self._model.initializer_inputs
@@ -509,6 +539,15 @@ class OnnxBuilder(BaseBuilder):
                 f"{[value.name for value in self._model.inputs]}"
             )
         self._check_binding(input_spec, "input", self._inputs, self._model.inputs)
+        mapping = parse_map_dtype(input_spec.dtype)
+        if mapping is not None:
+            if not isinstance(input_spec, NDJSON) or input_spec.shape != [1]:
+                raise ValueError("An ONNX map input must have shape [1]")
+            name = input_spec.dtype[12:-1]
+            schema = map_schema(*mapping)
+            if name in self._extra_dtypes and self._extra_dtypes[name] != schema:
+                raise ValueError(f"Conflicting dtype definition for `{name}`")
+            self.define_dtype(name, schema)
         super().add_input(input_spec)
 
     def add_output(self, output_spec: NDJSON | JSON) -> None:

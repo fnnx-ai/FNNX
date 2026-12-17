@@ -49,7 +49,6 @@ from onnx.reference import ReferenceEvaluator  # noqa: E402
 
 from fnnx.extras.compilers.c import compile_onnx  # noqa: E402
 from fnnx.extras.compilers.c.errors import CompileError  # noqa: E402
-from fnnx.extras.compilers.c.onnx.folding import NONDETERMINISTIC_OPS  # noqa: E402
 from fnnx.extras.compilers.c.onnx.kernels import KERNELS  # noqa: E402
 from fnnx.extras.compilers.c.onnx.loader import (  # noqa: E402
     ML_DOMAIN,
@@ -86,26 +85,24 @@ DISPOSITIONS = (
     "unsupported",
 )
 
-# The ledger categories that cannot be a reason an *op* is unsupported. Two describe a test
-# rather than an op: a corpus test is out of scope because of the domain it imports and
-# dtype-limited because of the tensors it carries, neither of which is a property of an op the
-# supported domains define. The third, `op-not-implemented`, is the milestone category the
-# kernel tasks drive down, and admitting it here would reopen as a *disposition* the very
-# "not implemented yet" excuse the closed category set exists to refuse: a straggler is to be
-# implemented or refused for a structural reason, never parked in the table. What remains is
-# exactly the reasons this module re-derives from the compiler or from the op's own schema.
-_NOT_OP_REASONS = ("out-of-scope-domain", "unsupported-dtype", "op-not-implemented")
+# Corpus-specific limits, including samples from an unspecified random stream,
+# cannot excuse an unsupported operator.
+_NOT_OP_REASONS = (
+    "out-of-scope-domain",
+    "unsupported-dtype",
+    "rng-stream",
+    "op-not-implemented",
+)
 UNSUPPORTED_REASONS = tuple(
     category for category in LEDGER_CATEGORIES if category not in _NOT_OP_REASONS
 )
 
 # Where a reason names a family the compiler itself decides membership of, the set it decides
-# it from. A table cannot declare that an op is control flow, or a draw: it can only record
+# it from. A table cannot declare that an op is control flow: it can only record
 # what the compiler already rejects it as.
 _REASON_FAMILIES: Mapping[str, frozenset[str]] = {
     "control-flow": CONTROL_FLOW_OPS,
     "data-dependent-shape": DATA_DEPENDENT_SHAPE_OPS,
-    "random-op": NONDETERMINISTIC_OPS,
     "external-codec": CODEC_OPS,
 }
 
@@ -379,6 +376,30 @@ class Proof:
     oracle: ModelProto | None = None
 
 
+def _sequence_edit(erase: bool) -> Proof:
+    nodes = [helper.make_node("SequenceConstruct", ["X", "Z", "X"], ["items"])]
+    if erase:
+        nodes.append(helper.make_node("SequenceErase", ["items", "position"], ["rest"]))
+    nodes.append(
+        helper.make_node(
+            "ConcatFromSequence", ["rest" if erase else "items"], ["Y"], axis=0
+        )
+    )
+    return Proof(
+        _proof_model(
+            nodes,
+            inputs=[
+                helper.make_tensor_value_info(n, TensorProto.FLOAT, [2])
+                for n in ("X", "Z")
+            ],
+            initializer=[_constant("position", np.array(0, dtype=np.int64))]
+            if erase
+            else [],
+        ),
+        {"X": np.array([2.0, -3.0], np.float32), "Z": np.array([4.0, 1.0], np.float32)},
+    )
+
+
 def _windowed(op_type: str) -> Proof:
     """A window of a fixed length: the one operand the graph has to fix for it to compile."""
     return Proof(
@@ -510,10 +531,12 @@ def _constant(name: str, value: Any) -> Any:
 PROOFS = {
     ("", "BlackmanWindow"): lambda: _windowed("BlackmanWindow"),
     ("", "CenterCropPad"): _center_crop_pad,
+    ("", "ConcatFromSequence"): lambda: _sequence_edit(False),
     ("", "HammingWindow"): lambda: _windowed("HammingWindow"),
     ("", "HannWindow"): lambda: _windowed("HannWindow"),
     ("", "MelWeightMatrix"): _mel_weight_matrix,
     ("", "Range"): _range,
+    ("", "SequenceErase"): lambda: _sequence_edit(True),
     (ML_DOMAIN, ZIP_MAP): _zip_map,
 }
 
@@ -566,7 +589,7 @@ def test_a_disposition_the_registry_contradicts_fails_the_suite():
     """Both ways round: a kernel claimed for an op with none, and none for an op with one."""
     table = {
         **_table(),
-        ("", "RandomUniform"): {"disposition": "native-kernel"},
+        ("", "SequenceErase"): {"disposition": "native-kernel"},
         ("", "Add"): {
             "disposition": "unsupported",
             "reason": "data-dependent-shape",
@@ -579,7 +602,7 @@ def test_a_disposition_the_registry_contradicts_fails_the_suite():
     assert [
         problem
         for problem in problems
-        if "`RandomUniform`" in problem and "does not serve it" in problem
+        if "`SequenceErase`" in problem and "does not serve it" in problem
     ]
     assert [
         problem for problem in problems if "`Add`" in problem and "serves it" in problem
@@ -613,13 +636,13 @@ def test_a_reason_outside_the_ledger_categories_fails_the_suite():
     assert [problem for problem in problems if "which is not one of" in problem]
 
 
-def test_an_op_parked_as_not_yet_implemented_fails_the_suite():
-    """The ledger's milestone category is not a disposition: closure admits no backlog."""
+@pytest.mark.parametrize("reason", ["op-not-implemented", "rng-stream"])
+def test_a_corpus_exemption_cannot_excuse_an_unsupported_op(reason: str) -> None:
     table = {
         **_table(),
         ("", "NonZero"): {
             "disposition": "unsupported",
-            "reason": "op-not-implemented",
+            "reason": reason,
             "note": "invented",
         },
     }
@@ -634,7 +657,7 @@ def test_an_op_parked_as_not_yet_implemented_fails_the_suite():
 
 
 def test_a_reason_the_compiler_does_not_apply_to_the_op_fails_the_suite():
-    """A table cannot declare that an op is control flow, or a string op, or a draw."""
+    """A table cannot invent a structural limitation for an op."""
     table = {
         **_table(),
         ("", "NonZero"): {

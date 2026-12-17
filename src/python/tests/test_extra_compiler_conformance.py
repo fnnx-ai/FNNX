@@ -1,8 +1,8 @@
 """ONNX backend conformance: the shipped node corpus is the oracle.
 
-Every expected value comes from the test data the `onnx` package ships, and every
+Every ratcheted expected value comes from the test data the `onnx` package ships, and every
 comparison goes through ONNX's own `Runner.assert_similar_outputs` under the tolerances
-ONNX records per test. Nothing in this module decides what an op should compute.
+ONNX records per test. Random stream cases are exercised separately with controlled draws.
 
 The suite is fail-closed. Each enumerated corpus test is either
 
@@ -29,6 +29,7 @@ from typing import Any
 import pytest
 
 onnx = pytest.importorskip("onnx")
+np = pytest.importorskip("numpy")
 # The harness refuses to import without numpy, so this covers both dependencies.
 harness = pytest.importorskip("fnnx.extras.compilers.c.harness")
 
@@ -99,7 +100,7 @@ LEDGER_CATEGORIES = (
     "unsupported-dtype",
     "control-flow",
     "data-dependent-shape",
-    "random-op",
+    "rng-stream",
     "external-codec",
     "op-not-implemented",
 )
@@ -232,8 +233,9 @@ def _classify(model: ModelProto) -> str | None:
     ):
         if op_types & family:
             return category
+    # ONNX supplies example draws without prescribing a portable random stream.
     if any(_draws_at_random(node, graph) for node in nodes):
-        return "random-op"
+        return "rng-stream"
     if op_types & CODEC_OPS:
         return "external-codec"
 
@@ -557,6 +559,38 @@ def test_ratcheted_conformance_test_passes(name):
 def test_shipped_pytorch_model(case: BackendCase) -> None:
     assert case.model_dir is not None
     _execute(Path(case.model_dir), rtol=case.rtol, atol=case.atol)
+
+
+@pytest.mark.parametrize(
+    "name", [name for name, reason in _ledger().items() if reason == "rng-stream"]
+)
+def test_bernoulli_corpus_with_controlled_draws(name: str, tmp_path: Path) -> None:
+    """Check original direct and expanded graphs separately from stored sample parity."""
+    directory = Path(_corpus()[name].model_dir)
+    model = onnx.load(directory / "model.onnx")
+    sampling = [n.op_type for n in model.graph.node if n.op_type in RANDOM_OPS]
+    assert sampling in (["Bernoulli"], ["RandomUniformLike"])
+    expanded = sampling == ["RandomUniformLike"]
+    if expanded:
+        # ONNX 1.22 expands to Greater(random, X), reversing the Bernoulli comparison.
+        uniform, greater, cast = model.graph.node
+        assert greater.op_type == "Greater" and cast.op_type == "Cast"
+        assert list(greater.input) == [uniform.output[0], model.graph.input[0].name]
+    compiled = compile_onnx(model, tmp_path).load()
+    (result,) = model.graph.output
+    datasets = sorted(directory.glob("test_data_set*"))
+    assert datasets
+    for dataset in datasets:
+        p = _read_tensor(dataset / "input_0.pb")
+        dtype = helper.tensor_dtype_to_np_dtype(result.type.tensor_type.elem_type)
+        for draw in (0.25, 0.75):
+            actual = compiled.run(
+                {model.graph.input[0].name: p}, rng=lambda seed, index, draw=draw: draw
+            )
+            expected = draw > p if expanded else p > draw
+            np.testing.assert_array_equal(
+                actual[result.name], expected.astype(dtype), strict=True
+            )
 
 
 def test_every_corpus_test_is_ledgered_or_ratcheted():

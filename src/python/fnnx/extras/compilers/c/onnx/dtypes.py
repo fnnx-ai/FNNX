@@ -147,6 +147,7 @@ POINTWISE_FORMATS.update(
 _REDUCED_FORMATS = {
     **POINTWISE_FORMATS,
     "Attention": HALF_TYPES,
+    "Bernoulli": HALF_TYPES,
     "CausalConvWithState": HALF_TYPES,
     "Compress": HALF_TYPES,
     "Conv": HALF_TYPES,
@@ -154,8 +155,13 @@ _REDUCED_FORMATS = {
     "Einsum": HALF_TYPES,
     "LinearAttention": HALF_TYPES,
     "MatMul": HALF_TYPES,
+    "Multinomial": HALF_TYPES,
     "OneHot": HALF_TYPES,
     "Pad": HALF_TYPES,
+    "RandomNormal": HALF_TYPES,
+    "RandomNormalLike": HALF_TYPES,
+    "RandomUniform": HALF_TYPES,
+    "RandomUniformLike": HALF_TYPES,
     "Range": HALF_TYPES,
     "ReduceMax": HALF_TYPES,
     "ReduceMin": HALF_TYPES,
@@ -181,6 +187,8 @@ _STRING_OPS = frozenset(
         "Size",
         "Slice",
         "Split",
+        "RandomNormalLike",
+        "RandomUniformLike",
         "RegexFullMatch",
         "StringConcat",
         "StringSplit",
@@ -207,6 +215,10 @@ def supports_storage(node: NodeProto, types: Mapping[str, TypeProto]) -> bool:
             elem_type = types[name].tensor_type.elem_type
             if elem_type == TensorProto.STRING and not (
                 (standard and node.op_type in _STRING_OPS)
+                or (
+                    node.domain == "ai.onnx.ml"
+                    and node.op_type in {"DictVectorizer", "CastMap", "CategoryMapper"}
+                )
                 or (string_encoder and name in node.input)
             ):
                 return False

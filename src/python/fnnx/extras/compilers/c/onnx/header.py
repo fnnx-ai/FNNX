@@ -12,6 +12,7 @@ from fnnx.extras.compilers.c.errors import CompileError
 from fnnx.extras.compilers.c.onnx.codegen import (
     IOTensor,
     LabelTable,
+    NodeEntry,
     Program,
     StaticBuffer,
 )
@@ -48,6 +49,8 @@ def render_header(program: Program) -> str:
         'extern "C" {',
         "#endif",
         "",
+        *_rng_declarations(program),
+        *_map_declarations(program),
         *_string_declarations(program),
         *_string_buffer_declarations(program),
         *_sequence_declarations(program),
@@ -86,6 +89,39 @@ def render_header(program: Program) -> str:
         f"#endif /* {upper}_IMPLEMENTATION */",
     ]
     return "\n".join(lines) + "\n"
+
+
+def _map_declarations(program: Program) -> list[str]:
+    if not any(t.map_key is not None for t in program.inputs):
+        return []
+    return [
+        "#ifndef FNNX_MAP_VIEW_DEFINED",
+        "#define FNNX_MAP_VIEW_DEFINED",
+        "/* Borrowed parallel arrays of count keys and values. Keys must be unique.",
+        " * Keep string storage alive while reading any returned string views. */",
+        "typedef struct { const void* keys; const void* values; size_t count; } fnnx_map_view;",
+        "#endif",
+        "",
+    ]
+
+
+def _rng_declarations(program: Program) -> list[str]:
+    if not program.requires_rng:
+        return []
+    return [
+        "#ifndef FNNX_RNG_DEFINED",
+        "#define FNNX_RNG_DEFINED",
+        "/* Supply independent uniform draws in [0, 1). The caller owns the stream.",
+        " * seed points to the ONNX seed during this call only, or is NULL if absent.",
+        " * index starts at zero for each invocation of a sampling operator.",
+        " * The callback chooses the generator and how to initialize seeded streams. */",
+        "typedef struct {",
+        "    void* state;",
+        "    double (*uniform)(void* state, const float* seed, size_t index);",
+        "} fnnx_rng;",
+        "#endif",
+        "",
+    ]
 
 
 def _sequence_declarations(program: Program) -> list[str]:
@@ -131,10 +167,14 @@ def _string_declarations(program: Program) -> list[str]:
         *program.weights,
         *program.scratch,
     )
-    if not any(t.elem_type == TensorProto.STRING for t in buffers) and not any(
-        t.elem_type == TensorProto.STRING
-        for node in program.nodes
-        for t in (*node.inputs, *node.outputs)
+    if not (
+        any(t.map_key == TensorProto.STRING for t in program.inputs)
+        or any(t.elem_type == TensorProto.STRING for t in buffers)
+        or any(
+            t.elem_type == TensorProto.STRING
+            for node in program.nodes
+            for t in (*node.inputs, *node.outputs)
+        )
     ):
         return []
     return [
@@ -400,7 +440,11 @@ def _tensor_macros(
             lines.append(
                 f"#define {tensor.macro}_COUNT {tensor.elem_count * tensor.string_parts}"
             )
-            if tensor.view or tensor.elem_type == TensorProto.STRING:
+            if (
+                tensor.map_key is not None
+                or tensor.view
+                or tensor.elem_type == TensorProto.STRING
+            ):
                 lines.append(
                     f"#define {tensor.macro}_BYTES ({tensor.macro}_COUNT * sizeof({tensor.storage_type}))"
                 )
@@ -458,6 +502,8 @@ def _tensor_macros(
 
 def _tensor_label(tensor: IOTensor) -> str:
     """The tensor's type, with any axis that scales named after the dimension it scales with."""
+    if tensor.map_key is not None:
+        return f"map with {c_type(tensor.map_key)} keys and {c_type(tensor.elem_type)} values"
     if tensor.view:
         dims = tensor.view.shape
         shape = (
@@ -530,17 +576,14 @@ def _label_c_type(elem_type: int) -> str:
 def _entry_declarations(program: Program) -> list[str]:
     lines = [
         "/* Runs the whole model. Returns one of the status codes above. */",
-        f"int {program.prefix}_run("
-        f"{_signature(program, program.inputs, program.outputs)});",
+        f"int {program.prefix}_run({_signature(program, program)});",
         "",
     ]
     for node in program.nodes:
         lines.append(
             f"/* Runs node `{comment_safe(node.id)}` on buffers of the caller's own. */"
         )
-        lines.append(
-            f"int {node.symbol}({_signature(program, node.inputs, node.outputs)});"
-        )
+        lines.append(f"int {node.symbol}({_signature(program, node)});")
         lines.append("")
     return lines
 
@@ -550,34 +593,21 @@ def _entry_definitions(program: Program) -> list[str]:
     # Node entrypoints first: the whole-model one calls them, and a reader follows the
     # header top to bottom.
     for node in program.nodes:
-        lines.extend(
-            _entry_definition(
-                program, node.symbol, node.inputs, node.outputs, node.body
-            )
-        )
-    lines.extend(
-        _entry_definition(
-            program,
-            f"{program.prefix}_run",
-            program.inputs,
-            program.outputs,
-            program.body,
-        )
-    )
+        lines.extend(_entry_definition(program, node.symbol, node))
+    lines.extend(_entry_definition(program, f"{program.prefix}_run", program))
     return lines
 
 
 def _entry_definition(
-    program: Program,
-    symbol: str,
-    inputs: tuple[IOTensor, ...],
-    outputs: tuple[IOTensor, ...],
-    body: Iterable[str],
+    program: Program, symbol: str, entry: Program | NodeEntry
 ) -> list[str]:
-    lines = [f"int {symbol}({_signature(program, inputs, outputs)})", "{"]
+    inputs, outputs, body = entry.inputs, entry.outputs, entry.body
+    lines = [f"int {symbol}({_signature(program, entry)})", "{"]
     storage = [t.string_buffer for t in outputs if t.string_buffer]
     status = f"{program.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
     lines.append(f"    if (workspace == NULL) return {status};")
+    if entry.requires_rng:
+        lines.append(f"    if (!rng || !rng->uniform) return {status};")
     if storage:
         first = storage[0]
         for i, name in enumerate(storage):
@@ -616,7 +646,11 @@ def _string_guards(program: Program, inputs: tuple[IOTensor, ...]) -> list[str]:
     status = f"{program.prefix.upper()}_{INVALID_ARGUMENT_STATUS}"
     checks = []
     for tensor in inputs:
-        if tensor.elem_type != TensorProto.STRING or tensor.elem_count == 0:
+        if (
+            tensor.map_key is not None
+            or tensor.elem_type != TensorProto.STRING
+            or tensor.elem_count == 0
+        ):
             continue
         name = tensor.c_name
         variable = "i" if name != "i" else "j"
@@ -654,10 +688,8 @@ def _dim_guard(program: Program) -> list[str]:
     return [f"if ({tests}) {{\n    return {status};\n}}"]
 
 
-def _signature(
-    program: Program, inputs: Iterable[IOTensor], outputs: Iterable[IOTensor]
-) -> str:
-    outputs = tuple(outputs)
+def _signature(program: Program, entry: Program | NodeEntry) -> str:
+    inputs, outputs = entry.inputs, entry.outputs
     parameters = [f"int32_t {dim.c_name}" for dim in program.runtime_dims]
     parameters += [f"const {tensor.storage_type}* {tensor.c_name}" for tensor in inputs]
     parameters += [f"{tensor.storage_type}* {tensor.c_name}" for tensor in outputs]
@@ -669,6 +701,8 @@ def _signature(
         for tensor in outputs
         if tensor.string_buffer
     ]
+    if entry.requires_rng:
+        parameters.append("const fnnx_rng* rng")
     parameters.append(f"{program.prefix}_workspace_t* workspace")
     return ", ".join(parameters)
 

@@ -606,9 +606,15 @@ def _check_signatures(programs: Sequence[Program], dims: Sequence[RuntimeDim]) -
     """
     base = programs[0]
     shapes = [
-        (len(program.inputs), len(program.outputs))
+        (len(program.inputs), len(program.outputs), program.requires_rng)
         + tuple(
-            (entry.id, entry.symbol, len(entry.inputs), len(entry.outputs))
+            (
+                entry.id,
+                entry.symbol,
+                len(entry.inputs),
+                len(entry.outputs),
+                entry.requires_rng,
+            )
             for entry in program.nodes
         )
         for program in programs
@@ -642,6 +648,7 @@ def _check_binding(
                 or tensor.length_name != concrete.length_name
                 or tensor.length_axis != concrete.length_axis
                 or tensor.nullable != concrete.nullable
+                or tensor.map_key != concrete.map_key
                 or concrete.shape != shape
             ):
                 raise _untrackable(

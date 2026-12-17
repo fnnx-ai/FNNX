@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from onnx import ModelProto, TypeProto, ValueInfoProto, helper
+from onnx import ModelProto, TensorProto, TypeProto, ValueInfoProto, helper
 
 from fnnx.artifact import load_effective_manifest
 from fnnx.extras.compilers.c.errors import CompileError
@@ -45,6 +45,7 @@ from fnnx.extras.compilers.c.onnx.shapes import (
 from fnnx.extras.compilers.c.onnx.specialize import specialize
 from fnnx.extras.compilers.c.result import CompileResult
 from fnnx.handlers._common import unpack_model
+from fnnx.onnx_map import parse_map_dtype
 from fnnx.validators.model_schema import (
     validate_manifest,
     validate_op_instances,
@@ -67,6 +68,7 @@ _ARRAY_DTYPE = re.compile(r"^Array\[(.+)\]$")
 ELEMENT_TYPES = {
     numpy_dtype_name(elem_type): elem_type for elem_type in (*C_TYPES, *STORAGE_TYPES)
 }
+ELEMENT_TYPES["string"] = TensorProto.STRING
 
 
 def compile_bundle(
@@ -130,6 +132,7 @@ class IOSpec:
 
     elem_type: int
     shape: tuple[int | str, ...]
+    map_key: int | None = None
 
     def bind(self, dim_bindings: Mapping[str, int]) -> tuple[int, ...]:
         return tuple(
@@ -151,6 +154,7 @@ class ManifestTensor:
     name: str
     elem_type: int
     shape: tuple[int | str, ...]
+    map_key: int | None = None
 
 
 @dataclass(frozen=True)
@@ -248,12 +252,9 @@ def _read_manifest_tensors(
                 f"{label} is declared twice; every {role} needs its own name."
             )
         seen.add(entry["name"])
+        spec = _read_spec(entry, label, is_input=role == "input")
         tensors.append(
-            ManifestTensor(
-                name=entry["name"],
-                elem_type=_element_type(entry["dtype"], label),
-                shape=_read_shape(entry["shape"], label),
-            )
+            ManifestTensor(entry["name"], spec.elem_type, spec.shape, spec.map_key)
         )
     return tuple(tensors)
 
@@ -263,21 +264,32 @@ def _read_op_instance(entry: Mapping[str, Any], directory: Path) -> OpInstance:
     return OpInstance(
         id=entry["id"],
         op=entry["op"],
-        inputs=_read_specs(entry["inputs"], f"{label} input"),
-        outputs=_read_specs(entry["outputs"], f"{label} output"),
+        inputs=_read_specs(entry["inputs"], f"{label} input", is_input=True),
+        outputs=_read_specs(entry["outputs"], f"{label} output", is_input=False),
         attributes=entry["attributes"],
         artifact_dir=directory / ARTIFACTS_DIR / entry["id"],
     )
 
 
-def _read_specs(entries: Sequence[Mapping[str, Any]], role: str) -> tuple[IOSpec, ...]:
+def _read_specs(
+    entries: Sequence[Mapping[str, Any]], role: str, *, is_input: bool
+) -> tuple[IOSpec, ...]:
     return tuple(
-        IOSpec(
-            elem_type=_element_type(entry["dtype"], f"{role} {index}"),
-            shape=_read_shape(entry["shape"], f"{role} {index}"),
-        )
+        _read_spec(entry, f"{role} {index}", is_input=is_input)
         for index, entry in enumerate(entries)
     )
+
+
+def _read_spec(entry: Mapping[str, Any], label: str, *, is_input: bool) -> IOSpec:
+    shape = _read_shape(entry["shape"], label)
+    dtype = entry["dtype"]
+    mapping = parse_map_dtype(dtype)
+    if mapping is not None:
+        if not is_input or shape != (1,):
+            raise CompileError(f"{label} requires a single supported ONNX map input.")
+        key, value = mapping
+        return IOSpec(ELEMENT_TYPES[value], (), ELEMENT_TYPES[key])
+    return IOSpec(_element_type(dtype, label), shape)
 
 
 def _read_pipeline_node(
@@ -322,8 +334,7 @@ def _element_type(dtype: str, label: str) -> int:
     match = _ARRAY_DTYPE.match(dtype)
     if match is None:
         raise CompileError(
-            f"{label} has dtype `{dtype}`; the C compiler compiles only `Array[...]` "
-            "tensors."
+            f"{label} has dtype `{dtype}`. Expected an `Array[...]` tensor or an ONNX map input."
         )
     elem_type = ELEMENT_TYPES.get(match.group(1))
     if elem_type is None:
@@ -467,6 +478,16 @@ def _declare_side(
         )
     for index, (entry, spec) in enumerate(zip(entries, specs)):
         label = f"{role} {index} (`{entry.name}`)"
+        if spec.map_key is not None:
+            mapping = entry.type.map_type
+            if (mapping.key_type, mapping.value_type.tensor_type.elem_type) != (
+                spec.map_key,
+                spec.elem_type,
+            ):
+                raise CompileError(
+                    f"{label} does not match the declared map key and value types."
+                )
+            continue
         _check_declared_type(entry.type, spec, label)
         entry.type.CopyFrom(
             helper.make_tensor_type_proto(spec.elem_type, list(spec.shape))
@@ -519,7 +540,15 @@ def _verify_signature(
             )
         for index, (tensor, spec) in enumerate(zip(tensors, specs)):
             expected = spec.bind(dim_bindings)
-            if (tensor.elem_type, tensor.shape) != (spec.elem_type, expected):
+            if tensor.string_parts != 1 or tensor.string_buffer:
+                raise CompileError(
+                    f"{role} {index} requires a single string view per element in a pipeline."
+                )
+            if (tensor.elem_type, tensor.shape, tensor.map_key) != (
+                spec.elem_type,
+                expected,
+                spec.map_key,
+            ):
                 raise CompileError(
                     f"{role} {index} (`{tensor.name}`) compiles to "
                     f"{numpy_dtype_name(tensor.elem_type)}{list(tensor.shape)}, but its "
@@ -593,6 +622,7 @@ class _PipelineBuilder:
                 outputs=program.outputs,
                 body=program.body,
                 body_owners=program.body_owners,
+                requires_rng=program.requires_rng,
             )
             for instance_id, program in programs.items()
         )
@@ -645,6 +675,7 @@ class _PipelineBuilder:
                 table for program in programs.values() for table in program.labels
             ),
             nodes=entries,
+            requires_rng=any(entry.requires_rng for entry in entries),
             runtime_dims=self.runtime_dims,
             body_owners=body_owners,
             buffer_uses=tuple(buffer_uses),
@@ -713,6 +744,7 @@ class _PipelineBuilder:
                     elem_type=elem_type,
                     shape=shape,
                     owner=self.produced.get(tensor.name, ""),
+                    map_key=tensor.map_key,
                 )
             )
         return tuple(tensors)
@@ -730,6 +762,10 @@ class _PipelineBuilder:
         used = ports.get(declared.name)
         if used:
             tensor = _agreed_tensor(declared.name, used)
+            if tensor.map_key != declared.map_key:
+                raise CompileError(
+                    f"Manifest {role.lower()} `{declared.name}` has a conflicting map key type."
+                )
             return tensor.elem_type, tensor.shape
         if not declared.shape:
             raise CompileError(
@@ -778,7 +814,7 @@ class _PipelineBuilder:
         edges: Mapping[str, _Edge],
         inputs: Sequence[IOTensor],
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        symbols = {entry.id: entry.symbol for entry in entries}
+        by_id = {entry.id: entry for entry in entries}
         read = {name for node in ordered for name in node.inputs}
         dims = [dim.c_name for dim in self.runtime_dims]
         body = [
@@ -789,12 +825,14 @@ class _PipelineBuilder:
             body.append("int status;")
             owners.append("")
         for node in ordered:
+            entry = by_id[node.instance.id]
             arguments = ", ".join(
                 dims
                 + [edges[name].expr for name in (*node.inputs, *node.outputs)]
+                + (["rng"] if entry.requires_rng else [])
                 + ["workspace"]
             )
-            body.append(f"status = {symbols[node.instance.id]}({arguments});")
+            body.append(f"status = {entry.symbol}({arguments});")
             body.append(
                 f"if (status != {self.prefix.upper()}_OK) {{\n    return status;\n}}"
             )
@@ -865,7 +903,8 @@ def _collect_ports(
 def _agreed_tensor(name: str, ports: Sequence[_Port]) -> IOTensor:
     first = ports[0]
     for other in ports[1:]:
-        if (other.tensor.elem_type, other.tensor.shape) != (
+        if (other.tensor.map_key, other.tensor.elem_type, other.tensor.shape) != (
+            first.tensor.map_key,
             first.tensor.elem_type,
             first.tensor.shape,
         ):

@@ -248,10 +248,11 @@ def test_runtime_if_cannot_choose_between_different_extents(tmp_path: Path) -> N
         compile_onnx(model, tmp_path)
 
 
-def test_fixed_if_preserves_random_branch_restrictions(tmp_path: Path) -> None:
+def test_fixed_if_untaken_random_branch_needs_no_generator(tmp_path: Path) -> None:
     model = _fixed_if(False, recurrent=False)
     direct = next(a.g for a in model.graph.node[0].attribute if a.name == "then_branch")
     direct.node[0].op_type = "RandomUniformLike"
     checker.check_model(model, full_check=True)
-    with pytest.raises(CompileError, match="control flow"):
-        compile_onnx(model, tmp_path)
+    x = np.array([0.75, -1.5], np.float32).reshape(2, 1, 1)
+    compiled = compile_onnx(model, tmp_path).load()
+    np.testing.assert_array_equal(compiled.run(x=x)["y"], np.trunc(x))

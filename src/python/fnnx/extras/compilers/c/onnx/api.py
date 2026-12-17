@@ -12,6 +12,7 @@ from typing import Any
 from onnx import ModelProto, TensorProto
 
 from fnnx import __version__
+from fnnx.extras.compilers.c.map_view import MapView
 from fnnx.extras.compilers.c.onnx.codegen import IOTensor, Program, build_program
 from fnnx.extras.compilers.c.onnx.dtypes import c_type, element_size, numpy_dtype_name
 from fnnx.extras.compilers.c.onnx.frontend import prepare_model
@@ -205,6 +206,7 @@ def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]
         "workspace": _workspace_report(program, weights_bytes, arena_bytes),
         "entrypoint": {
             "symbol": f"{program.prefix}_run",
+            **({"requires_rng": True} if program.requires_rng else {}),
             "inputs": [_tensor_report(tensor) for tensor in program.inputs],
             "outputs": [_tensor_report(tensor) for tensor in program.outputs],
         },
@@ -212,6 +214,7 @@ def build_report(program: Program, *, options: dict[str, Any]) -> dict[str, Any]
             {
                 "id": node.id,
                 "symbol": node.symbol,
+                **({"requires_rng": True} if node.requires_rng else {}),
                 "inputs": [_tensor_report(tensor) for tensor in node.inputs],
                 "outputs": [_tensor_report(tensor) for tensor in node.outputs],
             }
@@ -271,6 +274,15 @@ def _tensor_report(tensor: IOTensor) -> dict[str, Any]:
         * tensor.string_parts
         * element_size(tensor.elem_type),
     }
+    if tensor.map_key is not None:
+        report.update(
+            bytes=ctypes.sizeof(MapView),
+            map_key=numpy_dtype_name(tensor.map_key),
+            map_key_c_type=c_type(tensor.map_key),
+            map_value_c_type=c_type(tensor.elem_type),
+            bytes_macro=f"{tensor.macro}_BYTES",
+        )
+        return report
     if tensor.view or tensor.elem_type == TensorProto.STRING:
         report["bytes_macro"] = f"{tensor.macro}_BYTES"
     if tensor.view:

@@ -22,6 +22,7 @@ from fnnx.extras.compilers.c.onnx.constraints import (
 from fnnx.extras.compilers.c.onnx.extents import constrain_extents
 from fnnx.extras.compilers.c.onnx.layout import infer_layouts
 from fnnx.extras.compilers.c.onnx.loader import LoadedModel, normalize_domain
+from fnnx.extras.compilers.c.onnx.ops.dictionary import infer_map_outputs
 from fnnx.extras.compilers.c.onnx.sequence_loops import (
     SequenceLoop,
     mapped_inputs,
@@ -65,6 +66,8 @@ def prepare_model(
     class_labels = remove_zipmap(model)
     declared_outputs = shapes.declared_output_types(model.graph)
     applied = shapes.bind_dims(model, bindings, mapped=mapped_inputs(model.graph))
+    if any(entry.type.HasField("map_type") for entry in model.graph.input):
+        applied.update(infer_map_outputs(model.graph, bindings, loaded.model.graph))
     folding.prune_unused_dropout_masks(model.graph)
     shapes.drop_empty_shape_operands(model)
     shapes.state_inference_defaults(model)

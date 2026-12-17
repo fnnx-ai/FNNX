@@ -49,11 +49,7 @@ from fnnx.extras.compilers.c.onnx.shapes import static_shape, tensor_types
 # makes them constant even though its values are not known until run time.
 _SHAPE_ONLY_OPS = frozenset({"Shape", "Size"})
 
-# Ops that draw from a random distribution: their output is not a function of their inputs,
-# so folding one would bake a single draw into the artifact — silently turning an
-# unsupported op into a wrong-but-compiling constant, and making the output non-deterministic
-# across compiles. `Dropout` is listed because it samples a mask in training mode; the
-# inference-mode identity it also serves is compiled as a kernel instead.
+# Sampling must occur at invocation, even when every operand is constant.
 NONDETERMINISTIC_OPS = frozenset(
     {
         "Bernoulli",
@@ -397,7 +393,8 @@ def _unsafe_to_evaluate(node: NodeProto, *, inlining: bool = False) -> bool:
         # misreads string Cast targets and may ignore recurrence direction,
         # clipping or per-batch lengths.
         if not inlining and (
-            node.op_type in {"RNN", "GRU", "LSTM"}
+            node.op_type in NONDETERMINISTIC_OPS
+            or node.op_type in {"RNN", "GRU", "LSTM"}
             or (
                 node.op_type == "Cast"
                 and any(a.name == "to" and a.s for a in node.attribute)
@@ -414,7 +411,7 @@ def _unsafe_to_evaluate(node: NodeProto, *, inlining: bool = False) -> bool:
         # Loop termination may depend on the body even for constant operands.
         # A tensor sequence must retain its item boundaries even when every
         # element has the same shape and numpy could stack it as one tensor.
-        if node.op_type in NONDETERMINISTIC_OPS or node.op_type in {
+        if node.op_type in {
             "Loop",
             "Scan",
             "Optional",

@@ -171,6 +171,18 @@ def _generated(version: str) -> Iterator[tuple[str, Fixture]]:
         )
 
 
+class _ReplayRng:
+    """Supply reproducible draws without assuming ONNX used the same generator."""
+
+    def __init__(self) -> None:
+        self.stream = np.random.default_rng(0)
+
+    def __call__(self, seed: float | None, index: int) -> float:
+        if index == 0 and seed is not None:
+            self.stream = np.random.default_rng(int(np.float32(seed).view(np.uint32)))
+        return float(self.stream.random())
+
+
 def _execute(case: Fixture) -> str:
     model = case.model
     constants = {i.name for i in model.graph.initializer}
@@ -197,7 +209,10 @@ def _execute(case: Fixture) -> str:
         with tempfile.TemporaryDirectory() as output:
             try:
                 compiled = compile_onnx(model, output, dim_bindings=sizes).load()
-                result = compiled.run(feeds)
+                if compiled.report["entrypoint"].get("requires_rng"):
+                    result = compiled.run(feeds, rng=_ReplayRng())
+                else:
+                    result = compiled.run(feeds)
             except (CompileError, HarnessError) as exc:
                 return f"{type(exc).__name__}: {exc}"[:600]
             actual = [result[o.name] for o in model.graph.output]
