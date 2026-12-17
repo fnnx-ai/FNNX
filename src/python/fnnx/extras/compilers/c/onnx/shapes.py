@@ -106,6 +106,7 @@ ML_UNINFERRED_OPS = frozenset(
         "ArrayFeatureExtractor",
         "FeatureVectorizer",
         "Imputer",
+        "LabelEncoder",
         "LinearRegressor",
         "Normalizer",
         "SVMClassifier",
@@ -912,6 +913,15 @@ def _ml_result_types(
         return ()
     source, shape = operands[0], shapes[0]
     assert source is not None and shape is not None
+    if node.op_type == "LabelEncoder":
+        if _attribute(node, "classes_strings") is None:
+            return ()
+        dtype = (
+            TensorProto.INT64
+            if source.tensor_type.elem_type == TensorProto.STRING
+            else TensorProto.STRING
+        )
+        return (helper.make_tensor_type_proto(dtype, list(shape)),)
     if node.op_type == "Imputer":
         return (
             helper.make_tensor_type_proto(source.tensor_type.elem_type, list(shape)),
