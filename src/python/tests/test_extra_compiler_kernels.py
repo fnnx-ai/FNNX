@@ -5066,19 +5066,11 @@ def test_the_pad_revision_onnx_infers_no_shape_for_names_the_nearest_version(tmp
     assert "Nearest supported version: 2" in message
 
 
-@pytest.mark.parametrize(
-    ("op_type", "opset", "nearest"),
-    [("Tile", 5, 6), ("Concat", 1, 4)],
-)
-def test_a_view_revision_no_kernel_claims_names_the_nearest_version(
-    tmp_path, op_type, opset, nearest
-):
-    """Tile-1 repeats along one named axis, and Concat-1's `axis` default is unreadable.
-
-    Neither is the op the generator implements, and neither has an oracle to prove one
-    against, so dispatch says so rather than serving the current semantics under the old
-    revision's name.
-    """
+@requires_c_compiler
+@pytest.mark.parametrize(("op_type", "opset"), [("Tile", 5), ("Concat", 1)])
+def test_initial_view_repeats_the_leading_axis(
+    tmp_path: Path, op_type: str, opset: int
+) -> None:
     # Tile-1 takes a repeat count and the single axis to apply it to, both as operands of
     # the tensor's own element type; Concat takes any number of operands and an axis.
     tiling = op_type == "Tile"
@@ -5100,6 +5092,30 @@ def test_a_view_revision_no_kernel_claims_names_the_nearest_version(
             for name, value in (("n", 2.0), ("a", 0.0))
         ]
         if tiling
+        else [],
+        opset=opset,
+    )
+
+    x = np.arange(6, dtype=np.float32).reshape(2, 3)
+    actual = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(actual, np.concatenate([x, x]))
+
+
+@pytest.mark.parametrize(
+    ("op_type", "opset", "nearest"),
+    [("Expand", 7, 8), ("StringConcat", 19, 20)],
+)
+def test_a_view_revision_no_kernel_claims_names_the_nearest_version(
+    tmp_path: Path, op_type: str, opset: int, nearest: int
+) -> None:
+    expand = op_type == "Expand"
+    dtype = TensorProto.FLOAT if expand else TensorProto.STRING
+    model = _model(
+        [helper.make_node(op_type, ["x", "shape" if expand else "x"], ["y"])],
+        [_tensor("x", dtype, (2, 3))],
+        [_tensor("y", dtype, (2, 3))],
+        initializer=[onnx.numpy_helper.from_array(np.array([2, 3], np.int64), "shape")]
+        if expand
         else [],
         opset=opset,
     )

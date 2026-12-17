@@ -35,6 +35,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     copy_tensor,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.legacy_view_shapes import tile_repeats
 from fnnx.extras.compilers.c.onnx.ops.axes import (
     call_kernel,
     normalize_axis,
@@ -42,6 +43,7 @@ from fnnx.extras.compilers.c.onnx.ops.axes import (
     verify_shape,
 )
 from fnnx.extras.compilers.c.onnx.ops.broadcast import extents
+from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 from fnnx.extras.compilers.c.onnx.ops.runtime_slice import runtime_slice
 from fnnx.extras.compilers.c.onnx.ops.shape_checks import (
     check_values,
@@ -52,15 +54,13 @@ from fnnx.extras.compilers.c.onnx.ops.window import verify_spatial_schema
 
 # Reshape moved `shape` to an input at 5 and gained `allowzero` at 14; Squeeze and Unsqueeze
 # moved `axes` to an input at 13; Flatten, Transpose and Concat kept their attributes
-# throughout. Concat-1 is the one revision left out: it defaulted `axis` to 1 while its
-# schema reports no default at all, so the value a node omitting the attribute means cannot
-# be read off ONNX itself. From 4 on the attribute is required.
+# throughout.
 _RESHAPE_VERSIONS = (1, 5, 13, 14, 19, 21, 23, 24, 25)
 _FLATTEN_VERSIONS = (1, 9, 11, 13, 21, 23, 24, 25)
 _SQUEEZE_VERSIONS = (1, 11, 13, 21, 23, 24, 25)
 _UNSQUEEZE_VERSIONS = (1, 11, 13, 21, 23, 24, 25)
 _TRANSPOSE_VERSIONS = (1, 13, 21, 23, 24, 25)
-_CONCAT_VERSIONS = (4, 11, 13)
+_CONCAT_VERSIONS = (1, 4, 11, 13)
 _SPLIT_VERSIONS = (1, 2, 11, 13, 18)
 _EXPAND_VERSIONS = (8, 13)
 
@@ -69,9 +69,8 @@ _EXPAND_VERSIONS = (8, 13)
 _SLICE_ATTRIBUTE_VERSIONS = (1,)
 _SLICE_OPERAND_VERSIONS = (10, 11, 13)
 
-# Tile-1 is deliberately absent: its second and third operands are a repeat count and the
-# single axis to apply it to, not the per-axis repeat vector every revision since 6 takes.
-_TILE_VERSIONS = (6, 13)
+# Tile-1 repeats one axis; later revisions supply a count per axis.
+_TILE_VERSIONS = (1, 6, 13)
 
 # SpaceToDepth-28 adds CRD order, the inverse of DepthToSpace in that mode.
 _DEPTH_TO_SPACE_VERSIONS = (1, 11, 13, 28)
@@ -287,7 +286,14 @@ def _concat(context: NodeContext) -> NodeEmission:
     operands = [
         context.require_input(index) for index in range(len(context.node.input))
     ]
-    axis = normalize_axis(context, context.int_attribute("axis"), len(result.shape))
+    # Concat-1 documents the default only in its attribute description.
+    axis = normalize_axis(
+        context,
+        context.attribute("axis", 1)
+        if context.since_version == 1
+        else context.int_attribute("axis"),
+        len(result.shape),
+    )
     _verify_bands(context, operands, result, axis)
     strides = row_major_strides(result.shape)
     emissions = []
@@ -338,9 +344,31 @@ def _split(context: NodeContext) -> NodeEmission:
         offset += result.shape[axis]
     combined = _combined(emissions)
     if context.optional_input(1) is not None and context.constant_input(1) is None:
-        checks = check_values(context, [result.shape[axis] for result in results])
+        widths = [result.shape[axis] for result in results]
+        if context.since_version == 1:
+            return _combined((_legacy_split_checks(context, widths), combined))
+        checks = check_values(context, widths)
         return replace(combined, statements=checks + combined.statements)
     return combined
+
+
+def _exact_length(value: str, expected: int) -> str:
+    # Promote the input, so C cannot round a large expected extent to float.
+    if float(expected) != expected:
+        raise CompileError("A floating shape operand cannot represent this extent.")
+    return f"(double){value} == {expected}"
+
+
+def _legacy_split_checks(context: NodeContext, widths: list[int]) -> NodeEmission:
+    operand = context.require_input(1)
+    if operand.shape != (len(widths),):
+        raise CompileError("Split-1 expects a vector of lengths.")
+    conversions = Conversions(context.prefix)
+    conditions = []
+    for i, width in enumerate(widths):
+        value = conversions.read(operand.elem_type, f"{operand.expr}[{i}]")
+        conditions.append(f"!({_exact_length(value, width)})")
+    return NodeEmission(tuple(conversions.helpers), reject_if(context, conditions))
 
 
 def _verify_bands(
@@ -542,6 +570,28 @@ def _expand(context: NodeContext) -> NodeEmission:
     return replace(copy, statements=reject_if(context, conditions) + copy.statements)
 
 
+def _legacy_tile_checks(context: NodeContext, counts: tuple[int, ...]) -> NodeEmission:
+    # Tile-1's two floating controls must describe the one fixed output layout.
+    source = context.require_input(0)
+    tiles, axis = context.require_input(1), context.require_input(2)
+    if tiles.elem_count != 1 or axis.elem_count != 1:
+        raise CompileError("Tile-1 expects a single count and axis.")
+    conversions = Conversions(context.prefix)
+    n = conversions.read(tiles.elem_type, f"{tiles.expr}[0]")
+    a = conversions.read(axis.elem_type, f"{axis.expr}[0]")
+    changed = [i for i, c in enumerate(counts) if c != 1 and source.shape[i]]
+    if len(changed) > 1 or not counts:
+        raise CompileError("Tile-1 can repeat only one axis.")
+    allowed = []
+    for i in changed or range(len(counts)):
+        valid = _exact_length(n, counts[i])
+        if not source.shape[i]:
+            valid = f"{n} >= 0 && {n} < 0x1p63 && trunc({n}) == {n}"
+        allowed.append(f"(({a} == {i} || {a} == {i - len(counts)}) && {valid})")
+    checks = reject_if(context, ["!(" + " || ".join(allowed) + ")"])
+    return NodeEmission(tuple(conversions.helpers), checks)
+
+
 def _tile(context: NodeContext) -> NodeEmission:
     """Tile: the operand repeated a given number of times along each of its axes.
 
@@ -552,28 +602,34 @@ def _tile(context: NodeContext) -> NodeEmission:
     """
     source = context.require_input(0)
     result = context.require_output(0)
-    repeats = context.constant_input(1)
-    checks: tuple[str, ...] = ()
-    if repeats is None:
-        operand = context.require_input(1)
-        if operand.shape != (len(source.shape),) or len(result.shape) != len(
-            source.shape
-        ):
+    counts: tuple[int, ...] | None
+    if context.since_version == 1:
+        counts = tile_repeats(context.node, len(source.shape), context.constants)
+    else:
+        repeats = context.constant_input(1)
+        counts = (
+            tuple(int(c) for c in repeats.reshape(-1)) if repeats is not None else None
+        )
+    checks = NodeEmission((), ())
+    if counts is None:
+        if len(result.shape) != len(source.shape):
             raise CompileError(f"Node `{context.label}`: incompatible Tile ranks.")
         counts = tuple(
             out // dim if dim else 0 for dim, out in zip(source.shape, result.shape)
         )
-        checks = reject_if(
-            context,
-            [
+        if context.since_version == 1:
+            checks = _legacy_tile_checks(context, counts)
+        else:
+            operand = context.require_input(1)
+            if operand.shape != (len(source.shape),):
+                raise CompileError(f"Node `{context.label}`: incompatible Tile ranks.")
+            conditions = [
                 f"{operand.expr}[{i}] != {count}"
                 if source.shape[i]
                 else f"{operand.expr}[{i}] < 0"
                 for i, count in enumerate(counts)
-            ],
-        )
-    else:
-        counts = tuple(int(count) for count in repeats.reshape(-1))
+            ]
+            checks = NodeEmission((), reject_if(context, conditions))
     if len(counts) != len(source.shape):
         raise CompileError(
             f"Node `{context.label}`: `Tile` was given {len(counts)} repeat count(s) for "
@@ -598,7 +654,7 @@ def _tile(context: NodeContext) -> NodeEmission:
         shape=interleaved,
         source_strides=source_strides,
     )
-    return replace(copy, statements=checks + copy.statements)
+    return _combined((checks, copy))
 
 
 def _block_shuffle(
