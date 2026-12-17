@@ -107,6 +107,10 @@ def load_model(
             f"({onnx.__version__}) supports (at most {onnx.IR_VERSION}); "
             "upgrade `onnx` to compile this model."
         )
+    # IR 1 and 2 predate required imports. ONNX assigns these models opset 1.
+    if model.ir_version in (1, 2) and not model.opset_import:
+        model.opset_import.add(domain=STANDARD_DOMAIN, version=1)
+        model.ir_version = 3
     _embed_external_data(model, data_dir)
     _validate_packed_tensors(model)
     _validate_inference_inputs(model)
@@ -116,7 +120,43 @@ def load_model(
 
         model = lower_gradients(model)
     _remove_unused_foreign_imports(model)
-    return LoadedModel(model=model, opsets=resolve_opsets(model))
+    opsets = resolve_opsets(model)
+    if 0 < opsets.get(STANDARD_DOMAIN, 0) < 6:
+        _validate_initial_schemas(model, opsets[STANDARD_DOMAIN])
+    return LoadedModel(model=model, opsets=opsets)
+
+
+def _validate_initial_schemas(model: ModelProto, opset: int) -> None:
+    # Many initial revisions lack ONNX shape functions, so normal inference
+    # will not catch e.g. attributes introduced by later revisions.
+    ctx = onnx.checker.C.CheckerContext()
+    ctx.ir_version = model.ir_version
+    ctx.opset_imports = {STANDARD_DOMAIN: opset, "ai.onnx": opset}
+    for node in model.graph.node:
+        if normalize_domain(node.domain) != STANDARD_DOMAIN:
+            continue
+        try:
+            schema = onnx.defs.get_schema(node.op_type, opset)
+        except onnx.defs.SchemaError:
+            continue  # Retain dispatch's nearest-revision diagnostic.
+        try:
+            onnx.checker.check_node(node, ctx)
+        except onnx.checker.ValidationError as exc:
+            raise CompileError(
+                f"Invalid `{node.op_type}` at opset {opset}: {exc}"
+            ) from exc
+        # These flags permit input reuse. Only the workspace planner decides aliasing.
+        for attr in node.attribute:
+            if attr.name == "consumed_inputs":
+                if len(attr.ints) != len(node.input) or any(
+                    bit not in (0, 1) for bit in attr.ints
+                ):
+                    raise CompileError(
+                        f"Invalid `consumed_inputs` for `{node.op_type}`."
+                    )
+                if not schema.attributes[attr.name].required:
+                    node.attribute.remove(attr)
+                break
 
 
 def _inline_preview_attention(model: ModelProto) -> ModelProto:

@@ -393,6 +393,11 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
     if node.domain == OPTIMIZER_DOMAIN:
         return True
     if normalize_domain(node.domain) == STANDARD_DOMAIN:
+        # The evaluator takes an integer type code even for the string form.
+        if node.op_type == "Cast" and any(
+            a.name == "to" and a.s for a in node.attribute
+        ):
+            return True
         # Earlier evaluators predate the Attention-23/24 masking errata.
         if node.op_type == "Attention" and any(node.input[3:]):
             return True

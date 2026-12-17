@@ -26,6 +26,7 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     copy_tensor,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 from fnnx.extras.compilers.c.onnx.ops.axes import verify_same_shape
 from fnnx.extras.compilers.c.onnx.ops.broadcast import (
     Scalar,
@@ -58,7 +59,7 @@ _IDENTITY_VERSIONS = (1, 13, 14, 16, 19, 21, 23, 24, 25)
 # Dropout-7 is inference-only; 10 made the mask output boolean; 12 added the ratio and
 # training_mode inputs; 13 and 22 only changed which element types are allowed. The kernel
 # takes the mask's element type from the graph, so the same code serves all of them.
-_DROPOUT_VERSIONS = (7, 10, 12, 13, 22)
+_DROPOUT_VERSIONS = (1, 6, 7, 10, 12, 13, 22)
 # Clip-6 carries its bounds as attributes and 11 moved them into optional inputs; 12 and 13
 # widened the types.
 _CLIP_ATTRIBUTE_VERSIONS = (6,)
@@ -486,13 +487,19 @@ def _dropout_training(
 
 
 def _dropout(context: NodeContext) -> NodeEmission:
+    if context.since_version <= 6:
+        validate_legacy_math(context)
+        if context.attribute("is_test", 0) != 1:
+            raise CompileError(
+                f"Node `{context.label}`: legacy Dropout requires is_test=1."
+            )
     source = context.require_input(0)
     result = context.require_output(0)
     verify_same_shape(context, source, result)
     mask = context.outputs[1] if len(context.outputs) > 1 else None
     if mask is not None:
         verify_same_shape(context, result, mask)
-        mask_type = source.elem_type if context.since_version == 7 else TensorProto.BOOL
+        mask_type = source.elem_type if context.since_version <= 7 else TensorProto.BOOL
         if mask.elem_type != mask_type:
             raise CompileError(
                 f"Node `{context.label}`: invalid Dropout mask element type."

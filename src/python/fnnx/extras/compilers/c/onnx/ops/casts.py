@@ -24,13 +24,14 @@ from fnnx.extras.compilers.c.onnx.kernels import (
     copy_tensor,
     register_kernel,
 )
+from fnnx.extras.compilers.c.onnx.ops.legacy_math import validate_legacy_math
 from fnnx.extras.compilers.c.onnx.ops.axes import checked_call
 from fnnx.extras.compilers.c.onnx.ops.broadcast import elementwise
 from fnnx.extras.compilers.c.onnx.ops.low_precision import Conversions
 
 # Cast-1 took `to` as a type name. From revision 6 on, shape inference
 # has already applied the target type to the result.
-_CAST_VERSIONS = (6, 9, 13, 19, 21, 23, 24, 25, 28)
+_CAST_VERSIONS = (1, 6, 9, 13, 19, 21, 23, 24, 25, 28)
 _BITCAST_VERSIONS = (26,)
 
 
@@ -170,6 +171,8 @@ def _encode_e8m0(context: NodeContext, saturate: bool) -> CFunction:
 
 
 def _cast(context: NodeContext) -> NodeEmission:
+    if context.since_version == 1:
+        validate_legacy_math(context)
     source = context.require_input(0)
     result = context.require_output(0)
     if source.elem_type == result.elem_type:

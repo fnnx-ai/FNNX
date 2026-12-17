@@ -618,8 +618,8 @@ def _batch_normalization(context: NodeContext) -> NodeEmission:
     """Normalize per channel: by the statistics handed to it, or by the batch's own."""
     if context.since_version < 14:
         if (
-            (context.since_version <= 6 and not context.int_attribute("is_test"))
-            or (context.since_version <= 7 and not context.int_attribute("spatial"))
+            (context.since_version <= 6 and context.attribute("is_test", 0) != 1)
+            or (context.since_version <= 7 and context.int_attribute("spatial") != 1)
             or any(output is not None for output in context.outputs[1:])
         ):
             raise CompileError(

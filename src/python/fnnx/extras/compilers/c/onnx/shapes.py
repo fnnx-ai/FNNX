@@ -473,9 +473,17 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
     opset = next(
         (o.version for o in model.opset_import if not normalize_domain(o.domain)), 0
     )
+    from fnnx.extras.compilers.c.onnx.legacy_math_shapes import infer_legacy_math_shapes
+
+    from fnnx.extras.compilers.c.onnx.legacy_pool_shapes import infer_legacy_pool_shapes
+
     while (
-        7 <= opset < 10 and _infer_dropout_masks(inferred.graph)
-    ) or _fill_underived_shapes(inferred.graph):
+        infer_legacy_math_shapes(inferred)
+        or infer_legacy_pool_shapes(inferred)
+        or (0 < opset < 6 and _infer_initial_unary_shapes(inferred.graph))
+        or (0 < opset < 10 and _infer_dropout_masks(inferred.graph))
+        or _fill_underived_shapes(inferred.graph)
+    ):
         _drop_shapeless_value_info(inferred.graph)
         inferred = _run_inference(inferred, strict=strict)
     return inferred
@@ -543,8 +551,61 @@ def _resolve_scan_layouts(graph: GraphProto) -> bool:
     return changed
 
 
+def _infer_initial_unary_shapes(graph: GraphProto) -> bool:
+    # These first revisions have no shape function in the ONNX registry.
+    names = {
+        "Relu",
+        "Sigmoid",
+        "Elu",
+        "LeakyRelu",
+        "Selu",
+        "HardSigmoid",
+        "PRelu",
+        "BatchNormalization",
+        "InstanceNormalization",
+        "Dropout",
+        "Cast",
+    }
+    types = tensor_types(graph)
+    changed = False
+    for node in graph.node:
+        if (
+            node.op_type not in names
+            or normalize_domain(node.domain)
+            or not node.input
+            or not node.output
+        ):
+            continue
+        source = types.get(node.input[0])
+        shape = static_shape(source)
+        if source is None or shape is None or not node.output[0]:
+            continue
+        dtype = source.tensor_type.elem_type
+        if node.op_type == "Cast":
+            targets = [a for a in node.attribute if a.name == "to"]
+            if len(targets) != 1 or targets[0].type != AttributeProto.STRING:
+                raise CompileError("Cast-1 requires a type name in `to`.")
+            try:
+                dtype = TensorProto.DataType.Value(targets[0].s.decode("ascii"))
+            except ValueError as error:
+                raise CompileError("Invalid Cast-1 target type.") from error
+            if (
+                not TensorProto.FLOAT <= dtype <= TensorProto.UINT64
+                or dtype == TensorProto.STRING
+            ):
+                raise CompileError("Unsupported Cast-1 target type.")
+        produced = node.output[0]
+        entries = [e for e in (*graph.output, *graph.value_info) if e.name == produced]
+        if not entries:
+            entries.append(graph.value_info.add(name=produced))
+        for entry in entries:
+            changed |= _resolve_alias(entry, dtype, shape, node.op_type)
+        types[produced] = entries[0].type
+    return changed
+
+
 def _infer_dropout_masks(graph: GraphProto) -> bool:
-    # Dropout-7 declares a mask with the input's type and shape, but its
+    # Dropout through revision 7 declares a mask with the input's type and shape, but its
     # shape function only populates the first output. Dropout-10 changed it to bool.
     types = tensor_types(graph)
     changed = False

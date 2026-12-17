@@ -402,6 +402,11 @@ def _cast_variants() -> tuple[Variant, ...]:
     return tuple(variants)
 
 
+def _cast_oracle_model(case: Case) -> ModelProto:
+    # The evaluator expects the numeric dtype even for the old string form.
+    return _model(replace(case, version=max(6, case.version)))
+
+
 def _bitcast_variants() -> tuple[Variant, ...]:
     """One variant per target type, offered to the source types of that same width.
 
@@ -3169,6 +3174,16 @@ _GRU_VARIANTS = (
     ),
 )
 
+
+def _rnn_oracle_model(case: Case) -> ModelProto:
+    # Earlier evaluators read the missing layout of RNN-7 as batch-major.
+    if case.version < 14 and onnx.defs.onnx_opset_version() < 28:
+        model = _model(replace(case, version=14))
+        model.graph.node[0].attribute.append(helper.make_attribute("layout", 0))
+        return model
+    return _model(case)
+
+
 _RNN_HIDDEN = 5
 
 _rnn_shapes = partial(_recurrent_shapes, gates=1, hidden=_RNN_HIDDEN)
@@ -3219,6 +3234,7 @@ _RNN_VARIANTS = (
         "batchwise",
         ((3, 1, 4), (1, _RNN_HIDDEN, 4), (1, _RNN_HIDDEN, _RNN_HIDDEN)),
         {**_RNN_ATTRIBUTES, "layout": 1},
+        versions=(14, 22),
         outputs=2,
     ),
 )
@@ -6125,7 +6141,9 @@ SWEEP: dict[tuple[str, str], Sweep] = {
     },
     ("", "BitShift"): Sweep(Kind.POINTWISE, _BIT_SHIFT_VARIANTS),
     ("", "BitCast"): Sweep(Kind.POINTWISE, _bitcast_variants()),
-    ("", "Cast"): Sweep(Kind.POINTWISE, _cast_variants()),
+    ("", "Cast"): Sweep(
+        Kind.POINTWISE, _cast_variants(), equivalent_model=_cast_oracle_model
+    ),
     ("", "IsInf"): Sweep(
         Kind.POINTWISE, _with_attributes(_UNARY_VARIANTS, _IS_INF_ATTRIBUTES)
     ),
@@ -6557,7 +6575,10 @@ SWEEP: dict[tuple[str, str], Sweep] = {
         Kind.ACCUMULATING, _GRU_VARIANTS, operand_types={4: TensorProto.INT32}
     ),
     ("", "RNN"): Sweep(
-        Kind.ACCUMULATING, _RNN_VARIANTS, operand_types={4: TensorProto.INT32}
+        Kind.ACCUMULATING,
+        _RNN_VARIANTS,
+        operand_types={4: TensorProto.INT32},
+        equivalent_model=_rnn_oracle_model,
     ),
     # LinearAttention sums a whole key dimension per state cell and per answer, and carries
     # the state forward through every remaining token, so it accumulates for the reason the
@@ -6880,13 +6901,16 @@ def _model(case: Case) -> ModelProto:
     while names and not names[-1]:
         names.pop()
     results = [f"out{index}" for index in range(case.variant.outputs)]
+    attrs = dict(case.variant.attributes)
+    if case.op_type == "Cast" and case.version < 6:
+        attrs["to"] = TensorProto.DataType.Name(attrs["to"])
     node = helper.make_node(
         case.op_type,
         names,
         results,
         name="node",
         domain=case.domain,
-        **dict(case.variant.attributes),
+        **attrs,
     )
     constants = SWEEP[(case.domain, case.op_type)].constant_operands
     graph = helper.make_graph(
@@ -7339,7 +7363,7 @@ def test_the_maxroipool_oracle_runs_the_same_op():
     rather than taken on trust — and the one type the newer revision adds is one this
     compiler supports at neither.
     """
-    (claimed,) = KERNELS.registered_versions("", "MaxRoiPool")
+    claimed = max(KERNELS.registered_versions("", "MaxRoiPool"))
     newer = get_schema("MaxRoiPool", claimed, "")
     older = get_schema("MaxRoiPool", _MAX_ROI_POOL_ORACLE_VERSION, "")
 
