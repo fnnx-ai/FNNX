@@ -386,16 +386,22 @@ def _constant_inputs(
     return list(inputs.values())
 
 
-def _unsafe_to_evaluate(node: NodeProto) -> bool:
+def _unsafe_to_evaluate(node: NodeProto, *, inlining: bool = False) -> bool:
     """Reject random draws and operations the evaluator cannot execute faithfully."""
     # The reference evaluator changes Adam's output dtype depending on the
     # step count and number of parameters. Keep the validated native kernels.
     if node.domain == OPTIMIZER_DOMAIN:
         return True
     if normalize_domain(node.domain) == STANDARD_DOMAIN:
-        # The evaluator takes an integer type code even for the string form.
-        if node.op_type == "Cast" and any(
-            a.name == "to" and a.s for a in node.attribute
+        # Inlining copies nodes for native execution. The evaluator instead
+        # misreads string Cast targets and may ignore recurrence direction,
+        # clipping or per-batch lengths.
+        if not inlining and (
+            node.op_type in {"RNN", "GRU", "LSTM"}
+            or (
+                node.op_type == "Cast"
+                and any(a.name == "to" and a.s for a in node.attribute)
+            )
         ):
             return True
         # Earlier evaluators predate the Attention-23/24 masking errata.
@@ -404,10 +410,6 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
         # Older evaluators lose the sign of negative zero in exp(x) - 1
         # and overflow log(exp(x) + 1) even for finite inputs.
         if node.op_type in {"Celu", "Elu", "Selu", "Softplus"}:
-            return True
-        # The reference evaluator can silently execute a reverse recurrence
-        # as forward, or ignore clipping and per-batch lengths.
-        if node.op_type in {"RNN", "GRU", "LSTM"}:
             return True
         # Loop termination may depend on the body even for constant operands.
         # A tensor sequence must retain its item boundaries even when every
@@ -431,7 +433,9 @@ def _unsafe_to_evaluate(node: NodeProto) -> bool:
         ):
             return True
     return any(
-        _unsafe_to_evaluate(inner) for graph in _subgraphs(node) for inner in graph.node
+        _unsafe_to_evaluate(inner, inlining=inlining)
+        for graph in _subgraphs(node)
+        for inner in graph.node
     )
 
 

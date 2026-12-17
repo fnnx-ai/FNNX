@@ -37,7 +37,7 @@ def _selected(
             g.input or g.sparse_initializer or len(g.output) != len(node.output)
             for g in branches.values()
         )
-        or _unsafe_to_evaluate(node)
+        or _unsafe_to_evaluate(node, inlining=True)
     ):
         return None
     return branches["then_branch" if to_array(condition).item() else "else_branch"]

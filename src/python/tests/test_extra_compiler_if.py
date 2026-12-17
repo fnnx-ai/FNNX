@@ -9,6 +9,7 @@ from onnx import ModelProto, TensorProto, checker, defs, helper, numpy_helper
 
 from fnnx.extras.compilers.c import compile_onnx
 from fnnx.extras.compilers.c.errors import CompileError, HarnessError
+from fnnx.extras.compilers.c.onnx.frontend import prepare_model
 from fnnx.extras.compilers.c.onnx.loader import load_model
 
 
@@ -159,3 +160,98 @@ def test_initial_if_can_infer_outer_output_types(tmp_path: Path) -> None:
     )
     np.testing.assert_array_equal(actual["result"], [-11, -11])
     np.testing.assert_array_equal(actual["next"], [-5, -3])
+
+
+def _fixed_if(choose: bool, recurrent: bool) -> ModelProto:
+    tensor = helper.make_tensor_value_info
+    shape = [2, 1, 1]
+    direct = helper.make_graph(
+        [helper.make_node("Identity", ["x"], ["a"])],
+        "direct",
+        [],
+        [tensor("a", TensorProto.FLOAT, shape)],
+    )
+    if recurrent:
+        layer = helper.make_node("RNN", ["x", "W", "R"], ["", "b"], hidden_size=1)
+        other = helper.make_graph(
+            [layer],
+            "state",
+            [],
+            [tensor("b", TensorProto.FLOAT, [1, 1, 1])],
+            [
+                numpy_helper.from_array(np.ones((1, 1, 1), np.float32), name)
+                for name in ("W", "R")
+            ],
+        )
+    else:
+        other = helper.make_graph(
+            [
+                helper.make_node("Cast", ["x"], ["i"], to="INT32"),
+                helper.make_node("Cast", ["i"], ["b"], to="FLOAT"),
+            ],
+            "truncate",
+            [],
+            [tensor("b", TensorProto.FLOAT, shape)],
+        )
+    node = helper.make_node(
+        "If",
+        ["choose"],
+        ["y"],
+        then_branch=direct,
+        else_branch=other,
+    )
+    return helper.make_model(
+        helper.make_graph(
+            [node],
+            "fixed",
+            [tensor("x", TensorProto.FLOAT, shape)],
+            [tensor("y", TensorProto.FLOAT, [None, 1, 1] if recurrent else shape)],
+            [numpy_helper.from_array(np.array(choose), "choose")],
+        ),
+        opset_imports=[
+            helper.make_opsetid(
+                "", min(22, defs.onnx_opset_version()) if recurrent else 1
+            )
+        ],
+    )
+
+
+@pytest.mark.parametrize("choose", [False, True])
+@pytest.mark.parametrize("recurrent", [False, True], ids=["cast", "rnn"])
+def test_fixed_if_can_inline_without_reference_evaluation(
+    tmp_path: Path,
+    choose: bool,
+    recurrent: bool,
+) -> None:
+    model = _fixed_if(choose, recurrent)
+    checker.check_model(model, full_check=True)
+    prepared = prepare_model(load_model(model))
+    assert all(node.op_type != "If" for node in prepared.model.graph.node)
+    native = compile_onnx(model, tmp_path).load()
+    x = np.array([0.75, -1.5], np.float32).reshape(2, 1, 1)
+    if choose:
+        expected = x
+    elif recurrent:
+        expected = np.tanh(x[1:] + np.tanh(x[:1]))
+    else:
+        expected = np.trunc(x)
+    np.testing.assert_allclose(native.run(x=x)["y"], expected, rtol=1e-6)
+
+
+def test_runtime_if_cannot_choose_between_different_extents(tmp_path: Path) -> None:
+    model = _fixed_if(True, recurrent=True)
+    del model.graph.initializer[:]
+    model.graph.input.append(
+        helper.make_tensor_value_info("choose", TensorProto.BOOL, [])
+    )
+    with pytest.raises(CompileError):
+        compile_onnx(model, tmp_path)
+
+
+def test_fixed_if_preserves_random_branch_restrictions(tmp_path: Path) -> None:
+    model = _fixed_if(False, recurrent=False)
+    direct = next(a.g for a in model.graph.node[0].attribute if a.name == "then_branch")
+    direct.node[0].op_type = "RandomUniformLike"
+    checker.check_model(model, full_check=True)
+    with pytest.raises(CompileError, match="control flow"):
+        compile_onnx(model, tmp_path)
