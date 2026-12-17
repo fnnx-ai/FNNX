@@ -81,6 +81,7 @@ class BaseBuilder:
         self._producer_name: str = "fnnx.ai"
         self._producer_version: str = fnnx_version
         self._producer_tags: list[str] = []
+        self._annotations: dict[str, str] | None = None
 
         self._extra_dtypes: dict[str, Any] = {}
 
@@ -128,11 +129,16 @@ class BaseBuilder:
             self._extra_dtypes[name] = dtype.model_json_schema()
 
     def set_producer_info(
-        self, name: str, version: str, tags: list[str] | None = None
+        self,
+        name: str,
+        version: str,
+        tags: list[str] | None = None,
+        annotations: dict[str, str] | None = None,
     ) -> None:
         self._producer_name = name
         self._producer_version = version
         self._producer_tags = tags or []
+        self._annotations = annotations
 
     def add_default_build_dependencies(self) -> None:
         import subprocess
@@ -229,6 +235,7 @@ class BaseBuilder:
             producer_name=self._producer_name,
             producer_version=self._producer_version,
             producer_tags=self._producer_tags,
+            annotations=self._annotations,
             inputs=self._inputs,
             outputs=self._outputs,
             dynamic_attributes=self._dynamic_attributes,

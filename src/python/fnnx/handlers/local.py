@@ -68,6 +68,11 @@ class LocalHandler(BaseHandler):
         validate_manifest(self.manifest)
         self.input_specs = io_specs_by_name(self.manifest["inputs"], "input")
         self.output_specs = io_specs_by_name(self.manifest["outputs"], "output")
+        self.dynamic_attribute_defaults: dict[str, str] = {
+            attribute["name"]: attribute["default_value"]
+            for attribute in self.manifest["dynamic_attributes"]
+            if attribute.get("default_value") is not None
+        }
 
         self.ops = self._load_json_config("ops.json")
         validate_op_instances(self.ops)
@@ -164,12 +169,18 @@ class LocalHandler(BaseHandler):
                 raise ValueError(f"Missing declared output `{name}`")
         return {name: outputs[name] for name in self.output_specs}
 
+    def _with_defaults(
+        self, dynamic_attributes: dict[str, str] | None
+    ) -> dict[str, str]:
+        # None is not part of the signature, but callers could always pass it to a pyfunc.
+        return self.dynamic_attribute_defaults | (dynamic_attributes or {})
+
     def compute(
         self, inputs: dict[str, Any], dynamic_attributes: dict[str, str]
     ) -> dict[str, Any]:
         res = self.vrt.compute(
             self._prepare_inputs(inputs),
-            dynamic_attributes=dynamic_attributes,
+            dynamic_attributes=self._with_defaults(dynamic_attributes),
         )
         return self._prepare_outputs(res)
 
@@ -178,7 +189,7 @@ class LocalHandler(BaseHandler):
     ) -> dict[str, Any]:
         res = await self.vrt.compute_async(
             self._prepare_inputs(inputs),
-            dynamic_attributes=dynamic_attributes,
+            dynamic_attributes=self._with_defaults(dynamic_attributes),
         )
         return self._prepare_outputs(res)
 

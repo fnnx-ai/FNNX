@@ -1135,6 +1135,146 @@ describe("wire-shaped operation declarations", () => {
     });
 });
 
+class CallerAttributeOp extends DynamicAttributeOp {
+    static callerMappings: Record<string, string>[] = [];
+
+    async compute(inputs: unknown[], dynamicAttributes: Record<string, string>): Promise<OpOutput> {
+        CallerAttributeOp.callerMappings.push(dynamicAttributes);
+        return super.compute(inputs, dynamicAttributes);
+    }
+}
+
+describe("dynamic attribute defaults", () => {
+    const DECLARED = [
+        { name: "temperature", description: "", default_value: "0.1" },
+        { name: "mode", description: "" },
+        { name: "seed", description: "", default_value: null },
+    ];
+
+    async function invoke(
+        dynamicAttributes: Record<string, string>,
+        overrides: Record<string, unknown> = {}
+    ): Promise<{ mapping: Record<string, string>; resolved: Record<string, string> }> {
+        CallerAttributeOp.callerMappings = [];
+        DynamicAttributeOp.received = [];
+        const model = new Model(
+            new MemorySource(
+                modelDocuments({
+                    "manifest.json": { ...MANIFEST, dynamic_attributes: DECLARED },
+                    "ops.json": [
+                        opInstance(0, 0, {
+                            temperature: { name: "temperature", default_value: "op" },
+                            mode: { name: "mode", default_value: "op" },
+                        }),
+                    ],
+                    "variant_config.json": { nodes: [pipelineNode()] },
+                    ...overrides,
+                })
+            ),
+            { operators: { test: CallerAttributeOp } }
+        );
+        await model.warmup();
+        await model.compute({}, dynamicAttributes);
+        return {
+            mapping: CallerAttributeOp.callerMappings[0],
+            resolved: DynamicAttributeOp.received[0],
+        };
+    }
+
+    it("adds the default of an omitted attribute before the op default", async () => {
+        expect(await invoke({})).toEqual({
+            mapping: { temperature: "0.1" },
+            resolved: { temperature: "0.1", mode: "op" },
+        });
+    });
+
+    it("accepts null as no attributes", async () => {
+        const none = null as unknown as Record<string, string>;
+        expect((await invoke(none)).mapping).toEqual({ temperature: "0.1" });
+    });
+
+    it.each(["0.9", ""])("keeps the supplied value %j", async (value) => {
+        expect((await invoke({ temperature: value })).mapping).toEqual({ temperature: value });
+    });
+
+    it("passes an undeclared attribute on next to the defaults", async () => {
+        expect((await invoke({ undeclared: "kept" })).mapping).toEqual({
+            temperature: "0.1",
+            undeclared: "kept",
+        });
+    });
+
+    it("does not mutate the caller's attribute mapping", async () => {
+        const callerAttributes = { undeclared: "kept" };
+        await invoke(callerAttributes);
+        expect(callerAttributes).toEqual({ undeclared: "kept" });
+    });
+
+    it("takes defaults from the patched manifest", async () => {
+        const { mapping } = await invoke(
+            {},
+            {
+                "manifest-defaults.patch.json": [
+                    { op: "replace", path: "/dynamic_attributes/0/default_value", value: "0.7" },
+                    { op: "add", path: "/dynamic_attributes/1/default_value", value: "fast" },
+                ],
+            }
+        );
+        expect(mapping).toEqual({ temperature: "0.7", mode: "fast" });
+    });
+
+    it("lets extra_dynattrs pin over the caller and the defaults", async () => {
+        const pinnedNode = { ...pipelineNode(), extra_dynattrs: { temperature: "pinned" } };
+        for (const dynamicAttributes of [{}, { temperature: "caller" }]) {
+            const { resolved } = await invoke(dynamicAttributes, {
+                "variant_config.json": { nodes: [pinnedNode] },
+            });
+            expect(resolved).toEqual({ temperature: "pinned", mode: "op" });
+        }
+    });
+});
+
+describe("annotations", () => {
+    it("reads an artifact that carries annotations and null tags everywhere", () => {
+        const annotations = { "example.org::owner:v1": "team-a" };
+        const model = new Model(
+            new MemorySource(
+                modelDocuments({
+                    "manifest.json": {
+                        ...MANIFEST,
+                        annotations,
+                        inputs: [{ ...modelIO("x"), description: null, tags: null, annotations }],
+                        dynamic_attributes: [
+                            { name: "a", description: "", tags: null, annotations: null },
+                        ],
+                    },
+                    "meta-a.json": [{ ...metadataEntry("annotated"), annotations }],
+                })
+            ),
+            { operators: {} }
+        );
+
+        const manifest = model.getManifest();
+        expect(manifest.annotations).toEqual(annotations);
+        expect(manifest.inputs[0].annotations).toEqual(annotations);
+        expect(manifest.dynamic_attributes[0].tags).toBeNull();
+        expect(model.getMetadata().at(-1)?.annotations).toEqual(annotations);
+    });
+
+    it("keeps a metadata entry whose annotations value is not an object", () => {
+        const model = new Model(
+            new MemorySource(
+                modelDocuments({
+                    "meta-a.json": [{ ...metadataEntry("unrelated"), annotations: "legacy" }],
+                })
+            ),
+            { operators: {} }
+        );
+
+        expect(model.getMetadata().map((entry) => entry.id)).toEqual(["base", "unrelated"]);
+    });
+});
+
 class ScaleOp extends BaseOp {
     static invocations: string[] = [];
 

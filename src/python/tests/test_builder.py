@@ -296,6 +296,23 @@ class TestPyfuncArchive(unittest.TestCase):
         self.assertEqual(with_default["default_value"], "")
         self.assertNotIn("default_value", without_default)
 
+    def test_producer_annotations_are_written_to_the_manifest(self) -> None:
+        annotations = {"example.org::owner:v1": "team-a"}
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "pyfunc_source.py"
+            source.write_text("class Model:\n    pass\n")
+            builder = PyfuncBuilder(PyFuncSpec(str(source), "Model"))
+            builder.set_producer_info("producer", "1.0", annotations=annotations)
+            archive = Path(directory) / "model.fnnx"
+            builder.save(str(archive))
+            with tarfile.open(archive) as tar:
+                manifest_file = tar.extractfile("manifest.json")
+                assert manifest_file is not None
+                manifest = json.load(manifest_file)
+
+        self.assertEqual(manifest["annotations"], annotations)
+        validate_jsonschema(manifest, cast(dict[str, Any], schema["manifest"]))
+
 
 class TestOnnxBuilderWithoutOnnx(unittest.TestCase):
     def test_missing_onnx_package_names_what_to_install(self) -> None:

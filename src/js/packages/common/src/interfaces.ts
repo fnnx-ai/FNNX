@@ -2,7 +2,9 @@ export interface ModelIO {
     name: string;
     content_type: string;
     dtype: string;
-    tags?: string[];
+    description?: string | null;
+    tags?: string[] | null;
+    annotations?: Record<string, string> | null;
 }
 
 export interface JSONIO extends ModelIO {
@@ -17,7 +19,9 @@ export interface NDJSONIO extends ModelIO {
 export interface Var {
     name: string;
     description: string;
-    tags?: string[];
+    tags?: string[] | null;
+    annotations?: Record<string, string> | null;
+    default_value?: string | null;
 }
 
 export interface Manifest {
@@ -28,6 +32,7 @@ export interface Manifest {
     producer_name: string;
     producer_version: string;
     producer_tags: string[];
+    annotations?: Record<string, string> | null;
     inputs: (NDJSONIO | JSONIO)[];
     outputs: (NDJSONIO | JSONIO)[];
     dynamic_attributes: Var[];
@@ -81,5 +86,6 @@ export interface MetaEntry {
     producer: string;
     producer_version: string;
     producer_tags: string[];
+    annotations?: Record<string, string> | null;
     payload: Record<string, unknown>;
 }
