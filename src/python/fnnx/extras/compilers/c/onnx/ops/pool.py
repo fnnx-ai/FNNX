@@ -20,7 +20,7 @@ pooling's `Indices` output recorded, leaving the rest at zero.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from string import Template
 
@@ -46,6 +46,7 @@ from fnnx.extras.compilers.c.onnx.ops.window import (
     auto_pad_mode,
     declared_pads,
     offsets,
+    pool_positions,
     resolve_pads,
     spatial_attribute,
     spatial_extents,
@@ -514,8 +515,14 @@ def _geometry(context: NodeContext) -> _Geometry:
         batch_count=source.shape[0],
         channels=source.shape[1],
         input_shape=source.shape[2:],
-        output_shape=_window_positions(
-            context, source.shape[2:], window_shape, dilations, strides, begins, ends
+        output_shape=pool_positions(
+            source.shape[2:],
+            window_shape,
+            dilations,
+            strides,
+            begins,
+            ends,
+            ceil_mode=context.attribute("ceil_mode", 0) != 0,
         ),
         window_shape=window_shape,
         strides=strides,
@@ -564,35 +571,6 @@ def _kernel_shape(context: NodeContext, rank: int) -> tuple[int, ...]:
             "which ONNX defines as a required attribute."
         )
     return window_shape
-
-
-def _window_positions(
-    context: NodeContext,
-    input_shape: Sequence[int],
-    window_shape: Sequence[int],
-    dilations: Sequence[int],
-    strides: Sequence[int],
-    begins: Sequence[int],
-    ends: Sequence[int],
-) -> tuple[int, ...]:
-    """How many windows fit each axis, under `ceil_mode`'s rounding.
-
-    Rounding up lets the last window reach past the operand's padded end, where the taps
-    beyond the pads are simply not read — unless it would *start* past the padding, in which
-    case the window would be nothing but padding and ONNX drops the position instead.
-    """
-    ceil_mode = context.attribute("ceil_mode", 0) != 0
-    positions = []
-    for extent, window, dilation, stride, begin, end in zip(
-        input_shape, window_shape, dilations, strides, begins, ends
-    ):
-        reach = extent + begin + end - (window - 1) * dilation - 1
-        if not ceil_mode:
-            positions.append(reach // stride + 1)
-            continue
-        count = -(-reach // stride) + 1
-        positions.append(count - 1 if (count - 1) * stride >= extent + begin else count)
-    return tuple(positions)
 
 
 def _unpooled_shape(context: NodeContext, source: TensorRef) -> tuple[int, ...]:

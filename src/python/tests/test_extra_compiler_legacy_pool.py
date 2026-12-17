@@ -163,9 +163,43 @@ def test_legacy_average_pool_rejects_unsupported_integer_data(tmp_path: Path) ->
         compile_onnx(model, tmp_path)
 
 
-def test_legacy_max_pool_rejects_padding_only_last_window(tmp_path: Path) -> None:
-    # Old shape inference includes a final position entirely in padding, while
-    # both the reference evaluator and ONNX Runtime discard it.
+@pytest.mark.parametrize(
+    "op,version",
+    [
+        ("MaxPool", 12),
+        ("AveragePool", 10),
+        ("AveragePool", 11),
+        ("AveragePool", 19),
+        ("LpPool", 18),
+    ],
+)
+def test_legacy_pool_drops_padding_only_ceil_window(
+    tmp_path: Path, op: str, version: int
+) -> None:
+    model = _pool_model(
+        op,
+        version,
+        shape=(1, 1, 2, 4),
+        indices=op == "MaxPool",
+        kernel_shape=[3, 3],
+        pads=[1, 0, 1, 0],
+        strides=[3, 2],
+        ceil_mode=1,
+    )
+    x = np.arange(1, 9, dtype=np.float32).reshape(1, 1, 2, 4)
+    result = compile_onnx(model, tmp_path).load().run(x=x)
+    regions = [x[:, :, :, start : start + 3] for start in [0, 2]]
+    if op == "MaxPool":
+        np.testing.assert_array_equal(result["index"], [[[[6, 7]]]])
+        expected = [np.max(a) for a in regions]
+    elif op == "AveragePool":
+        expected = [np.mean(a) for a in regions]
+    else:
+        expected = [np.linalg.norm(a) for a in regions]
+    np.testing.assert_allclose(result["y"], [[[expected]]], rtol=1e-6)
+
+
+def test_legacy_max_pool_rejects_declared_padding_only_window(tmp_path: Path) -> None:
     model = _pool_model(
         "MaxPool",
         12,
@@ -175,7 +209,41 @@ def test_legacy_max_pool_rejects_padding_only_last_window(tmp_path: Path) -> Non
         strides=[3],
         ceil_mode=1,
     )
-    with pytest.raises(CompileError, match="addresses a result of shape"):
+    model.graph.output[0].CopyFrom(
+        helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1, 2])
+    )
+    with pytest.raises(CompileError, match="conflicts with its MaxPool layout"):
+        compile_onnx(model, tmp_path)
+
+
+@pytest.mark.parametrize("op", ["MaxPool", "AveragePool"])
+@pytest.mark.parametrize("ir_version", [1, 2])
+def test_initial_ir_symmetric_pool_pads(
+    tmp_path: Path, op: str, ir_version: int
+) -> None:
+    x = np.arange(-15, 0, dtype=np.float32).reshape(1, 1, 3, 5)
+    model = _pool_model(op, ir_version, shape=x.shape, kernel_shape=[3, 2], pads=[1, 0])
+    model.ir_version = ir_version
+    if ir_version == 1:
+        del model.opset_import[:]
+    pad = np.pad(x, ((0, 0), (0, 0), (1, 1), (0, 0)), constant_values=np.nan)
+    regions = np.lib.stride_tricks.sliding_window_view(pad, (3, 2), axis=(2, 3))
+    reduce = np.nanmax if op == "MaxPool" else np.nanmean
+    result = compile_onnx(model, tmp_path).load().run(x=x)
+    np.testing.assert_allclose(result["y"], reduce(regions, axis=(-2, -1)), rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "version,pads", [(1, [-1, 0]), (2, [3, 0]), (1, [1, 0, 0]), (3, [1, 0])]
+)
+def test_symmetric_pool_pad_rejections(
+    tmp_path: Path, version: int, pads: list[int]
+) -> None:
+    model = _pool_model(
+        "MaxPool", version, shape=(1, 1, 3, 5), kernel_shape=[3, 2], pads=pads
+    )
+    model.ir_version = version
+    with pytest.raises(CompileError):
         compile_onnx(model, tmp_path)
 
 

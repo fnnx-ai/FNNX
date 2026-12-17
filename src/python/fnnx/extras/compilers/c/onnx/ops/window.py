@@ -152,6 +152,35 @@ def resolve_pads(
     return tuple(begins), tuple(ends)
 
 
+def pool_positions(
+    input_shape: Sequence[int],
+    window_shape: Sequence[int],
+    dilations: Sequence[int],
+    strides: Sequence[int],
+    begins: Sequence[int],
+    ends: Sequence[int],
+    *,
+    ceil_mode: bool,
+) -> tuple[int, ...]:
+    """How many windows fit each axis, under `ceil_mode`'s rounding.
+
+    Rounding up lets the last window reach past the operand's padded end, where the taps
+    beyond the pads are simply not read — unless it would *start* past the padding, in which
+    case the window would be nothing but padding and ONNX drops the position instead.
+    """
+    positions = []
+    for extent, window, dilation, stride, begin, end in zip(
+        input_shape, window_shape, dilations, strides, begins, ends
+    ):
+        reach = extent + begin + end - (window - 1) * dilation - 1
+        if not ceil_mode:
+            positions.append(reach // stride + 1)
+            continue
+        count = -(-reach // stride) + 1
+        positions.append(count - 1 if (count - 1) * stride >= extent + begin else count)
+    return tuple(positions)
+
+
 def output_extents(
     input_shape: Sequence[int],
     window_shape: Sequence[int],
