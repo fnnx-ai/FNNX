@@ -40,6 +40,7 @@ class Var(BaseModel):
 
 class Manifest(BaseModel):
     variant: str
+    spec_version: str | None = None
 
     name: str | None = None
     version: str | None = None

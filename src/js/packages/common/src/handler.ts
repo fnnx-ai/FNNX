@@ -6,6 +6,7 @@ import { ArrayDType, NDArray } from "./ndarray.js";
 import { NDContainer } from "./ndcontainer.js";
 import { ConcreteOp } from "./ops/base.js";
 import Registry from "./registry.js";
+import { SPEC_VERSION } from "./spec.js";
 import { BaseVariant, ConcreteVariant } from "./variants/base.js";
 import { Pipeline, validatePipeline } from "./variants/pipeline.js";
 
@@ -39,6 +40,28 @@ export function validateVariantDeclarations(
     VARIANTS[manifest.variant]?.validate(manifest, ops, variantConfig);
 }
 
+function parseSpecVersion(version: unknown): number[] | null {
+    const match = typeof version === "string" && version.match(/^([0-9]+)\.([0-9]+)\.([0-9]+)$/);
+    return match ? match.slice(1).map(Number) : null;
+}
+
+function warnIfNewerSpec(manifest: Manifest): void {
+    const declared = parseSpecVersion(manifest.spec_version);
+    const supported = parseSpecVersion(SPEC_VERSION);
+    if (!declared || !supported) {
+        return;
+    }
+    const firstDifference = declared
+        .map((part, index) => part - supported[index])
+        .find((difference) => difference !== 0);
+    if (firstDifference !== undefined && firstDifference > 0) {
+        console.warn(
+            `The artifact was written for FNNX spec ${manifest.spec_version}, but this version ` +
+                `of fnnx knows ${SPEC_VERSION}. Newer manifest fields may be ignored.`
+        );
+    }
+}
+
 export class LocalHandler {
     private readonly dtypesManager: DtypesManager;
     private readonly variant: string;
@@ -55,6 +78,7 @@ export class LocalHandler {
         dtypesManager: DtypesManager,
         handlerConfig: HandlerConfig
     ) {
+        warnIfNewerSpec(manifest);
         this.dtypesManager = dtypesManager;
         this.variant = manifest.variant;
         this.inputSpecs = Object.fromEntries(manifest.inputs.map((spec) => [spec.name, spec]));

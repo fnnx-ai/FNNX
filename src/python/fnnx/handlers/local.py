@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from shutil import rmtree
 from typing import Any
 
-from fnnx.artifact import io_specs_by_name, load_effective_manifest, load_root_json
+from fnnx.artifact import (
+    io_specs_by_name,
+    load_effective_manifest,
+    load_root_json,
+    warn_if_newer_spec,
+)
 from fnnx.device import DeviceMap
 from fnnx.dtypes import (
     BUILTINS,
@@ -66,6 +71,7 @@ class LocalHandler(BaseHandler):
 
         self.manifest = load_effective_manifest(self.model_path)
         validate_manifest(self.manifest)
+        warn_if_newer_spec(self.manifest)
         self.input_specs = io_specs_by_name(self.manifest["inputs"], "input")
         self.output_specs = io_specs_by_name(self.manifest["outputs"], "output")
         self.dynamic_attribute_defaults: dict[str, str] = {

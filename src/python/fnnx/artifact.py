@@ -3,11 +3,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import warnings
 from copy import deepcopy
 from os.path import join as pjoin
 from typing import Any, Iterable
 
 from fnnx.jsonpatcher import JsonObject, JsonPatch, apply_patches
+from fnnx.spec import schema
+
+SPEC_VERSION = str(schema["version"])
 
 MANIFEST_FILE = "manifest.json"
 MANIFEST_PATCH_PATTERN = re.compile(r"^manifest-[^/]+\.patch\.json$")
@@ -44,6 +48,24 @@ def load_effective_manifest(root: str) -> JsonObject:
         return manifest
     patches: list[JsonPatch] = [load_root_json(root, name) for name in patch_names]
     return apply_patches(manifest, patches)
+
+
+def _parse_spec_version(version: str | None) -> tuple[int, ...] | None:
+    if version is None or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
+        return None
+    return tuple(int(part) for part in version.split("."))
+
+
+def warn_if_newer_spec(manifest: dict[str, Any]) -> None:
+    declared = _parse_spec_version(manifest.get("spec_version"))
+    supported = _parse_spec_version(SPEC_VERSION)
+    if declared is not None and supported is not None and declared > supported:
+        warnings.warn(
+            f"The artifact was written for FNNX spec {manifest['spec_version']}, but this "
+            f"version of fnnx knows {SPEC_VERSION}. Newer manifest fields may be ignored.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 def io_specs_by_name(
