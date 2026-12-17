@@ -19,7 +19,7 @@ from fnnx.extras.compilers.c.onnx.shapes import (
 
 _Shape = tuple[int, ...]
 # Later revisions are inferred by ONNX.
-_LAST_OPSET = {"Reshape": 4, "Concat": 3, "Split": 1, "Tile": 5}
+_LAST_OPSET = {"Reshape": 4, "Concat": 3, "Split": 1, "Tile": 5, "Slice": 9}
 
 
 def _reshape(node: NodeProto, source: _Shape) -> _Shape:
@@ -99,12 +99,29 @@ def _split(
     return lengths
 
 
+def _slice(node: NodeProto, source: _Shape) -> _Shape:
+    starts, ends, axes = (_attribute(node, name) for name in ("starts", "ends", "axes"))
+    if starts is None or ends is None:
+        raise CompileError("Slice-1 requires starts and ends.")
+    indices = range(len(starts.ints)) if axes is None else axes.ints
+    if not len(indices) == len(starts.ints) == len(ends.ints):
+        raise CompileError("Slice-1 requires one start and end per axis.")
+    shape = list(source)
+    for axis, start, end in zip(indices, starts.ints, ends.ints, strict=True):
+        index = _axis(axis, len(source))
+        first, stop, _ = slice(start, end).indices(source[index])
+        shape[index] = max(0, stop - first)
+    return tuple(shape)
+
+
 def _layouts(
     node: NodeProto,
     source: _Shape,
     types: Mapping[str, TypeProto],
     constants: Mapping[str, TensorProto],
 ) -> tuple[_Shape, ...]:
+    if node.op_type == "Slice":
+        return (_slice(node, source),)
     if node.op_type == "Reshape":
         return (_reshape(node, source),)
     if node.op_type == "Tile":

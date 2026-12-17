@@ -201,3 +201,15 @@ def test_tile_empty_extent_still_checks_floating_controls(tmp_path: Path) -> Non
     for count in (1e-12, -1.0, float(2**63), np.nan, np.inf):
         with pytest.raises(HarnessError, match="status 1"):
             compiled.run(x=x, tiles=np.array(count), axis=np.array(0.0))
+
+
+@pytest.mark.parametrize("opset", [1, 4, 9])
+@pytest.mark.parametrize(("start", "end"), [(100, 103), (2, 1), (-10, -5), (-2, 4)])
+def test_attribute_slice_clips_to_empty(
+    tmp_path: Path, opset: int, start: int, end: int
+) -> None:
+    node = helper.make_node("Slice", ["x"], ["s"], starts=[start], ends=[end], axes=[1])
+    model = _model(node, helper.make_node("Transpose", ["s"], ["y"]), opset=opset)
+    x = np.arange(6, dtype=np.float32).reshape(2, 3)
+    y = compile_onnx(model, tmp_path).load().run(x=x)["y"]
+    np.testing.assert_array_equal(y, x[:, start:end].T, strict=True)

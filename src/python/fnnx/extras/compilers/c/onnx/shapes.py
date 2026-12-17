@@ -481,7 +481,7 @@ def _infer(model: ModelProto, *, strict: bool) -> ModelProto:
     while (
         infer_legacy_math_shapes(inferred)
         or infer_legacy_pool_shapes(inferred)
-        or (0 < opset < 6 and infer_legacy_view_shapes(inferred))
+        or (0 < opset < 10 and infer_legacy_view_shapes(inferred))
         or (0 < opset < 6 and _infer_initial_unary_shapes(inferred.graph))
         or (0 < opset < 10 and _infer_dropout_masks(inferred.graph))
         or _fill_underived_shapes(inferred.graph)
